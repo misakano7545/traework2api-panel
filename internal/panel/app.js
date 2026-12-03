@@ -1805,6 +1805,9 @@ async function finishAdd() {
 /* ── 启动 ─────────────────────────────────────────────────────────── */
 function start() {
   ready = true;
+  // 非 accounts 视图也要刷一次概览：导航栏的在线号数 / 版本号由它渲染，
+  // 只在 accounts 拉会导致停在「用量」页时永远看到登录那一刻的旧数字。
+  if (view !== 'accounts') loadOverview(true);
   go(view);                              // 认证已通过，加载当前视图
   if (refTimer) clearInterval(refTimer);
   refTimer = setInterval(() => {
