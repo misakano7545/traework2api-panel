@@ -4,6 +4,7 @@ package upstream
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"traework2api/internal/auth"
@@ -199,6 +201,12 @@ type Client struct {
 
 	// idleTimeout 聊天 SSE 流内空闲上限（0 = 不看门狗）。由 SetTimeouts 更新。
 	idleTimeout time.Duration
+	// headerDefault 聊天首字节默认上限（upstream.header_timeout_seconds）。
+	// modelHeader 按模型覆盖（upstream.model_header_timeout_seconds，键已归一）。
+	// 两者由 SetHeaderPolicy 注入；Transport 的 ResponseHeaderTimeout 只作
+	// 「所有模型里的最大值」兜底，真正裁决在请求级定时器。
+	headerDefault time.Duration
+	modelHeader   map[string]time.Duration
 
 	// timeoutMu 保护上面三个超时（HTTP.Timeout / Transport.ResponseHeaderTimeout /
 	// idleTimeout）。面板热改配置会调 SetTimeouts，并发请求正在 Do —— 直接改
@@ -469,11 +477,38 @@ func normalizeExpiresAt(v int64) int64 {
 // 非 2xx 时 rc 为 nil、body 为上游响应体（供调用方 Classify）、err 为 nil；
 // 只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.chatStream(a, body, c.HeaderTimeoutFor(modelFromChatBody(body)))
+}
+
+// modelFromChatBody 从出站 OpenAI 方言 body 取 model，用于查按模型的首字节上限。
+// 解不出来就返回空串，HeaderTimeoutFor 会回落默认值——不能因为 body 形状异常
+// 把请求本身拒掉（真正的报文校验在上游）。
+func modelFromChatBody(body []byte) string {
+	var v struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &v)
+	return v.Model
+}
+
+func (c *Client) chatStream(a *auth.Auth, body []byte, header time.Duration) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	req, err := http.NewRequest(http.MethodPost, c.agentBaseFor(a)+EpChat, bytes.NewReader(PrepareBody(body)))
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	SOLOHeaders(req, a, true)
+	// 请求级首字节定时器：按模型给不同上限（慢推理 600s、快模型 240s）。
+	// 只作用于 Do 阶段；拿到响应头后停表，流式正文仍只受 idle 看门狗约束。
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req = req.WithContext(reqCtx)
+	var hdrFired atomic.Bool
+	var hdrTimer *time.Timer
+	if header > 0 {
+		hdrTimer = time.AfterFunc(header, func() {
+			hdrFired.Store(true)
+			cancel()
+		})
+	}
 	// 用专用流客户端（无总超时），避免长 SSE 流被 HTTP.Timeout 截断。
 	// 读锁跨过 Do：SetTimeouts（面板热改）写的就是这两个 client 里的超时字段。
 	c.timeoutMu.RLock()
@@ -484,22 +519,38 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	idle := c.idleTimeout
 	resp, err := hc.Do(req)
 	c.timeoutMu.RUnlock()
+	// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
+	// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
+	if hdrTimer != nil && !hdrTimer.Stop() && hdrFired.Load() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+		herr := fmt.Errorf("header timeout after %s (model=%s)", header, modelFromChatBody(body))
+		log.Printf("chat_stream uid=%s: %v", a.UID, herr)
+		return nil, 0, nil, herr
+	}
 	if err != nil {
+		cancel()
 		log.Printf("chat_stream uid=%s: transport error: %v", a.UID, err)
 		return nil, 0, nil, err
 	}
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
+		cancel()
 		kind := Classify(resp.StatusCode, string(raw))
 		log.Printf("chat_stream uid=%s: upstream %d %s body=%s",
 			a.UID, resp.StatusCode, kind, truncate(string(raw), 200))
 		return nil, resp.StatusCode, raw, nil
 	}
+	// 成功分支：cancel 的所有权交给 body.Close（上层关流时一起取消），
+	// 否则 Do 之后立刻 cancel 会把刚建立的流掐断。
+	streamBody := resp.Body
 	if idle > 0 {
-		return &idleTimeoutReader{rc: resp.Body, idle: idle}, resp.StatusCode, nil, nil
+		streamBody = &idleTimeoutReader{rc: streamBody, idle: idle}
 	}
-	return resp.Body, resp.StatusCode, nil, nil
+	return &cancelReadCloser{ReadCloser: streamBody, cancel: cancel}, resp.StatusCode, nil, nil
 }
 
 // ModelInfo 动态模型信息。
@@ -1852,6 +1903,52 @@ func (c *Client) SetTimeouts(short, header, idle time.Duration) {
 // SetTimeout 兼容旧调用：只改短 RPC 与首字节超时，流内空闲保持原值。
 func (c *Client) SetTimeout(d time.Duration) { c.SetTimeouts(d, d, 0) }
 
+// SetHeaderPolicy 注入聊天首字节策略：def 为未命中模型的回落值，
+// perModel 为按模型覆盖（键大小写不敏感，可带 realm: 前缀）。
+// 与 SetTimeouts 分开：SetTimeouts 的 header 参数仍是 Transport 的总兜底，
+// 这里才是实际裁决值。
+func (c *Client) SetHeaderPolicy(def time.Duration, perModel map[string]time.Duration) {
+	if c == nil {
+		return
+	}
+	c.timeoutMu.Lock()
+	defer c.timeoutMu.Unlock()
+	if def > 0 {
+		c.headerDefault = def
+	}
+	out := make(map[string]time.Duration, len(perModel))
+	for k, v := range perModel {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.modelHeader = out
+}
+
+func normalizeModelKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"cn:", "intl:", "global:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
+// HeaderTimeoutFor 该模型的首字节上限：按模型覆盖优先，否则默认值。
+// 恒返回正值，保证调用方可以直接用 AfterFunc。
+func (c *Client) HeaderTimeoutFor(model string) time.Duration {
+	c.timeoutMu.RLock()
+	defer c.timeoutMu.RUnlock()
+	if d, ok := c.modelHeader[normalizeModelKey(model)]; ok && d > 0 {
+		return d
+	}
+	if c.headerDefault > 0 {
+		return c.headerDefault
+	}
+	return 600 * time.Second
+}
+
 // idleTimeoutReader 流式读的空闲看门狗：idle 内没有字节到达就关掉底层 body，
 // 让上层 Read 立刻报错，而不是永久挂着（上游既不吐数据也不断连的场景）。
 // ponytail: 每次 Read 起一个 timer；SSE 分块数不多，真到高频再换单 timer 复用。
@@ -1868,6 +1965,19 @@ func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 }
 
 func (r *idleTimeoutReader) Close() error { return r.rc.Close() }
+
+// cancelReadCloser 成功拿到流后持有请求 ctx 的 cancel，Close 时统一取消，
+// 防止流结束后 ctx / 定时器泄漏。
+type cancelReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelReadCloser) Close() error {
+	c.once.Do(c.cancel)
+	return c.ReadCloser.Close()
+}
 
 func setHeaderTimeout(hc *http.Client, d time.Duration) {
 	if hc == nil {

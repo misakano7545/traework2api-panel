@@ -54,8 +54,13 @@ func limitsOf(c *Config) pool.Limits {
 func applyUpstream(up *upstream.Client, c *Config) {
 	up.SetTimeouts(
 		time.Duration(c.Upstream.TimeoutSeconds)*time.Second,
-		time.Duration(c.Upstream.HeaderTimeoutSeconds)*time.Second,
+		// Transport 兜底取「所有模型里的最大值」；实际裁决在请求级定时器（SetHeaderPolicy）。
+		time.Duration(c.MaxHeaderTimeoutSeconds())*time.Second,
 		time.Duration(c.Upstream.IdleTimeoutSeconds)*time.Second,
+	)
+	up.SetHeaderPolicy(
+		time.Duration(c.Upstream.HeaderTimeoutSeconds)*time.Second,
+		c.ModelHeaderTimeoutDurations(),
 	)
 	upstream.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	upstream.SetDevice(c.Upstream.DeviceBrand, c.Upstream.OsVersion)
