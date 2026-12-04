@@ -255,7 +255,24 @@ function ago(t) {
 // uid → 今日是否已签。只在用户点「签到状态」后填充（按需拉取，不吃额度）；未拉取时行上无标记。
 let checkinState = {};
 
-function renderAccounts(list) {
+// 账号资料（备注名 / 分组）是面板本地数据，不进凭证；分组筛选也只影响这张表，
+// 不参与选号——网关继续按健康度/额度挑号。
+let accGroupFilter = '';
+let accGroups = [];
+// 最近一次 overview 的账号列表：资料弹窗按 uid 从这里取现值（不额外打接口）。
+let accCache = [];
+
+// filterAccounts 只做分组筛选，不重排：列表顺序仍由服务端给（状态优先）。
+function filterAccounts(list) {
+  if (!accGroupFilter) return list;
+  const keep = accGroupFilter === '__ungrouped__'
+    ? a => !a.group
+    : a => a.group === accGroupFilter;
+  return list.filter(keep);
+}
+
+function renderAccounts(raw) {
+  const list = filterAccounts(raw);
   const tb = $('accBody');
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 Trae 账号</div></td></tr>';
@@ -300,7 +317,11 @@ function renderAccounts(list) {
     if (a.paused) acts.push('<button class="xs" data-a="unpause" data-u="' + esc(a.uid) + '">恢复选号</button>');
     acts.push('<button class="xs danger" data-a="remove" data-u="' + esc(a.uid) + '">移除</button>');
     return '<tr class="' + cls + '"><td class="mark" aria-hidden="true"><i></i></td>' +
-      '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.nickname || a.uid) + '</div><div class="id">' + esc(a.uid) + '</div></td>' +
+      '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.remark || a.nickname || a.uid) +
+      (a.group ? ' <span class="tag" title="分组：' + esc(a.group) + '（本地面板资料，不参与选号）">' + esc(a.group) + '</span>' : '') +
+      '<button class="xs prof-btn" data-a="profile" data-u="' + esc(a.uid) + '" title="编辑备注名与分组">资料</button></div>' +
+      // 备注占了主名位置时，副行仍要给出真昵称，否则同一个号换个叫法就认不出来了。
+      '<div class="id">' + esc(a.remark && a.nickname ? a.nickname + ' · ' + a.uid : a.nickname || a.uid) + '</div></td>' +
       '<td>' + st.join(' ') + '</td>' +
       '<td class="cred" title="' + esc(credTitle(a)) + '">' + credCell(a) + '</td>' +
       '<td>' + expCell(a.expire) + '</td>' +
@@ -427,6 +448,22 @@ async function loadOverview(quiet) {
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') +
       Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     renderExpiry(list);
+    // 资料缓存与分组下拉：分组名只来自账号行（服务端按 UID 的 profiles.json 汇总），
+    // 这里按字典序去重，末尾固定补「未分组」。
+    accCache = list;
+    accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
+    const gsel = $('accGroup');
+    if (gsel) {
+      const keep = accGroupFilter;
+      gsel.innerHTML = '<option value="">全部分组</option><option value="__ungrouped__">未分组</option>' +
+        accGroups.map(g => '<option value="' + esc(g) + '">' + esc(g) + '</option>').join('');
+      // 选中的组被删光了就退回「全部分组」，否则保持用户的选择。
+      if (keep && keep !== '__ungrouped__' && !accGroups.includes(keep)) {
+        accGroupFilter = ''; gsel.value = '';
+      } else {
+        gsel.value = keep;
+      }
+    }
     renderAccounts(list);
   } catch (e) { if (!quiet) toast(e.message, 'err'); }
 }
@@ -1922,6 +1959,38 @@ function checkinMsg(rs, accounts) {
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
+  // 分组筛选：值来自 overview 返回的 groups（真实分组名 + 末尾补的「未分组」）。
+  // 重建选项时保留当前选中，否则轮询一次就把用户选的组弹回「全部分组」。
+  const accGroupSel = $('accGroup');
+  if (accGroupSel) {
+    accGroupSel.onchange = () => { accGroupFilter = accGroupSel.value; loadOverview(true); };
+  }
+  // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
+  const profVeil = $('profVeil');
+  const closeProf = () => { if (profVeil) profVeil.classList.remove('on'); };
+  if ($('btnProfClose')) $('btnProfClose').onclick = closeProf;
+  if (profVeil) profVeil.addEventListener('click', ev => { if (ev.target === profVeil) closeProf(); });
+  if ($('btnProfSave')) $('btnProfSave').onclick = async () => {
+    const uid = profVeil.dataset.uid || '';
+    const errBox = $('profErr');
+    if (errBox) errBox.hidden = true;
+    const b = $('btnProfSave');
+    b.disabled = true;
+    try {
+      await api('accounts/' + encodeURIComponent(uid) + '/profile', {
+        method: 'PATCH',
+        // 必须 stringify：api() 只设 Content-Type 不做序列化，传对象会被 fetch 转成
+        // "[object Object]" 发出去，服务端解析失败反手一个 400。
+        body: JSON.stringify({ remark: $('profRemark').value, group: $('profGroup').value }),
+      });
+      closeProf();
+      toast('资料已保存', 'ok');
+      loadOverview(true);
+    } catch (e) {
+      if (errBox) { errBox.textContent = e.message; errBox.hidden = false; }
+      else toast(e.message, 'err');
+    } finally { b.disabled = false; }
+  };
   // 导入凭证：粘贴「登录回调链接」或「凭证 JSON」，服务端按首字符分派，与「添加账号」同管线。
   $('btnImport').onclick = async () => {
     const txt = prompt('粘贴「登录回调链接」或「凭证 JSON」：');
@@ -1959,6 +2028,22 @@ function checkinMsg(rs, accounts) {
     if (a === 'unpause' && !confirm('恢复该账号的选号（立刻可被选上）？')) return;
     if (a === 'enable' && !confirm('重新启用该账号，让它立刻参与选号？')) return;
     if (a === 'rotate-device' && !confirm('换一套签到/积分设备指纹？服务端按设备记账，换号即重新计数（9074 风控时用它脱开旧标记）。')) return;
+    // 资料编辑是本地 PATCH（不碰凭证/选号），单独走一条，别混进下面那条通用 POST。
+    if (a === 'profile') {
+      const acc = (accCache || []).find(x => String(x.uid) === String(u));
+      if (!acc) return;
+      profVeil.dataset.uid = u;
+      $('profWho').textContent = (acc.nickname || u) + ' · ' + u;
+      $('profRemark').value = acc.remark || '';
+      $('profGroup').value = acc.group || '';
+      const list = $('profGroupList');
+      if (list) list.innerHTML = (accGroups || []).map(g => '<option value="' + esc(g) + '"></option>').join('');
+      const errBox = $('profErr');
+      if (errBox) errBox.hidden = true;
+      profVeil.classList.add('on');
+      $('profRemark').focus();
+      return;
+    }
     // 凭证预览是只读 GET（服务端只回 token 前缀与长度），不走下面那条 POST 通用路径。
     if (a === 'cred') {
       try {

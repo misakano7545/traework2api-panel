@@ -2,6 +2,7 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 
 	"traework2api/internal/httpauth"
 	"traework2api/internal/pool"
+	"traework2api/internal/profile"
 	"traework2api/internal/reqlog"
 	"traework2api/internal/scheduler"
 	"traework2api/internal/upstream"
@@ -40,6 +42,9 @@ type Config struct {
 	Logs    *Ring
 	Models  func() []map[string]any
 	Usage   *usage.Recorder // 可选，用量台账
+	// Profile 可选，本地面板资料（备注名 / 分组）。nil = 该接口 501、列表不带资料。
+	// 独立文件而非写进凭证：凭证是上游密钥，改动它等于参与 token 生命周期。
+	Profile *profile.Store
 	// RequestLog 可选，请求级指标/归档（运行日志页的「请求记录」）。nil = 该接口 501。
 	RequestLog *reqlog.Recorder
 	ConfigPath string
@@ -107,6 +112,8 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/rotate-device", p.withAuth(p.accountRotateDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/rotate-device-all", p.withAuth(p.rotateDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
+	// 资料是面板本地维护的展示信息，与凭证、运行状态互不影响，因此单独走 PATCH。
+	p.mux.HandleFunc("PATCH /panel/api/accounts/{uid}/profile", p.withAuth(p.accountProfile))
 	// 运维单号动作与批量导入（见 ops.go）。导入端点收「回调链接」或「凭证 JSON」裸文本。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.withAuth(p.accountRefreshToken))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/json", p.withAuth(p.accountCredential))
@@ -220,6 +227,11 @@ type accountRow struct {
 	// TokenExpiresAt access token 到期时刻（Unix 秒）。与 Status.Expire（积分包到期）不是
 	// 一回事：那个是「积分什么时候作废」，这个是「这张票还能用多久」。
 	TokenExpiresAt int64 `json:"token_expires_at,omitempty"`
+	// 本地面板资料（profiles.json）。空值省略，前端按「没设过」显示。
+	// 放在 accountRow 而不是 pool.Status：运行状态回答「能不能用」，资料回答「这是哪个号」，
+	// 混在一起会让所有读 Status 的地方都多背两个展示字段。
+	Remark string `json:"remark,omitempty"`
+	Group  string `json:"group,omitempty"`
 }
 
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) { p.writeOverview(w, nil) }
@@ -248,6 +260,11 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 			rows[i].DeviceID = upstream.UGDeviceID(a)
 			rows[i].DeviceSeed = a.DeviceSeedValue()
 			rows[i].TokenExpiresAt = a.ExpiresAtValue()
+		}
+		if p.cfg.Profile != nil {
+			if e := p.cfg.Profile.Get(st.UID); !e.Empty() {
+				rows[i].Remark, rows[i].Group = e.Remark, e.Group
+			}
 		}
 	}
 	for _, a := range p.cfg.Usage.Snapshot(usagePanelHours, p.nicks()).ByAccount {
@@ -750,6 +767,95 @@ func (p *Panel) accountClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
 }
 
+// accountProfile 改本地资料（备注名 / 分组）。契约见 profile 包注释：
+// 字段缺失 = 不改；"" = 清空；null / {} / 未知字段一律 400。
+// 资料只是展示信息，不动凭证与运行状态——所以单独一条 PATCH，不挂在现有的
+// enable/pause/clear 那一族动作上（那些都会改选号行为）。
+func (p *Panel) accountProfile(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.Profile == nil {
+		writeErr(w, http.StatusNotImplemented, "profile api not available")
+		return
+	}
+	uid, ok := p.uidFrom(w, r)
+	if !ok {
+		return
+	}
+	if _, exists := p.cfg.Pool.Status(uid); !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body failed")
+		return
+	}
+	remark, group, err := parseProfilePatch(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry, err := p.cfg.Profile.Patch(uid, remark, group)
+	if err != nil {
+		// 校验失败是 400；落盘失败是 500——用户必须知道「这次没改成功」。
+		status := http.StatusInternalServerError
+		if errors.Is(err, profile.ErrBadRequest) || errors.Is(err, profile.ErrNoChange) {
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	log.Printf("panel: profile updated uid=%s group=%q remark_set=%v", uid, entry.Group, entry.Remark != "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "remark": entry.Remark, "group": entry.Group})
+}
+
+// parseProfilePatch 只认 remark / group 两个键，其余一律拒绝：
+// 前端手滑多发一个字段，静默忽略会让人以为改成功了。
+func parseProfilePatch(raw []byte) (remark, group *string, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var body map[string]json.RawMessage
+	if err := dec.Decode(&body); err != nil {
+		return nil, nil, fmt.Errorf("请求体不是合法 JSON 对象")
+	}
+	if dec.More() {
+		return nil, nil, fmt.Errorf("请求体只能有一个 JSON 对象")
+	}
+	if len(body) == 0 {
+		return nil, nil, fmt.Errorf("没有要修改的字段")
+	}
+	for key := range body {
+		if key != "remark" && key != "group" {
+			return nil, nil, fmt.Errorf("不认识的字段：%s", key)
+		}
+	}
+	read := func(key string) (*string, error) {
+		raw, ok := body[key]
+		if !ok {
+			return nil, nil // 缺失 = 不改
+		}
+		// 必须显式挡 null：json.Unmarshal 把 null 解成 nil 且**不报错**，
+		// 那就会被上层读成「字段缺失」→ 悄悄变成 no-op，与契约不符。
+		if string(bytes.TrimSpace(raw)) == "null" {
+			return nil, fmt.Errorf("%s 不能是 null，要清空请传空串", key)
+		}
+		var v *string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("%s 必须是字符串", key)
+		}
+		if v == nil {
+			return nil, fmt.Errorf("%s 必须是字符串", key)
+		}
+		return v, nil
+	}
+	if remark, err = read("remark"); err != nil {
+		return nil, nil, err
+	}
+	if group, err = read("group"); err != nil {
+		return nil, nil, err
+	}
+	return remark, group, nil
+}
+
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	uid, ok := p.uidFrom(w, r)
 	if !ok {
@@ -769,6 +875,11 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		writeErr(w, http.StatusInternalServerError, "remove file failed")
 		return
+	}
+	// 账号删了，资料也跟着删：UID 会被上游复用，留着会把别人的备注挂到新号上。
+	// Remove 内部失败只记日志，不影响删除本身（凭证已经删掉，资料残留最多是脏数据）。
+	if p.cfg.Profile != nil {
+		p.cfg.Profile.Remove(uid)
 	}
 	log.Printf("panel: removed uid=%s", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
