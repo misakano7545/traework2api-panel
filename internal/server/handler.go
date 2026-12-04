@@ -1423,8 +1423,10 @@ func (h *Handler) backfillCacheHit(uid, model, sessKey, scope string, upstreamUs
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		bill, ok := h.cfg.Billing.Fetch(ctx, base, token, sessKey)
-		if !ok || !billing.Verify(bill, pt) {
+		// FetchDelta 而不是 Fetch+Verify：账单按 session **累计**，
+		// 严格相等只有首轮能过，后续轮全被丢（实测 3 轮只补进 1 轮）。
+		bill, ok := h.cfg.Billing.FetchDelta(ctx, base, token, sessKey, pt)
+		if !ok || bill.CacheReadTok <= 0 {
 			return
 		}
 		h.cfg.Usage.AddCacheHit(scope, uid, model, bill.CacheReadTok)

@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,6 +56,10 @@ type Client struct {
 	http *http.Client
 	// disabled 由配置开关控制；true 时所有调用立即返回 ok=false。
 	disabled bool
+
+	// mu/last 记录每个会话上一次的账单，用于算增量（见 FetchDelta）。
+	mu   sync.Mutex
+	last map[string]Usage
 }
 
 // New 构造回查客户端。timeout <= 0 时用默认 3 秒。
@@ -66,7 +71,7 @@ func New(timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	return &Client{http: &http.Client{Timeout: timeout}}
+	return &Client{http: &http.Client{Timeout: timeout}, last: make(map[string]Usage, 64)}
 }
 
 // SetDisabled 关闭回查（配置热改用）。
@@ -159,6 +164,66 @@ func (c *Client) Fetch(ctx context.Context, base, accessToken, sessionID string)
 // 用严格相等而不是近似：这是同一个计数器，不一致只可能是串了 turn。
 func Verify(bill Usage, ssePromptTokens int64) bool {
 	return ssePromptTokens > 0 && bill.InputTokens == ssePromptTokens
+}
+
+// maxTracked 记住多少个会话的上次账单。超了整表清空——
+// 这是旁路统计，宁可偶尔漏一轮，也不能无限涨内存。
+const maxTracked = 4096
+
+// FetchDelta 取「本轮」的账单增量。
+//
+// 为什么不是 Fetch + Verify 就够了（2026-12-04 线上实测踩到）：
+//
+//	账单是**按 session 累计**的。同一个 session 打 3 次、每次 prompt 916，
+//	账单返回 input_token=2748（3×916）。用 Verify 的严格相等，只有第 1 次
+//	能通过，第 2、3 次全被丢掉——实测 3 次请求只补进 1 次。
+//
+// 所以正确做法是记住该 session 上一次的账单，用差值判定：
+//
+//	首轮：bill.input == prompt            → 直接用 bill 的 cache_read
+//	后续：bill.input - prev.input == prompt → 用 cache_read 的差值
+//	其余：丢弃（并发/重试/串了别的 turn）
+//
+// 差值还必须保证 cache_read 单调不减，否则说明账单被重置过（新会话复用
+// 同一个 id），本轮丢弃。
+func (c *Client) FetchDelta(ctx context.Context, base, accessToken, sessionID string, ssePromptTokens int64) (Usage, bool) {
+	bill, ok := c.Fetch(ctx, base, accessToken, sessionID)
+	if !ok {
+		return Usage{}, false
+	}
+	if ssePromptTokens <= 0 {
+		return Usage{}, false
+	}
+	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + sessionID
+
+	c.mu.Lock()
+	prev, seen := c.last[key]
+	if len(c.last) > maxTracked {
+		c.last = make(map[string]Usage, 64)
+		seen = false
+	}
+	c.last[key] = bill
+	c.mu.Unlock()
+
+	// 首轮（或这轮就是账单里唯一的 turn）：精确相等。
+	if bill.InputTokens == ssePromptTokens {
+		return bill, true
+	}
+	// 后续轮：账单累积了整条会话，用差值。
+	if seen {
+		dIn := bill.InputTokens - prev.InputTokens
+		dCr := bill.CacheReadTok - prev.CacheReadTok
+		if dIn == ssePromptTokens && dCr >= 0 && dCr <= ssePromptTokens {
+			return Usage{
+				InputTokens:   dIn,
+				OutputTokens:  bill.OutputTokens - prev.OutputTokens,
+				CacheReadTok:  dCr,
+				CacheWriteTok: bill.CacheWriteTok - prev.CacheWriteTok,
+				Credits:       bill.Credits - prev.Credits,
+			}, true
+		}
+	}
+	return Usage{}, false
 }
 
 // String 便于日志排查（不打印 token 明文）。

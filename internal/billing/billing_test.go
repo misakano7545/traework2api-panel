@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -139,5 +140,119 @@ func TestVerifyRequiresExactPrompt(t *testing.T) {
 		if got := Verify(Usage{InputTokens: c.billIn}, c.prompt); got != c.want {
 			t.Fatalf("Verify(in=%d, prompt=%d)=%v，应为 %v", c.billIn, c.prompt, got, c.want)
 		}
+	}
+}
+
+// TestFetchDeltaHandlesCumulativeBill —— 账单按 session 累计，必须用增量。
+//
+// 线上实测：同一 session 打 3 次、每次 prompt 916，账单返回 input_token=2748。
+// 旧实现用严格相等，只有第 1 次通过，第 2、3 次全丢（实测 3 轮只补进 1 轮）。
+func TestFetchDeltaHandlesCumulativeBill(t *testing.T) {
+	// 服务端模拟一条随调用累积的账单
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		// 第 n 次调用：input = n*916，cache_read = n*896
+		resp := map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"credits_float": float64(n) * 0.01,
+				"extra_info": map[string]any{
+					"input_token":      n * 916,
+					"output_token":     n * 10,
+					"cache_read_token": n * 896,
+				},
+			},
+		}
+		b, _ := json.Marshal(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	c := New(5 * time.Second)
+	ctx := context.Background()
+
+	// 三轮，每轮 prompt 都是 916：首轮精确相等，后两轮靠差值
+	for i := 1; i <= 3; i++ {
+		bill, ok := c.FetchDelta(ctx, srv.URL, "tok", "sess-cumulative", 916)
+		if !ok {
+			t.Fatalf("第 %d 轮应当取到增量，实际 ok=false", i)
+		}
+		if bill.InputTokens != 916 {
+			t.Fatalf("第 %d 轮 input 增量应为 916，实际 %d", i, bill.InputTokens)
+		}
+		if bill.CacheReadTok != 896 {
+			t.Fatalf("第 %d 轮 cache_read 增量应为 896，实际 %d", i, bill.CacheReadTok)
+		}
+	}
+}
+
+// TestFetchDeltaRejectsMismatch —— 差值对不上（并发/重试/别的 turn）必须丢弃。
+func TestFetchDeltaRejectsMismatch(t *testing.T) {
+	inputs := []int64{1000, 5000} // 第二次跳得比一次 turn 多很多
+	var mu sync.Mutex
+	i := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		v := inputs[i]
+		if i < len(inputs)-1 {
+			i++
+		}
+		mu.Unlock()
+		b, _ := json.Marshal(map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"extra_info": map[string]any{
+					"input_token": v, "cache_read_token": v / 2,
+				},
+			},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	c := New(5 * time.Second)
+	ctx := context.Background()
+	// 第 1 次：1000 == 1000，取到
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "s1", 1000); !ok {
+		t.Fatal("首轮应取到")
+	}
+	// 第 2 次：账单 5000，与上次 1000 差 4000，但本轮 prompt 是 1000 → 必须丢弃
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "s1", 1000); ok {
+		t.Fatal("差值对不上时不应采纳（会把别的 turn 的缓存算进来）")
+	}
+}
+
+// TestFetchDeltaCacheReadMustNotDecrease —— cache_read 回落说明账单被重置，丢弃。
+func TestFetchDeltaCacheReadMustNotDecrease(t *testing.T) {
+	seq := []struct{ in, cr int64 }{{1000, 900}, {2000, 100}} // 第二轮 cr 反而变小
+	var mu sync.Mutex
+	i := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s := seq[i]
+		if i < len(seq)-1 {
+			i++
+		}
+		mu.Unlock()
+		b, _ := json.Marshal(map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"extra_info": map[string]any{"input_token": s.in, "cache_read_token": s.cr},
+			},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	c := New(5 * time.Second)
+	ctx := context.Background()
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "s2", 1000); !ok {
+		t.Fatal("首轮应取到")
+	}
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "s2", 1000); ok {
+		t.Fatal("cache_read 回落时必须丢弃")
 	}
 }
