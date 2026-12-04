@@ -215,39 +215,47 @@ func ExtractKey(body []byte) string {
 	return deriveKey(obj)
 }
 
-// InjectConversationID 把会话键写进出站 body 的 conversation_id（2026-12-04）。
+// InjectSessionID 把会话键写进出站 body 的 session_id（2026-12-04）。
 //
-// 为什么要做这件事：客户端（DSH / Claude Code 等）大多**不带** conversation_id，
-// 于是 ExtractKey 只能从 system+首条 user 派生一个键——这个键此前只用于**我们本地**
-// 选号，上游完全看不到。而上游的 prompt 缓存是按它自己的 conversation_id 分桶的：
-// 同一个键打过去，上游才认为「还是那条对话」，前缀缓存才命中。
+// 字段名依据：magpie 的 opencode-trae-auth 0.2.64（Trae CN 逆向最完整的一份）
+// 构造请求体时写的是 **session_id**，不是 conversation_id：
 //
-// 实测依据（magpie 的 opencode-trae-auth 0.2.64 注释，它把 conversation_id 与
-// usage/function/messages 并列为 Trae CN 3.4.20 自己的 llm_utils_chat 请求字段）：
-// 不传时 Trae 按自己的规则归因，传了则按我们给的键归因。
+//	body = { messages, function, config_name, model, stream:true,
+//	         request_id: randomUUID(), session_id: session || randomUUID() }
 //
-// 所以：**没有就补上**。已经有的一律不动——客户端自己维护的 id 更准
-// （它知道哪几轮属于同一条对话，我们只能从前缀猜）。
+// 注释原文（plugins#58）说明它的作用：
+//   "session_id is the conversation's, as the IDE keeps one per conversation:
+//    Trae counts a conversation by the session its requests name, and one user
+//    send that takes several steps (a tool result sent back, a retry, another
+//    function answering) is one conversation, not several. It is also the
+//    session the commercial record of a turn is booked under."
 //
-// key 为空（纯图片/无 user 文本，派生不出）时原样返回，不做任何改写。
-func InjectConversationID(body []byte, key string) []byte {
+// 即：Trae 按 session_id **归并对话**（一次用户发送触发的多步工具调用算一条对话），
+// 并据此挂账。本仓此前完全不发这个字段（`git grep session_id` 零命中），
+// 上游只能按自己的规则猜，多步调用可能被记成多条对话。
+//
+// ⚠️ 已实测：**不要指望它提升 prompt 缓存命中**。本仓历史 usage 台账里
+// prompt_cache_hit_tokens 累计恒为 0；显式固定 session_id / conversation_id
+// 连打三次也仍是 0。这条链路（cn:deepseek-v4.1-flash）不做前缀缓存，
+// 注入的价值只在「对话归并 + 挂账口径」，不在省 token。
+//
+// **只认顶层字段**：`metadata.session_id` 是 OpenAI 客户端自己的私有约定，
+// 上游不读 metadata；把它当"已有会话键"会让整条注入静默失效。
+// 客户端顶层已带则一律不动——它自己维护的 id 比我们从前缀猜的准。
+// key 为空（纯图片/无 user 文本，派生不出）时原样返回。
+func InjectSessionID(body []byte, key string) []byte {
 	if key == "" || len(body) == 0 {
 		return body
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
-		return body // 解析不了就不碰：宁可少命中缓存，也不能把请求改坏
+		return body // 解析不了就不碰：宁可少归并，也不能把请求改坏
 	}
-	// 任一形态已存在就退让：客户端/上层已经给了归因依据。
-	if strOrEmpty(obj["conversation_id"]) != "" || strOrEmpty(obj["conversationId"]) != "" {
+	// 只判顶层：metadata 里的同名键是客户端内部用的，上游看不到。
+	if strOrEmpty(obj["session_id"]) != "" || strOrEmpty(obj["sessionId"]) != "" {
 		return body
 	}
-	if meta, ok := obj["metadata"].(map[string]any); ok {
-		if strOrEmpty(meta["conversation_id"]) != "" || strOrEmpty(meta["conversationId"]) != "" {
-			return body
-		}
-	}
-	obj["conversation_id"] = key
+	obj["session_id"] = key
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body

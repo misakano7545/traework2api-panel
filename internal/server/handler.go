@@ -939,7 +939,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	body = setModelInBody(body, configName, h.modelPickOnly(realm, configName))
 	// 会话归因：把（派生或显式）会话键写进上游 conversation_id，让上游 prompt 缓存
 	// 按同一桶命中。客户端已带则一律不动（它比我们猜得准）。
-	body = session.InjectConversationID(body, sessKey)
+	body = session.InjectSessionID(body, sessKey)
 	body = h.applyPrompt(body)
 	// 国际版：没开档位的模型走租户槽位（config_name=槽位 + model=具体模型）。
 	if route, ok := upstream.IntlSlotRoute(configName); ok && realm == auth.RealmIntl {
