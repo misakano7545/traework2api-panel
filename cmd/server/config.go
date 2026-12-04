@@ -62,6 +62,10 @@ type Config struct {
 		TimeoutSeconds int `json:"timeout_seconds"`
 		// HeaderTimeoutSeconds 聊天首字节前上限（长推理预留，不限制整流时长）；<=0 回落 TimeoutSeconds。
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
+		// ModelHeaderTimeoutSeconds 按模型覆盖首字节上限（秒）。键可带 realm: 前缀
+		// （"cn:glm-5.3-flash"）也可写裸名；未命中的模型回落 header_timeout_seconds。
+		// 用途：慢推理模型给 600s、快模型压到 240s，坏号/坏节点更早换，不搞一刀切。
+		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流内空闲上限（持续吐数据不掐）；<=0 回落 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
 		// UserAgent 出站 UA 覆盖；空 = 内置客户端 UA 家族
@@ -433,6 +437,17 @@ func (c *Config) normalize() error {
 	if c.Upstream.HeaderTimeoutSeconds <= 0 {
 		c.Upstream.HeaderTimeoutSeconds = c.Upstream.TimeoutSeconds
 	}
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
+		clean := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))
+		for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" || v <= 0 || v > 3600 {
+				return fmt.Errorf("upstream.model_header_timeout_seconds[%q]: 须为 1..3600 秒", k)
+			}
+			clean[key] = v
+		}
+		c.Upstream.ModelHeaderTimeoutSeconds = clean
+	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
@@ -557,6 +572,39 @@ func ParseBody(base *Config, raw []byte) (*Config, error) {
 //
 // 排程整段都在这里：签到时点/开关/周期刷新是 scheduler 启动时读的（没有运行时 setter），
 // 面板如实提示"改动需重启"，而不是假装立即生效。会话 GC 周期同理。
+// ModelHeaderTimeoutDurations 把按模型的秒表转成 duration 表。
+// 键在 normalize() 里已归一为小写（可带 realm: 前缀），这里直接透传。
+func (c *Config) ModelHeaderTimeoutDurations() map[string]time.Duration {
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(c.Upstream.ModelHeaderTimeoutSeconds))
+	for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > 0 {
+			out[k] = time.Duration(v) * time.Second
+		}
+	}
+	return out
+}
+
+// MaxHeaderTimeoutSeconds 所有模型里的最大首字节上限：只用于 Transport 兜底，
+// 真正裁决在 upstream.Client 的请求级定时器（见 SetHeaderPolicy）。
+func (c *Config) MaxHeaderTimeoutSeconds() int {
+	max := c.Upstream.HeaderTimeoutSeconds
+	for _, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > max {
+			max = v
+		}
+	}
+	if max <= 0 {
+		max = c.Upstream.TimeoutSeconds
+	}
+	if max <= 0 {
+		max = 600
+	}
+	return max
+}
+
 func RestartFields(bound, next *Config) []string {
 	out := []string{}
 	if bound == nil || next == nil {

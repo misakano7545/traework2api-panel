@@ -108,6 +108,9 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	// 认证债务单独一条探针：用 HTTP 状态码给 Uptime Kuma / 负载均衡直接用，
+	// 不必依赖 JSON path 断言（各版本面板的断言语法不一致，运维容易配错）。
+	h.mux.HandleFunc("GET /healthz/auth", h.healthzAuth)
 	if cfg.Panel != nil {
 		mountPanel(h.mux, cfg.Panel)
 	}
@@ -215,8 +218,41 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok"))
+	accounts := h.cfg.Pool.List()
+	healthy := 0
+	for _, a := range accounts {
+		if !a.Disabled && !a.Cooling && !a.Paused {
+			healthy++
+		}
+	}
+	// 保持 200 语义：这是**存活**探针（Docker HEALTHCHECK 直接打它），
+	// 单号冷却/重启加载中都不该被判成容器死亡；无号可用由 chat 的 503 表达。
+	auth := h.cfg.Pool.AuthSummary()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "ok",
+		"healthy":            healthy,
+		"total":              len(accounts),
+		"reauth_required":    auth.ReauthRequired,
+		"restricted":         auth.Restricted,
+		"session_dead":       auth.SessionDead,
+		"access_expiring_7d": auth.AccessExpiring7d,
+		"access_expiring_3d": auth.AccessExpiring3d,
+		"zero_credit":        auth.ZeroCredit,
+		"low_credit":         auth.LowCredit,
+	})
+}
+
+// healthzAuth 认证债务专用探针：0 待重登且 0 封禁才 200。
+//
+// 刻意不把 access_expiring_7d 计入失败：保活链路正常时会自动续期，把它变成
+// 7×24 红灯会让真正的「已死待重登」被淹掉。倒计时只作为字段透出。
+func (h *Handler) healthzAuth(w http.ResponseWriter, r *http.Request) {
+	auth := h.cfg.Pool.AuthSummary()
+	status := http.StatusOK
+	if auth.ReauthRequired > 0 || auth.Restricted > 0 {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, auth)
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {

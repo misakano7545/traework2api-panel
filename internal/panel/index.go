@@ -42,6 +42,8 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	// 面板可能被反向代理挂到公网域名下；别让搜索引擎收录登录页与用量页。
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 }

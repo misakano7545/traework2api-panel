@@ -127,7 +127,7 @@ async function submitKey() {
 }
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', models: '模型', usage: '用量', packages: '积分构成', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', models: '模型', usage: '用量', packages: '积分构成', config: '配置', events: '请求事件', logs: '运行日志' };
 function go(v) {
   navSet(false);
   view = v;
@@ -140,6 +140,7 @@ function go(v) {
   if (v === 'usage') loadUsage(true);
   if (v === 'packages') loadPackages();
   if (v === 'config') loadConfig();
+  if (v === 'events') loadEvents();
   if (v === 'logs') loadLogs();
 }
 
@@ -884,6 +885,251 @@ function bindRequestLogControls() {
   // 时间范围默认「全部历史」：请求记录的历史行为就是"取最近 N 条"，默认收窄会让
   // 打开页面时看到的条数凭空变少。
   if ($('reqRange')) trangeBind('reqRange', loadLogs, '0');
+}
+
+/* ── 请求事件（独立大屏）─────────────────────────────────────────────
+   与「运行日志」里的请求记录表并存：
+     - 运行日志那张 = 进程内最近 N 条 + 时间区间，回答「刚刚发生了什么」；
+     - 这一张 = 归档口径的多列大屏，回答「这一轮到底发了什么、命中多少缓存、
+       是哪个执行器、上下文长什么样」。
+   两者共用同一个 /panel/api/request_logs，区别只在取数与呈现：这里不带时间区间
+   （limit 就是唯一维度，与 WB 的事件页一致），筛选放在前端做（最多 1000 行）。
+   事件条目本身不含 context 字段（本仓 reqlog.Event 没有这一维），所以点行展开时
+   只渲染事件自身的完整字段，而不是伪造一段不存在的会话上下文。 */
+let rawEventsData = [];
+let eventRows = [];          // 当前筛选后的行序，与表格 data-ev 下标一一对应
+
+function eventPref(key, val) {
+  const k = 'tw2a_ev_' + key;
+  try {
+    if (val === undefined) return localStorage.getItem(k) || '';
+    if (val === '') localStorage.removeItem(k); else localStorage.setItem(k, val);
+  } catch (e) {}
+  return '';
+}
+
+async function loadEvents() {
+  const tb = $('eventTableBody');
+  if (!tb) return;
+  const limit = ($('eventFilterLimit') && $('eventFilterLimit').value) || 100;
+  try {
+    const res = await api('request_logs?limit=' + encodeURIComponent(limit));
+    rawEventsData = res.entries || [];
+    populateEventFilters(rawEventsData);
+    renderEventTable();
+  } catch (err) {
+    // 不能把失败渲染成「共 0 条事件」：归档没开和查询出错是两回事。
+    rawEventsData = [];
+    eventRows = [];
+    if ($('eventBadge')) $('eventBadge').textContent = '读取失败';
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
+      (err.status === 501 ? '请求日志未启用（面板未挂载 RequestLog）'
+        : '读取失败：' + esc(err.message || String(err))) + '</td></tr>';
+  }
+}
+
+// populateEventFilters 按当前这批事件重建两个下拉。选项不落盘：模型/来源是一次性
+// 查询条件，记住反而容易指向已经不存在的值（与 WB 事件页同一判断）。
+function populateEventFilters(list) {
+  const modelSel = $('eventFilterModel');
+  const acctSel = $('eventFilterAccount');
+  if (!modelSel || !acctSel) return;
+  const currModel = modelSel.value;
+  const currAcct = acctSel.value;
+  const models = new Set();
+  const accts = new Set();
+  list.forEach(e => {
+    if (e && e.model) models.add(e.model);
+    if (e && e.account) accts.add(e.account);
+  });
+
+  let mOpt = '<option value="">全部（' + models.size + '）</option>';
+  Array.from(models).sort().forEach(m => {
+    mOpt += '<option value="' + esc(m) + '"' + (m === currModel ? ' selected' : '') + '>' + esc(m) + '</option>';
+  });
+  modelSel.innerHTML = mOpt;
+
+  let aOpt = '<option value="">全部（' + accts.size + '）</option>';
+  Array.from(accts).sort().forEach(a => {
+    aOpt += '<option value="' + esc(a) + '"' + (a === currAcct ? ' selected' : '') + '>' + esc(a) + '</option>';
+  });
+  acctSel.innerHTML = aOpt;
+}
+
+function eventSucceeded(e) {
+  if (!e) return false;
+  if (e.ok) return true;
+  const s = Number(e.status || 0);
+  return s >= 200 && s < 300;
+}
+
+function renderEventTable() {
+  const tb = $('eventTableBody');
+  if (!tb) return;
+  const modelFilter = ($('eventFilterModel') && $('eventFilterModel').value) || '';
+  const acctFilter = ($('eventFilterAccount') && $('eventFilterAccount').value) || '';
+  const statusFilter = ($('eventFilterStatus') && $('eventFilterStatus').value) || '';
+
+  const filtered = rawEventsData.filter(e => {
+    if (modelFilter && e.model !== modelFilter) return false;
+    if (acctFilter && e.account !== acctFilter) return false;
+    if (statusFilter === 'success' && !eventSucceeded(e)) return false;
+    if (statusFilter === '429' && Number(e.status) !== 429) return false;
+    if (statusFilter === 'error' && eventSucceeded(e)) return false;
+    return true;
+  });
+
+  if ($('eventBadge')) $('eventBadge').textContent = '共 ' + filtered.length + ' 条事件';
+  if (!filtered.length) {
+    eventRows = [];
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
+      (rawEventsData.length ? '没有符合当前筛选条件的事件' : '暂无请求事件（新请求产生后会出现在这里）') + '</td></tr>';
+    return;
+  }
+
+  eventRows = filtered;
+  tb.innerHTML = filtered.map((e, i) => {
+    const d = e && e.time ? new Date(e.time) : null;
+    const okDate = d && !isNaN(d.getTime());
+    const tStr = okDate ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':') : '—';
+    const dStr = okDate ? (d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate()) : '';
+
+    const acct = (e && e.account) || '';
+    const model = (e && e.model) || '—';
+
+    let resTag = '<span class="tag ok">成功</span>';
+    const status = Number((e && e.status) || 0);
+    if (status === 429) {
+      resTag = '<span class="tag warn">429 限流</span>';
+    } else if (status && !eventSucceeded(e)) {
+      resTag = '<span class="tag bad">' + esc(status) + ' 错误</span>';
+    } else if (!status) {
+      resTag = '<span class="tag mute">—</span>';
+    }
+
+    const proto = (e && e.mode === 'stream') || (e && e.path && String(e.path).includes('responses')) ? 'SSE' : 'POST';
+    const path = String((e && e.path) || '/chat').replace(/^\/v1/, '');
+
+    const dur = fmtMs(e && e.duration_ms);
+    const ttfb = e && e.ttfb_ms ? '首字 ' + fmtMs(e.ttfb_ms) : '—';
+
+    let tps = '—';
+    const comp = Number((e && e.completion_tokens) || 0);
+    if (comp > 0) {
+      const genMs = Math.max(100, Number((e && e.duration_ms) || 0) - Number((e && e.ttfb_ms) || 0));
+      tps = (comp / genMs * 1000).toFixed(1) + ' t/s';
+    }
+
+    const total = Number((e && e.total_tokens) || 0) || (Number((e && e.prompt_tokens) || 0) + comp);
+    const hit = Number((e && e.cache_hit_tokens) || 0);
+    const miss = Number((e && e.cache_miss_tokens) || 0);
+    const cacheRate = cacheRateText(hit, miss);
+    const ip = (e && e.client_ip) || '';
+    const ua = (e && e.user_agent) || '';
+
+    return '<tr data-ev="' + i + '" title="点击查看该请求的完整字段">' +
+      '<td class="time-cell"><div class="t-time">' + esc(tStr) + '</div>' +
+        (dStr ? '<div class="t-date">' + esc(dStr) + '</div>' : '') + '</td>' +
+      '<td><div class="acct-cell"><span>' + esc(acct || '—') + '</span></div></td>' +
+      '<td class="model-cell"><div class="m-name">' + esc(model) + '</div></td>' +
+      '<td>' + resTag + '</td>' +
+      '<td><span class="req-tag">' + esc(proto) + '</span><div class="req-path-sub">' + esc(path) + '</div></td>' +
+      '<td><div class="metric-main">' + esc(dur) + '</div><div class="metric-sub">' + esc(ttfb) + '</div></td>' +
+      '<td><div class="metric-main">' + esc(tps) + '</div></td>' +
+      '<td class="token-cell"><div class="tok-total">' + esc(fmtTok(total)) + '</div>' +
+        '<div class="token-breakdown">' +
+          '<div class="token-breakdown-row"><span class="tok-in">↑ ' + esc(fmtTok(e && e.prompt_tokens)) + '</span></div>' +
+          '<div class="token-breakdown-row"><span class="tok-out">↓ ' + esc(fmtTok(comp)) + '</span></div>' +
+        '</div></td>' +
+      '<td class="cache-cell"><div class="cache-rate">' + esc(cacheRate) + '</div>' +
+        '<div class="cache-breakdown">' +
+          '<div><span class="cache-hit">命中 ' + esc(fmtTok(hit)) + '</span></div>' +
+          '<div><span class="cache-miss">未命中 ' + esc(fmtTok(miss)) + '</span></div>' +
+        '</div></td>' +
+      '<td>' + (ip ? '<code class="ip-mono">' + esc(ip) + '</code>' : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + (ua ? '<div class="ua-cell" title="' + esc(ua) + '">' + esc(ua) + '</div>' : '<span class="muted">—</span>') + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+// renderEventDetail 展开单条事件的全部字段。逐行「键 → 值」，不做美化猜测：
+// 这是排查现场，原值比排版重要（token/credit 这类数值尤其不能被四舍五入藏掉）。
+function renderEventDetail(e) {
+  if (!e) return '<div class="ev-ctx-empty">没有这条事件的数据</div>';
+  const skip = { context: 1 };
+  const rows = Object.keys(e).filter(k => !skip[k]).sort().map(k => {
+    let v = e[k];
+    if (v === null || v === undefined || v === '') return '';
+    if (typeof v === 'object') v = JSON.stringify(v, null, 2);
+    if (typeof v === 'boolean') v = v ? 'true' : 'false';
+    return '<div class="ev-ctx-msg"><span class="ev-ctx-role">' + esc(k) + '</span><pre>' + esc(v) + '</pre></div>';
+  }).filter(Boolean).join('');
+  return '<div class="ev-ctx">' + (rows || '<div class="ev-ctx-empty">这条事件没有可展示的字段</div>') + '</div>';
+}
+
+function bindEventPage() {
+  if ($('eventTableBody')) {
+    $('eventTableBody').onclick = ev => {
+      const tr = ev.target.closest('tr[data-ev]');
+      if (!tr) return;
+      const e = eventRows[Number(tr.dataset.ev)] || null;
+      if ($('evCtxHint')) {
+        const bits = [];
+        if (e && e.time) bits.push(new Date(e.time).toLocaleString('zh-CN', { hour12: false }));
+        if (e && e.path) bits.push(e.path);
+        if (e && e.model) bits.push(e.model);
+        if (e && e.request_id) bits.push('rid ' + e.request_id);
+        $('evCtxHint').textContent = bits.join(' · ');
+      }
+      if ($('evCtxBody')) $('evCtxBody').innerHTML = renderEventDetail(e);
+      if ($('evCtxVeil')) $('evCtxVeil').classList.add('on');
+    };
+  }
+  if ($('btnEvCtxClose')) $('btnEvCtxClose').onclick = () => $('evCtxVeil').classList.remove('on');
+  if ($('evCtxVeil')) {
+    $('evCtxVeil').onclick = ev => { if (ev.target === $('evCtxVeil')) $('evCtxVeil').classList.remove('on'); };
+  }
+
+  if ($('eventFilterModel')) $('eventFilterModel').onchange = renderEventTable;
+  if ($('eventFilterAccount')) $('eventFilterAccount').onchange = renderEventTable;
+  if ($('eventFilterStatus')) {
+    const saved = eventPref('status');
+    if (saved) $('eventFilterStatus').value = saved;
+    $('eventFilterStatus').onchange = () => {
+      eventPref('status', $('eventFilterStatus').value);
+      renderEventTable();
+    };
+  }
+  if ($('eventFilterLimit')) {
+    const saved = eventPref('limit');
+    if (saved) $('eventFilterLimit').value = saved;
+    $('eventFilterLimit').onchange = () => {
+      eventPref('limit', $('eventFilterLimit').value);
+      loadEvents();
+    };
+  }
+  if ($('btnEventClearFilters')) {
+    $('btnEventClearFilters').onclick = () => {
+      if ($('eventFilterModel')) $('eventFilterModel').value = '';
+      if ($('eventFilterAccount')) $('eventFilterAccount').value = '';
+      if ($('eventFilterStatus')) $('eventFilterStatus').value = '';
+      // 记住的状态也是筛选条件的一部分：只清下拉不清偏好，下次打开会把「错误」选回去。
+      eventPref('status', '');
+      renderEventTable();
+    };
+  }
+  if ($('btnEventRefresh')) $('btnEventRefresh').onclick = loadEvents;
+  if ($('btnEventExport')) {
+    $('btnEventExport').onclick = () => {
+      const blob = new Blob([JSON.stringify(rawEventsData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'request-events-' + new Date().toISOString().slice(0, 10) + '.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+  }
 }
 
 /* ── 日志（频道：全部/任务/对话/系统）─────────────────────────────── */
@@ -1805,12 +2051,16 @@ async function finishAdd() {
 /* ── 启动 ─────────────────────────────────────────────────────────── */
 function start() {
   ready = true;
+  // 非 accounts 视图也要刷一次概览：导航栏的在线号数 / 版本号由它渲染，
+  // 只在 accounts 拉会导致停在「用量」页时永远看到登录那一刻的旧数字。
+  if (view !== 'accounts') loadOverview(true);
   go(view);                              // 认证已通过，加载当前视图
   if (refTimer) clearInterval(refTimer);
   refTimer = setInterval(() => {
     if (document.hidden) return;
     if (view === 'accounts') loadOverview(true);
     if (view === 'usage') loadUsage(true);
+    if (view === 'events') loadEvents();
     if (view === 'logs') loadLogs();
   }, 5000);
 }
@@ -1857,6 +2107,7 @@ function boot() {
   $('callback').addEventListener('keydown', e => { if (e.key === 'Enter') finishAdd(); });
   $('btnKey').onclick = submitKey;
   $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitKey(); });
+  bindEventPage();
 
   document.querySelectorAll('.nav a').forEach(a => a.onclick = e => {
     e.preventDefault();
