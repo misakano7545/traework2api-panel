@@ -462,14 +462,30 @@ func TestFetchDeltaSessionTableFullSerializes(t *testing.T) {
 
 	const key = "overflow-key"
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var got []bool
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = c.FetchDelta(ctx, srv.URL, "tok123", "u1", key, 1000)
+			_, ok := c.FetchDelta(ctx, srv.URL, "tok123", "u1", key, 1000)
+			mu.Lock()
+			got = append(got, ok)
+			mu.Unlock()
 		}()
 	}
 	wg.Wait()
+
+	// 表满的语义是「持续不回填」：上游账单明明有效（下面 srv.set 给了 1000/900），
+	// 也必须一个都不报数——否则就是把未知值当命中数写账。
+	for i, ok := range got {
+		if ok {
+			t.Fatalf("第 %d 次：表满时拿到了有效账单却回了 ok=true，等于把未追踪的账写进台账", i)
+		}
+	}
+	if n := c.Failed(FailReconcile); n == 0 {
+		t.Fatalf("表满分支应记 reconcile 诊断（untracked），实际为 0")
+	}
 
 	if got := atomic.LoadInt64(&srv.maxInFlight); got != 1 {
 		t.Fatalf("表满后同一未登记 key 的账单查询并发进入 %d 次，必须串行（复审 P1）", got)

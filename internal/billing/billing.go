@@ -118,7 +118,9 @@ type tracker struct {
 const maxPendingRounds = 32
 
 // maxTracked 最多记住多少个会话的累计状态。超了不再登记新会话（也不淘汰：
-// 淘汰正在被持有的状态会丢血缘），新会话退化为单轮对账。
+// 淘汰正在被持有的状态会丢血缘）。
+// **达到上限后，未登记的会话会一直探测、记 untracked、返回失败——直到 Client
+// 重建才恢复回填**（这是有意的安全降级：宁可长期不回填，也不乱记账）。
 // 串行化不受这个上限影响——锁在 Client 的固定分片里，见 shardCount。
 const maxTracked = 4096
 
@@ -343,8 +345,10 @@ func Verify(bill Usage, ssePromptTokens int64) bool {
 
 // sessionState 取/建某个会话的对账状态。调用方必须持有该 key 的分片锁。
 //
-// 表满时不登记、返回 nil：状态丢失后按 gap 重对齐（少报一次），但**串行
-// 保证不受影响**——锁在分片里，同一 key 的调用方仍然互斥。
+// 表满时不登记、返回 nil：状态丢失后**持续不回填**（不是只少报一轮）——
+// 每个未登记 key 每次都探测、记 untracked、对账失败返回 false。
+// 这是有意的安全降级；**串行保证不受影响**——锁在分片里，同一 key 的调用方
+// 仍然互斥。
 func (c *Client) sessionState(key string) *tracker {
 	c.mu.Lock()
 	defer c.mu.Unlock()
