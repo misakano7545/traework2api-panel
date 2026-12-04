@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"fmt"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,9 @@ type billServer struct {
 	state map[string]billState
 	// hits 收到的请求数（判「到底发没发」）。
 	hits int64
+	// inFlight/maxInFlight 同时在途的请求数峰值：用来判「同一会话是否被并发回查」。
+	inFlight    int64
+	maxInFlight int64
 }
 
 type billState struct {
@@ -41,6 +45,14 @@ func newBillServer(t *testing.T) *billServer {
 	b := &billServer{state: map[string]billState{}}
 	b.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&b.hits, 1)
+		n := atomic.AddInt64(&b.inFlight, 1)
+		defer atomic.AddInt64(&b.inFlight, -1)
+		for {
+			m := atomic.LoadInt64(&b.maxInFlight)
+			if n <= m || atomic.CompareAndSwapInt64(&b.maxInFlight, m, n) {
+				break
+			}
+		}
 		if r.URL.Path != Path {
 			t.Errorf("路径错了: %s，应为 %s", r.URL.Path, Path)
 		}
@@ -382,12 +394,16 @@ func TestFetchDeltaSerializesSameSession(t *testing.T) {
 		t.Fatalf("出现越界增量 %d 次（并发乱序提交）: applied=%d totalCR=%d",
 			decrements, applied, totalCR)
 	}
-	if applied > rounds {
-		t.Fatalf("报数轮数 %d 超过实际轮数 %d（重复记）", applied, rounds)
+	// 真正的「同会话被并发」判据：服务端观察到的同时在途请求峰值必须为 1。
+	// （原来断言 applied > rounds 恒假——每个 goroutine 至多报一次数——
+	//  换成能真正区分「串行」与「各拿一把锁并发」的观测量。）
+	if got := atomic.LoadInt64(&srv.maxInFlight); got != 1 {
+		t.Fatalf("同一 session 的账单查询并发进入 %d 次（必须为 1）: applied=%d totalCR=%d",
+			got, applied, totalCR)
 	}
-	if c.Failed(FailReconcile) == 0 && applied != rounds {
-		// 并发下允许有轮次被安全丢弃（宁可少报），但必须有对账诊断记录。
-		t.Logf("并发下 %d/%d 轮报数，无 reconcile 失败记录", applied, rounds)
+	// 单轮增量上界：12 轮各 1000 prompt / 900 命中，累计命中不可能超过 12*900。
+	if totalCR > int64(rounds)*900 {
+		t.Fatalf("累计命中 %d 超过账单总量 %d（同一轮被重复记）", totalCR, int64(rounds)*900)
 	}
 }
 
@@ -426,6 +442,44 @@ func TestFetchDeltaNoConcurrentRequestsPerSession(t *testing.T) {
 	wg.Wait()
 	if maxInFlight > 1 {
 		t.Fatalf("同一 session 的账单查询并发进入 %d 次，必须串行（复审 P1#2）", maxInFlight)
+	}
+}
+
+// TestFetchDeltaSessionTableFullSerializes —— 复审 P1：sessions 表满（不再登记新
+// 会话）后，同一个未登记 key 的并发回查仍必须串行。串行化若挂在 tracker 自带
+// 的锁上，表满时每次 new 一个 tracker 就会各拿一把锁、并发进入上游。
+func TestFetchDeltaSessionTableFullSerializes(t *testing.T) {
+	srv := newBillServer(t)
+	c := New(5 * time.Second)
+	ctx := context.Background()
+
+	// 塞满 maxTracked：直接写表比发 4096 次请求快得多，也不影响被测逻辑。
+	c.mu.Lock()
+	for i := 0; i < maxTracked; i++ {
+		c.sessions[fmt.Sprintf("filler-%d", i)] = &tracker{}
+	}
+	c.mu.Unlock()
+
+	const key = "overflow-key"
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.FetchDelta(ctx, srv.URL, "tok123", "u1", key, 1000)
+		}()
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&srv.maxInFlight); got != 1 {
+		t.Fatalf("表满后同一未登记 key 的账单查询并发进入 %d 次，必须串行（复审 P1）", got)
+	}
+	// 表满只影响累计状态（可接受降级），不能再往表里塞：上限必须守住。
+	c.mu.Lock()
+	n := len(c.sessions)
+	c.mu.Unlock()
+	if n > maxTracked {
+		t.Fatalf("sessions 表 %d 条，超过上限 %d", n, maxTracked)
 	}
 }
 
@@ -516,8 +570,9 @@ func TestFetchDeltaGapRecovery(t *testing.T) {
 	}
 	// pending 必须已清空，不能继续挂着一堆旧轮次。
 	tr := c.sessionState(srv.URL + "|u1|gap")
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	if tr == nil {
+		t.Fatal("会话状态不该在此时丢失")
+	}
 	if len(tr.pending) != 0 || tr.gap {
 		t.Fatalf("恢复后状态未清: pending=%v gap=%v", tr.pending, tr.gap)
 	}

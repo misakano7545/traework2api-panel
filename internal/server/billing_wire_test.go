@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"traework2api/internal/auth"
 	"traework2api/internal/billing"
+	"traework2api/internal/upstream"
 	"traework2api/internal/usage"
 )
 
@@ -132,28 +133,56 @@ func TestBillingSessionIDPrefersUpstream(t *testing.T) {
 	}
 }
 
-// TestBillingClientTimeoutMatchesContext —— 复审 P1#6：handler 用的 context
-// 超时必须与 billing.Client 的 http 超时同源，不能一处 5s 一处配置值。
-func TestBillingClientTimeoutMatchesContext(t *testing.T) {
-	for _, cfgSeconds := range []int{0, 2, 9} {
-		to := time.Duration(cfgSeconds) * time.Second
-		c := billing.New(to)
-		want := to
-		if want <= 0 {
-			want = billing.DefaultTimeout
+// TestBillingBackfillUsesConfiguredTimeout —— 复审 P1#6 / 建议 C：走**真实**
+// 回查路径（backfillCacheHit → FetchDelta → HTTP），断言 handler 用配置超时
+// 建 ctx，而不是硬编码 5s。
+//
+// 手法：配置 30s，服务端故意**睡 6.5s 再回**。若 handler 硬编码 5s，ctx 会在
+// 5s 时把请求掐掉，回填拿不到数；只有真正用了 30s 配置才能等到 6.5s 的响应。
+// （注意 HTTP 客户端的 deadline 不会下发给服务端，所以不能读 r.Context().Deadline()。）
+func TestBillingBackfillUsesConfiguredTimeout(t *testing.T) {
+	const serverDelay = 6500 * time.Millisecond
+	var hits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		time.Sleep(serverDelay)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"extra_info": map[string]any{"input_token": 1000, "cache_read_token": 900},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	const cfgTimeout = 30 * time.Second
+	bill := billing.New(cfgTimeout)
+	up := upstream.New()
+	up.SetAgentHosts(srv.URL, srv.URL)
+	rec := usage.New("")
+	h := NewHandler(Config{
+		Pool:                  testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream:              up,
+		Usage:                 rec,
+		Billing:               bill,
+		BillingMaxConcurrency: 4,
+	})
+
+	// 先用 noteUsage 建出小时桶（生产路径同样先记账再回填），再用它返回的 scope。
+	scope := h.noteUsage("u1", "m", time.Now(), true, map[string]any{
+		"prompt_tokens":     float64(1000),
+		"completion_tokens": float64(1),
+		"total_tokens":      float64(1001),
+	}, &reqTrace{})
+	h.backfillCacheHit("u1", "m", "sess", scope, map[string]any{"prompt_tokens": float64(1000)})
+
+	hope := time.Now().Add(serverDelay + 3*time.Second)
+	for time.Now().Before(hope) {
+		if rec.Snapshot(0, nil).Totals.CacheHitTokens >= 900 {
+			return // 配置超时生效，慢响应被等到
 		}
-		if c.Timeout() != want {
-			t.Fatalf("配置 %ds: Timeout()=%v，应为 %v", cfgSeconds, c.Timeout(), want)
-		}
-		// handler 就是这么建 ctx 的：同一个 c.Timeout()。
-		ctx, cancel := context.WithTimeout(context.Background(), c.Timeout())
-		deadline, ok := ctx.Deadline()
-		cancel()
-		if !ok {
-			t.Fatal("ctx 应有 deadline")
-		}
-		if d := time.Until(deadline); d > want {
-			t.Fatalf("配置 %ds: ctx 超时 %v 超过配置值 %v", cfgSeconds, d, want)
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	t.Fatalf("等了 %v 仍未回填命中（hits=%d）：handler 很可能硬编码了 5s 超时而不是用配置的 %v（复审 P1#6）",
+		serverDelay+3*time.Second, atomic.LoadInt64(&hits), cfgTimeout)
 }

@@ -152,8 +152,15 @@ func main() {
 	if cfg.Billing.Enabled {
 		to := time.Duration(cfg.Billing.TimeoutSeconds) * time.Second
 		billc = billing.New(to)
+		// 并发上限按**实际生效值**打日志（复审 P2）：handler 在 <=0 时回落
+		// billConcurrencyDefault，这里必须与 server.NewHandler 同一口径，
+		// 否则配置写 0 时日志显示 0、实际却是 16。
+		billConc := cfg.Billing.MaxConcurrency
+		if billConc <= 0 {
+			billConc = server.BillConcurrencyDefault
+		}
 		log.Printf("[billing] 缓存命中回查已启用（超时 %v，并发上限 %d）——SSE 报 0 时异步补真值",
-			billc.Timeout(), cfg.Billing.MaxConcurrency)
+			billc.Timeout(), billConc)
 	}
 
 	// 请求记录：内存指标 + 可选 JSONL 归档（面板「运行日志」页的请求记录）。

@@ -1315,6 +1315,10 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 // 命中优于拖垮主链路），并记一个 skipped 诊断计数。
 const billConcurrencyDefault = 16
 
+// BillConcurrencyDefault 供启动日志等处复用同一缺省值（复审 P2：
+// 日志必须打实际生效值，不能打原始配置）。
+const BillConcurrencyDefault = billConcurrencyDefault
+
 // backfillCacheHit 异步回查计费账单，把 SSE 报 0 的缓存命中补进台账（2026-12-04）。
 //
 // 为什么必须回查：Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，

@@ -106,10 +106,6 @@ type diag struct {
 // 是**账单已经落账**的累计值；pending 是已受理但还没在账单里看到的轮次。
 // 回查失败时本轮留在 pending 里，绝不允许下一轮把这份累计命中「代偿」掉。
 type tracker struct {
-	// mu 把「登记 → 查询 → 提交」整段串行化。锁在会话上而不是全局，
-	// 不同会话的回查可以并行，同一会话绝不会乱序提交累计值。
-	mu sync.Mutex
-
 	confirmedIn int64   // 账单已确认的累计 prompt（input_token）
 	confirmedCR int64   // 已归属给台账的累计 cache_read
 	pending     []int64 // 待确认轮次（按登记顺序，每项是该轮 prompt）
@@ -121,9 +117,28 @@ type tracker struct {
 // 直接丢掉待确认列表并标记缺口，避免内存无界；下一次成功只重对齐。
 const maxPendingRounds = 32
 
-// maxTracked 记住多少个会话的累计状态。超了逐条淘汰最老的会话（不清全表，
-// 否则当前会话的状态会被重置，同一会话可能短暂出现两把锁）。
+// maxTracked 最多记住多少个会话的累计状态。超了不再登记新会话（也不淘汰：
+// 淘汰正在被持有的状态会丢血缘），新会话退化为单轮对账。
+// 串行化不受这个上限影响——锁在 Client 的固定分片里，见 shardCount。
 const maxTracked = 4096
+
+// shardCount 会话串行锁的分片数（固定 64）。
+//
+// 为什么不用「每个 tracker 自带一把锁」：sessions 表满后新建的 key 拿不到
+// 稳定的 tracker，如果临时 new 一个，同一个 key 每次都会得到不同的锁，
+// 「登记 → 查询 → 提交」就不再串行（复审 P1）。分片锁是 Client 级的固定
+// 资源，同一个 key 永远落在同一把锁上，与表容量无关。
+const shardCount = 64
+
+// shardIndex 把会话 key 映射到固定分片（FNV-1a，免分配）。
+func shardIndex(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h % shardCount)
+}
 
 // Client 回查计费。零值不可用，用 New 构造。
 type Client struct {
@@ -132,10 +147,13 @@ type Client struct {
 	// disabled 由配置开关控制；true 时所有调用立即返回 ok=false。
 	disabled atomic.Bool
 
-	// mu/sessions 按 (账号, gateway, session) 记住累计状态。每个会话自带
-	// 一把锁，把「登记 → 查询 → 提交」整段串行化（复审 P1#2）。
+	// mu 只保护 sessions 这张表本身（短临界区）。
 	mu       sync.Mutex
 	sessions map[string]*tracker
+	// shards 把「登记 → 查询 → 提交」整段按 key 串行化（复审 P1#2）。
+	// 锁是 Client 级的固定分片，同一个 key 永远同一把锁——**与 sessions
+	// 是否登记成功无关**（复审 P1：表满后继续共享串行保证）。
+	shards [shardCount]sync.Mutex
 
 	diag diag
 }
@@ -323,7 +341,10 @@ func Verify(bill Usage, ssePromptTokens int64) bool {
 	return ssePromptTokens > 0 && bill.InputTokens == ssePromptTokens
 }
 
-// sessionState 取/建某个会话的对账状态。
+// sessionState 取/建某个会话的对账状态。调用方必须持有该 key 的分片锁。
+//
+// 表满时不登记、返回 nil：状态丢失后按 gap 重对齐（少报一次），但**串行
+// 保证不受影响**——锁在分片里，同一 key 的调用方仍然互斥。
 func (c *Client) sessionState(key string) *tracker {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -331,10 +352,7 @@ func (c *Client) sessionState(key string) *tracker {
 		return tr
 	}
 	if len(c.sessions) >= maxTracked {
-		// 表满时**不淘汰任何条目**：删掉一个正在被持有的 tracker 会让同一会话
-		// 出现两把锁，串行化保证随即失效（宁可这一轮丢血缘，也不能乱序提交）。
-		// 返回一个不记账的临时状态：它只在本次调用内有效，对不上账就重对齐。
-		return &tracker{}
+		return nil
 	}
 	tr := &tracker{}
 	c.sessions[key] = tr
@@ -365,10 +383,23 @@ func (c *Client) FetchDelta(ctx context.Context, base, accessToken, uid, session
 	}
 	// 账号维度必须进 key：同一 session_id 在不同账号下是两份账单。
 	key := base + "|" + uid + "|" + sessionID
-	tr := c.sessionState(key)
 
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
+	// 串行化用**固定分片锁**，不用 tracker 自带的锁（复审 P1）：
+	// sessions 表满时新 key 拿不到稳定的 tracker，锁必须与表容量解耦，
+	// 否则同一 key 的并发回查会各拿一把锁、乱序提交。
+	idx := shardIndex(key)
+	c.shards[idx].Lock()
+	defer c.shards[idx].Unlock()
+
+	tr := c.sessionState(key)
+	if tr == nil {
+		// 表满：没有跨轮状态可对账，本次不报数（宁可少报）；只做一次探测保证
+		// 行为可观测，并记 reconcile 诊断。串行保证不依赖这里——本次调用仍持
+		// 该 key 的分片锁。
+		_, _ = c.fetchUntil(ctx, base, accessToken, sessionID, 0)
+		c.noteFail(FailReconcile, "untracked")
+		return Usage{}, false
+	}
 
 	// 上次长期失败留下的缺口：本次成功只做重对齐，不报数。
 	if tr.gap {
