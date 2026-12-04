@@ -16,9 +16,10 @@
 //
 // 本实现的取舍：
 //   - **异步**：回查在流结束后另起 goroutine，绝不阻塞客户端；
-//   - **不伪造**：字段对不上（input_token != prompt_tokens）就整条丢弃，
-//     宁可少报也不能把别的 turn 的缓存算到这轮头上；
-//   - **失败静默**：网络/鉴权/上游异常一律保留 SSE 原值，不影响主链路。
+//   - **不伪造**：账单与本地预期累计对不上就整条丢弃，宁可少报也不能把别的
+//     turn 的缓存算到这轮头上；
+//   - **失败静默**：网络/鉴权/上游异常一律保留 SSE 原值，不影响主链路；只留
+//     低基数、限频的诊断计数（不记 token / session / 报文）。
 package billing
 
 import (
@@ -27,9 +28,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,6 +46,15 @@ const Path = "/api/v1/commercial/get_session_usage"
 // maxBody 账单响应上限。单条记录只有几百字节，给 256KB 足够。
 const maxBody = 256 << 10
 
+// DefaultTimeout 单次回查（含内部重试等待）的总时长上限。
+//
+// 5 秒的依据：Trae2api-cn 的 TRAE_CACHE_USAGE_LOOKUP_TIMEOUT_SECONDS 默认 15、
+// 上限 60，但实测本链路账单**立即可查**（0 延迟），5 秒已足够覆盖落账抖动；
+// 再长只会让积压的回查变多。这个值同时用于 http.Client.Timeout 与调用方
+// context（见 Timeout），两处必须一致——否则 handler 的 context 会先截断
+// http.Client，或者反过来让配置的大超时形同虚设。
+const DefaultTimeout = 5 * time.Second
+
 // Usage 一次 turn 的账单口径。
 type Usage struct {
 	InputTokens   int64   // 该 turn 的 prompt 总量
@@ -51,38 +64,171 @@ type Usage struct {
 	Credits       float64 // 结算积分
 }
 
-// Client 回查计费。零值不可用，用 New 构造。
-type Client struct {
-	http *http.Client
-	// disabled 由配置开关控制；true 时所有调用立即返回 ok=false。
-	disabled bool
+// FailKind 回查失败分类（诊断用，低基数）。
+type FailKind string
 
-	// mu/last 记录每个会话上一次的账单，用于算增量（见 FetchDelta）。
-	mu   sync.Mutex
-	last map[string]tracker
+const (
+	// FailNetwork 建请求/传输层失败（含超时、连接被拒）。
+	FailNetwork FailKind = "network"
+	// FailStatus 上游返回非 2xx（detail 里带状态码）。
+	FailStatus FailKind = "status"
+	// FailParse 响应体读不出或 JSON 解析失败（含超大响应）。
+	FailParse FailKind = "parse"
+	// FailEmpty 拿到了合法响应但账单还没落账（input_token<=0）。
+	FailEmpty FailKind = "empty"
+	// FailReconcile 账单与本地累计对不上（差额/多轮/缺口重对齐）。
+	FailReconcile FailKind = "reconcile"
+	// FailSkipped 回查并发已满，本次旁路被跳过（由调用方计）。
+	FailSkipped FailKind = "skipped"
+)
+
+// diagLogInterval 同一类失败日志的最小间隔。限频是为了不在上游长时间
+// 故障时把日志刷爆，同时保证「功能一直不工作」仍然看得见。
+const diagLogInterval = time.Minute
+
+// diag 按类累计失败次数，并对日志限频。
+type diag struct {
+	mu      sync.Mutex
+	counts  map[FailKind]int64
+	lastLog map[FailKind]time.Time
 }
 
-// New 构造回查客户端。timeout <= 0 时用默认 3 秒。
+// tracker 一个会话的累计对账状态。
 //
-// 3 秒的依据：Trae2api-cn 的 TRAE_CACHE_USAGE_LOOKUP_TIMEOUT_SECONDS 默认 15、
-// 上限 60，但实测本链路账单**立即可查**（0 延迟），3 秒已足够覆盖抖动；
-// 再长只会让积压的 goroutine 变多。
+// 为什么要记「累计期望值」而不是「上一次账单」：
+//
+//	账单按 session 累计，且**落账有延迟**——上一轮刚结束就查，可能还是
+//	上上轮的数值。用「与上一次账单做差」在延迟下会算错（同一轮被重复采纳，
+//	或者两轮合并）。改成拿「我们这边的累计 prompt 和」与账单一比，
+//	对不上就重试；账单一次落多轮也自然能对上。
+//
+// 区分「已确认累计」与「待确认轮次」（复审 P1#3）：confirmedIn/confirmedCR
+// 是**账单已经落账**的累计值；pending 是已受理但还没在账单里看到的轮次。
+// 回查失败时本轮留在 pending 里，绝不允许下一轮把这份累计命中「代偿」掉。
+type tracker struct {
+	// mu 把「登记 → 查询 → 提交」整段串行化。锁在会话上而不是全局，
+	// 不同会话的回查可以并行，同一会话绝不会乱序提交累计值。
+	mu sync.Mutex
+
+	confirmedIn int64   // 账单已确认的累计 prompt（input_token）
+	confirmedCR int64   // 已归属给台账的累计 cache_read
+	pending     []int64 // 待确认轮次（按登记顺序，每项是该轮 prompt）
+	// gap 长期失败后置位：下一次成功回查只做重对齐，不报数。
+	gap bool
+}
+
+// maxPendingRounds 一个会话最多挂多少待确认轮次。超了说明账单长时间不可用，
+// 直接丢掉待确认列表并标记缺口，避免内存无界；下一次成功只重对齐。
+const maxPendingRounds = 32
+
+// maxTracked 记住多少个会话的累计状态。超了逐条淘汰最老的会话（不清全表，
+// 否则当前会话的状态会被重置，同一会话可能短暂出现两把锁）。
+const maxTracked = 4096
+
+// Client 回查计费。零值不可用，用 New 构造。
+type Client struct {
+	http    *http.Client
+	timeout time.Duration
+	// disabled 由配置开关控制；true 时所有调用立即返回 ok=false。
+	disabled atomic.Bool
+
+	// mu/sessions 按 (账号, gateway, session) 记住累计状态。每个会话自带
+	// 一把锁，把「登记 → 查询 → 提交」整段串行化（复审 P1#2）。
+	mu       sync.Mutex
+	sessions map[string]*tracker
+
+	diag diag
+}
+
+// New 构造回查客户端。timeout <= 0 时用 DefaultTimeout。
 func New(timeout time.Duration) *Client {
 	if timeout <= 0 {
-		timeout = 3 * time.Second
+		timeout = DefaultTimeout
 	}
-	return &Client{http: &http.Client{Timeout: timeout}, last: make(map[string]tracker, 64)}
+	return &Client{
+		http:     &http.Client{Timeout: timeout},
+		timeout:  timeout,
+		sessions: make(map[string]*tracker, 64),
+		diag: diag{
+			counts:  make(map[FailKind]int64, 8),
+			lastLog: make(map[FailKind]time.Time, 8),
+		},
+	}
+}
+
+// Timeout 回查总超时。调用方的 context 必须用同一个值，否则两处会互相截断。
+func (c *Client) Timeout() time.Duration {
+	if c == nil || c.timeout <= 0 {
+		return DefaultTimeout
+	}
+	return c.timeout
 }
 
 // SetDisabled 关闭回查（配置热改用）。
 func (c *Client) SetDisabled(v bool) {
 	if c != nil {
-		c.disabled = v
+		c.disabled.Store(v)
 	}
 }
 
 // Disabled 报告是否已关闭。
-func (c *Client) Disabled() bool { return c == nil || c.disabled }
+func (c *Client) Disabled() bool { return c == nil || c.disabled.Load() }
+
+// Failures 返回各失败类型的累计次数（诊断面板/测试用，只读快照）。
+func (c *Client) Failures() map[FailKind]int64 {
+	out := map[FailKind]int64{}
+	if c == nil {
+		return out
+	}
+	c.diag.mu.Lock()
+	defer c.diag.mu.Unlock()
+	for k, v := range c.diag.counts {
+		out[k] = v
+	}
+	return out
+}
+
+// Failed 报告某一类失败累计了多少次（测试断言用）。
+func (c *Client) Failed(kind FailKind) int64 {
+	if c == nil {
+		return 0
+	}
+	c.diag.mu.Lock()
+	defer c.diag.mu.Unlock()
+	return c.diag.counts[kind]
+}
+
+// noteFail 记一次失败：计数 + 每类每分钟最多一条日志。
+//
+// detail 必须是**低基数**的短语（状态码、阶段名），由调用方保证不含
+// access token、session id、请求/响应报文。
+func (c *Client) noteFail(kind FailKind, detail string) {
+	if c == nil {
+		return
+	}
+	now := time.Now()
+	c.diag.mu.Lock()
+	c.diag.counts[kind]++
+	n := c.diag.counts[kind]
+	last := c.diag.lastLog[kind]
+	quiet := !last.IsZero() && now.Sub(last) < diagLogInterval
+	if !quiet {
+		c.diag.lastLog[kind] = now
+	}
+	c.diag.mu.Unlock()
+	if quiet {
+		return
+	}
+	if detail == "" {
+		log.Printf("[billing] 回查失败 kind=%s 累计=%d（同类日志每 %v 最多一条）", kind, n, diagLogInterval)
+		return
+	}
+	log.Printf("[billing] 回查失败 kind=%s detail=%s 累计=%d（同类日志每 %v 最多一条）", kind, detail, n, diagLogInterval)
+}
+
+// NoteSkip 记一次「并发已满，本次回查被跳过」。由调用方（handler）在拿不到
+// 回查名额时调用，和内部失败共用同一套限频日志，避免两处各写一份。
+func (c *Client) NoteSkip() { c.noteFail(FailSkipped, "") }
 
 // wire 账单接口的响应外壳。只解我们需要的两层，其余字段忽略——
 // 上游加字段不该让我们解析失败。
@@ -100,9 +246,10 @@ type wire struct {
 }
 
 // Fetch 查一次账单。ok=false 表示拿不到可用数据（网络错/格式变/空记录），
-// 调用方应保留 SSE 原值。**不返回错误**：这是旁路增强，错误没有处理价值。
+// 调用方应保留 SSE 原值。**不向上抛错误**：这是旁路增强，错误没有处理价值，
+// 但会按类计数并限频记一条诊断日志（复审 P1#7）。
 func (c *Client) Fetch(ctx context.Context, base, accessToken, sessionID string) (Usage, bool) {
-	if c == nil || c.disabled || accessToken == "" || sessionID == "" {
+	if c == nil || c.disabled.Load() || accessToken == "" || sessionID == "" {
 		return Usage{}, false
 	}
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
@@ -111,10 +258,12 @@ func (c *Client) Fetch(ctx context.Context, base, accessToken, sessionID string)
 	}
 	payload, err := json.Marshal(map[string]string{"session_id": sessionID})
 	if err != nil {
+		c.noteFail(FailParse, "marshal")
 		return Usage{}, false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+Path, bytes.NewReader(payload))
 	if err != nil {
+		c.noteFail(FailNetwork, "request")
 		return Usage{}, false
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -123,26 +272,31 @@ func (c *Client) Fetch(ctx context.Context, base, accessToken, sessionID string)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.noteFail(FailNetwork, truncate(err.Error(), 120))
 		return Usage{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// 401/404 都按「不可用」处理：前者是 token 过期，后者是路径变了，
-		// 两种情况下静默跳过都是对的（面板退回 SSE 的 0）。
+		// 两种情况都只能跳过（面板退回 SSE 的 0）。日志只留状态码，足够定位。
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		c.noteFail(FailStatus, strconv.Itoa(resp.StatusCode))
 		return Usage{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil || len(raw) > maxBody {
+		c.noteFail(FailParse, "body")
 		return Usage{}, false
 	}
 	var w wire
 	if err := json.Unmarshal(raw, &w); err != nil {
+		c.noteFail(FailParse, "json")
 		return Usage{}, false
 	}
 	ei := w.Session.ExtraInfo
 	// 空记录（上游还没落账）表现为 input_token=0：不是错误，只是没数据。
 	if ei.InputToken <= 0 {
+		c.noteFail(FailEmpty, "")
 		return Usage{}, false
 	}
 	return Usage{
@@ -162,90 +316,122 @@ func (c *Client) Fetch(ctx context.Context, base, accessToken, sessionID string)
 //
 // 判据：账单的 input_token 必须**等于**本次 SSE 报的 prompt_tokens。
 // 用严格相等而不是近似：这是同一个计数器，不一致只可能是串了 turn。
+//
+// 注意：FetchDelta 走的是累计对账（多轮会话必须用增量），因此**不调用**
+// 这个函数；它留给「一次会话只有一轮」的调用方做单轮严格校验。
 func Verify(bill Usage, ssePromptTokens int64) bool {
 	return ssePromptTokens > 0 && bill.InputTokens == ssePromptTokens
 }
 
-// maxTracked 记住多少个会话的累计状态。超了整表清空——
-// 这是旁路统计，宁可偶尔漏一轮，也不能无限涨内存。
-const maxTracked = 4096
-
-// tracker 一个会话的累计对账状态。
-//
-// 为什么要记「累计期望值」而不是「上一次账单」：
-//   账单按 session 累计，且**落账有延迟**——上一轮刚结束就查，可能还是
-//   上上轮的数值。用「与上一次账单做差」在延迟下会算错（同一轮被重复采纳，
-//   或者两轮合并）。改成拿「我们这边的累计 prompt 和」与账单一比，
-//   对不上就重试；账单一次落多轮也自然能对上。
-type tracker struct {
-	expected   int64 // 本会话累计 prompt（我们已受理的轮次之和）
-	acceptedCR int64 // 已归属给台账的累计 cache_read
+// sessionState 取/建某个会话的对账状态。
+func (c *Client) sessionState(key string) *tracker {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tr := c.sessions[key]; tr != nil {
+		return tr
+	}
+	if len(c.sessions) >= maxTracked {
+		// 表满时**不淘汰任何条目**：删掉一个正在被持有的 tracker 会让同一会话
+		// 出现两把锁，串行化保证随即失效（宁可这一轮丢血缘，也不能乱序提交）。
+		// 返回一个不记账的临时状态：它只在本次调用内有效，对不上账就重对齐。
+		return &tracker{}
+	}
+	tr := &tracker{}
+	c.sessions[key] = tr
+	return tr
 }
 
 // FetchDelta 取「本轮」的账单增量。
 //
-// 逻辑：
+// 对账模型（复审 P1#2/#3 修定）：
 //
-//	expected += 本轮 prompt
-//	账单 input 必须**等于** expected，才算「账已经落到本轮」
-//	本轮 cache_read = 账单 cache_read - 已归属 cache_read
+//	confirmedIn/CR  账单**已经确认落账**的累计值
+//	pending         已受理但还没在账单里确认的轮次
+//	want = confirmedIn + sum(pending)
+//
+// 同一 (账号, gateway, session) 的「登记 → 查询 → 提交」整段持锁串行，
+// 因此不存在「较旧快照覆盖已确认新基线」的窗口。
 //
 // 账单没跟上就重试（0 / 300ms / 900ms）——实测落账延迟在百毫秒级。
-// 仍然对不上（漏轮、并发、会话被重置）就按账单重新对齐，本轮不报数。
-func (c *Client) FetchDelta(ctx context.Context, base, accessToken, sessionID string, ssePromptTokens int64) (Usage, bool) {
-	if ssePromptTokens <= 0 {
+// 仍未跟上：本轮留在 pending 里等下一轮一起对，绝不把这份累计命中
+// 让下一轮代偿；一张账单一次追上多轮时无法归属到具体轮次，整段重对齐不报数。
+func (c *Client) FetchDelta(ctx context.Context, base, accessToken, uid, sessionID string, ssePromptTokens int64) (Usage, bool) {
+	if c == nil || c.disabled.Load() || ssePromptTokens <= 0 || sessionID == "" {
 		return Usage{}, false
 	}
-	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + sessionID
-
-	// 先把本轮计入期望值（先登记再查询，避免并发时两轮都当"首轮"）。
-	c.mu.Lock()
-	tr := c.last[key]
-	if len(c.last) > maxTracked {
-		c.last = make(map[string]tracker, 64)
-		tr = tracker{}
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		return Usage{}, false
 	}
-	tr.expected += ssePromptTokens
-	c.last[key] = tr
-	want := tr.expected
-	c.mu.Unlock()
+	// 账号维度必须进 key：同一 session_id 在不同账号下是两份账单。
+	key := base + "|" + uid + "|" + sessionID
+	tr := c.sessionState(key)
 
-	// 账单落账有延迟：对不上就重试几次。
-	var bill Usage
-	var got bool
-	for _, delay := range []time.Duration{0, 300 * time.Millisecond, 900 * time.Millisecond} {
-		if delay > 0 {
-			select {
-			case <-ctx.Done():
-				return Usage{}, false
-			case <-time.After(delay):
-			}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	// 上次长期失败留下的缺口：本次成功只做重对齐，不报数。
+	if tr.gap {
+		bill, ok := c.fetchUntil(ctx, base, accessToken, sessionID, 0)
+		if !ok {
+			return Usage{}, false
 		}
-		bill, got = c.Fetch(ctx, base, accessToken, sessionID)
-		if got && bill.InputTokens >= want {
-			break
-		}
+		tr.confirmedIn, tr.confirmedCR = bill.InputTokens, bill.CacheReadTok
+		tr.pending = nil
+		tr.gap = false
+		c.noteFail(FailReconcile, "gap-realign")
+		return Usage{}, false
 	}
+
+	tr.pending = append(tr.pending, ssePromptTokens)
+	want := tr.confirmedIn
+	for _, p := range tr.pending {
+		want += p
+	}
+
+	bill, got := c.fetchUntil(ctx, base, accessToken, sessionID, want)
 	if !got {
+		// 本轮（以及之前失败的各轮）留在 pending 里：账单没落账不等于没发生。
+		if len(tr.pending) > maxPendingRounds {
+			tr.pending = nil
+			tr.gap = true
+			c.noteFail(FailReconcile, "pending-overflow")
+		}
 		return Usage{}, false
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cur := c.last[key]
-
-	if bill.InputTokens != want {
-		// 对不上：多半是我们漏了轮次（并发/失败/会话被重置）。
-		// 按账单重新对齐，本轮不报数——宁可少一轮，也不能把别人的算进来。
-		c.last[key] = tracker{expected: bill.InputTokens, acceptedCR: bill.CacheReadTok}
+	switch {
+	case bill.InputTokens > want:
+		// 账单里有我们没登记的轮次（并发请求、重试、会话被重置）：整体重对齐，
+		// 本轮不报数——宁可少一轮，也不能把别人的算进来。
+		c.noteFail(FailReconcile, "bill-ahead")
+		tr.confirmedIn, tr.confirmedCR = bill.InputTokens, bill.CacheReadTok
+		tr.pending = nil
+		return Usage{}, false
+	case bill.InputTokens < want:
+		// 重试窗口内账单还没追上：保留 pending，等下一轮再对。
+		c.noteFail(FailReconcile, "bill-lagging")
 		return Usage{}, false
 	}
-	dCR := bill.CacheReadTok - cur.acceptedCR
+
+	// 账单正好追到 want。
+	if len(tr.pending) > 1 {
+		// 一张账单追上多轮：累计 cache_read 无法归属到某一轮，整段不报数并重对齐。
+		c.noteFail(FailReconcile, "multi-round")
+		tr.confirmedIn, tr.confirmedCR = bill.InputTokens, bill.CacheReadTok
+		tr.pending = nil
+		return Usage{}, false
+	}
+	dCR := bill.CacheReadTok - tr.confirmedCR
 	if dCR < 0 || dCR > ssePromptTokens {
-		c.last[key] = tracker{expected: bill.InputTokens, acceptedCR: bill.CacheReadTok}
+		// cache_read 回落 / 增量超过本轮 prompt：账单被重置或串了会话，丢弃重对齐。
+		c.noteFail(FailReconcile, "cache-delta")
+		tr.confirmedIn, tr.confirmedCR = bill.InputTokens, bill.CacheReadTok
+		tr.pending = nil
 		return Usage{}, false
 	}
-	c.last[key] = tracker{expected: want, acceptedCR: bill.CacheReadTok}
+	tr.confirmedIn, tr.confirmedCR = bill.InputTokens, bill.CacheReadTok
+	tr.pending = nil
 	return Usage{
 		InputTokens:   ssePromptTokens,
 		OutputTokens:  bill.OutputTokens, // 仅供参考，不回写台账
@@ -253,6 +439,42 @@ func (c *Client) FetchDelta(ctx context.Context, base, accessToken, sessionID st
 		CacheWriteTok: 0,
 		Credits:       0,
 	}, true
+}
+
+// retryDelays 内部重试的等待序列（首查立即发）。
+//
+// 实测落账延迟在百毫秒级；三次查询共约 1.2s，配合 5s 总超时足够。
+// 抽成字段只为测试：断言「重试确实发生了」不该真的睡 1.2 秒。
+var retryDelays = []time.Duration{0, 300 * time.Millisecond, 900 * time.Millisecond}
+
+// fetchUntil 反复查账单，直到 input 追上 want（want<=0 表示只取一份快照）。
+// 返回最后一次拿到的账单；ok 表示「拿到且达到 want」。
+func (c *Client) fetchUntil(ctx context.Context, base, accessToken, sessionID string, want int64) (Usage, bool) {
+	var bill Usage
+	var got bool
+	for _, delay := range retryDelays {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				c.noteFail(FailNetwork, "ctx-timeout")
+				return bill, false
+			case <-time.After(delay):
+			}
+		}
+		bill, got = c.Fetch(ctx, base, accessToken, sessionID)
+		if got && (want <= 0 || bill.InputTokens >= want) {
+			return bill, true
+		}
+	}
+	return bill, false
+}
+
+// truncate 截短诊断串，避免把长错误整段写进日志。
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 // String 便于日志排查（不打印 token 明文）。

@@ -78,6 +78,7 @@ type SOLOEvent struct {
 	Reasoning    string          // output: 思考链增量
 	ToolCalls    json.RawMessage // output: 工具调用（null 或对象/数组）
 	Usage        map[string]any  // token_usage
+	SessionID    string          // metadata: 上游为本次会话分配的 session_id（账单回查用）
 	FinishReason string          // done
 	ErrorCode    int64           // error
 	ErrorMessage string          // error
@@ -174,6 +175,11 @@ func ParseSOLOLine(eventName, dataLine string) (*SOLOEvent, error) {
 		return nil, err
 	}
 	switch ev.Event {
+	case "metadata":
+		// 上游在这一帧给出真实 session_id；账单按它聚合，比客户端自报的 id 可靠。
+		if v, ok := raw["session_id"].(string); ok {
+			ev.SessionID = v
+		}
 	case "output":
 		if v, ok := raw["response"].(string); ok {
 			ev.Response = v
@@ -283,6 +289,13 @@ func sseLine(br *bufio.Reader) (string, error) {
 // Aggregate 读取完整 SOLO SSE，聚合 response + reasoning + tool_calls + usage，
 // 产出单个 OpenAI chat.completion（非流式）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	resp, _, err := AggregateStat(r)
+	return resp, err
+}
+
+// AggregateStat 同 Aggregate，另外回传下发给客户端的统计（含上游 metadata
+// 里的 session_id，供计费账单回查使用）。
+func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id           string
@@ -293,18 +306,19 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		toolCalls    = map[int]map[string]any{}
 		toolOrder    []int
 		upstreamErr  error
+		sessionID    string
 	)
 	st := &sseState{}
 	for {
 		line, err := sseLine(br)
 		if err != nil && err != io.EOF {
-			return nil, err
+			return nil, nil, err
 		}
 		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
 			switch ev.Event {
 			case "metadata":
-				if id == "" && ev.Usage != nil {
-					// metadata 无 id 可用，保留为空，末尾补 chatcmpl。
+				if ev.SessionID != "" {
+					sessionID = ev.SessionID
 				}
 			case "output":
 				content.WriteString(ev.Response)
@@ -325,11 +339,11 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		}
 	}
 	if upstreamErr != nil {
-		return nil, upstreamErr
+		return nil, nil, upstreamErr
 	}
 	// 空流：一个模型事件都没有（无 output/usage/error）→ 上游空转，交给调用方换号重试。
 	if content.Len() == 0 && reasoning.Len() == 0 && len(toolOrder) == 0 && usage == nil {
-		return nil, ErrEmptyStream
+		return nil, nil, ErrEmptyStream
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -370,7 +384,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 	if usage != nil {
 		resp["usage"] = usage
 	}
-	return resp, nil
+	return resp, &StreamStat{SessionID: sessionID}, nil
 }
 
 // mergeToolCallJSON 把 SOLO output.tool_calls（json.RawMessage，可能 null/对象/数组）
@@ -457,6 +471,10 @@ func sortInts(a []int) {
 // ToolCalls 在**帧写给客户端的那一刻**置 1——客户端中途断开也算它收到过。
 type StreamStat struct {
 	ToolCalls int
+	// SessionID 上游 metadata 事件里的 session_id（没有 metadata 时为空）。
+	// 账单回查按它查，比客户端自报的 id 可靠；只在主线程写，读取发生在
+	// Stream* 返回之后，因此不需要额外同步。
+	SessionID string
 }
 
 // Stream 流式转换：SOLO SSE → OpenAI SSE chunk，每 chunk flush，保证至少一个 [DONE]。
@@ -657,6 +675,11 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 		}
 		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
 			switch ev.Event {
+			case "metadata":
+				// 上游为本次会话分配的 session_id：账单回查要按它查（见 billing 包）。
+				if stat != nil && ev.SessionID != "" {
+					stat.SessionID = ev.SessionID
+				}
 			case "output":
 				if errSent {
 					break // 已写过 error 帧，后面的正文不再追加

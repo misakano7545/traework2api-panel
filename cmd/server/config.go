@@ -42,8 +42,12 @@ type Config struct {
 	// 零值 = 关闭。要开就写 {"enabled": true}（timeout 缺省 5 秒）。
 	Billing struct {
 		Enabled bool `json:"enabled"`
-		// TimeoutSeconds 单次回查的超时（秒）。
+		// TimeoutSeconds 单次回查的超时（秒）。0 = 缺省 5s。只用这一个值：
+		// http.Client.Timeout 与调用方 context 必须同源，否则短的那个先截断。
 		TimeoutSeconds int `json:"timeout_seconds"`
+		// MaxConcurrency 同时在跑的回查数上限（0 = 缺省 16）。满则跳过本次回查，
+		// 不排队、不影响响应（复审 P1#5：无上限 goroutine 会被慢上游拖爆）。
+		MaxConcurrency int `json:"max_concurrency"`
 	} `json:"billing"`
 	AuthDir   string `json:"auth_dir"`   // "./auths"
 	StateFile string `json:"state_file"` // "./data/state.json"
