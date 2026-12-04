@@ -1030,8 +1030,16 @@ function fmtHit(a) {
   if (!s || !pt) return '<span style="color:var(--ink-3)" title="上游没报缓存字段（无样本）">—</span>';
   const hit = Number((a && a.cache_hit_tokens) || 0);
   const r = Math.max(0, Math.min(1, hit / pt)) * 100;
-  return '<span title="命中 ' + fmtNum(hit) + ' / prompt ' + fmtNum(pt) + '（' + s + ' 个样本）">' +
-    r.toFixed(1) + '%</span>';
+  // 两个 0 长得一样但含义完全不同，必须分开说（2026-12-04 实测踩到）：
+  //   samples=0         → 上游没回缓存字段 = 没观测到，显示「—」
+  //   samples>0, hit=0  → 上游**明确回报** 0 命中 = 这条渠道没开前缀缓存
+  // 后者如果只显示「0.0%」，人会以为是面板坏了或者自己没找对地方。
+  const t = hit === 0
+    ? '上游明确回报 0 命中（' + s + ' 个样本，prompt ' + fmtNum(pt) + '）\n' +
+      '即这条渠道未启用前缀缓存——不是面板没统计到。'
+    : '命中 ' + fmtNum(hit) + ' / prompt ' + fmtNum(pt) + '（' + s + ' 个样本）';
+  const label = r.toFixed(1) + '%' + (hit === 0 ? ' <span style="color:var(--ink-3);font-size:11px">未启用</span>' : '');
+  return '<span title="' + esc(t) + '">' + label + '</span>';
 }
 
 /* 用量明细：账号 / 模型两个维度共用一张表 + 页内切换（TRAE 只有这两维，没有 WB 的「按域」）。 */
