@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
-	"traework2api/internal/billing"
 	"traework2api/internal/keyquota"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
@@ -154,13 +153,6 @@ func main() {
 	if strings.TrimSpace(kqPath) == "" {
 		kqPath = filepath.Join(filepath.Dir(cfg.StateFile), "keyquota.json")
 	}
-	// 缓存命中回查（2026-12-04）：默认关闭，配置 billing.enabled=true 才生效。
-	var billc *billing.Client
-	if cfg.Billing.Enabled {
-		to := time.Duration(cfg.Billing.TimeoutSeconds) * time.Second
-		billc = billing.New(to)
-		log.Printf("[billing] 缓存命中回查已启用（超时 %v）——SSE 报 0 时异步补真值", to)
-	}
 	kq := keyquota.New(kqPath)
 	if len(cfg.Keys) > 0 {
 		log.Printf("[keyquota] 多密钥 %d 把，配额台账 %s", len(cfg.Keys), kqPath)
@@ -218,7 +210,6 @@ func main() {
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
 		Keys:              cfg.Keys,
 		KeyQuota:          kq,
-		Billing:           billc,
 		QuotaTotal:        cfg.KeyQuotaTotalDaily,
 	})
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后

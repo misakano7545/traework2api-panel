@@ -51,9 +51,5 @@
   "prompt": {
     "mode": "passthrough",
     "file": ""
-  },
-  "billing": {
-    "enabled": false,
-    "timeout_seconds": 5
   }
 }
