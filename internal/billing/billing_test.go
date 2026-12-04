@@ -256,3 +256,92 @@ func TestFetchDeltaCacheReadMustNotDecrease(t *testing.T) {
 		t.Fatal("cache_read 回落时必须丢弃")
 	}
 }
+
+// TestFetchDeltaToleratesLaggingBill —— 账单落账有延迟，必须等它追上再算。
+//
+// 线上实测（2026-12-04）：4 轮各 2286，账单最终 9144（累计正确），
+// 但前几轮查到的还是旧值，导致 4 轮只补进 2 轮。
+// 修法：按「我们这边的累计期望值」对账，账单没追上就重试。
+func TestFetchDeltaToleratesLaggingBill(t *testing.T) {
+	var mu sync.Mutex
+	var served int64 // 账单当前已落账到的 input 累计
+	pending := int64(0)
+	cache := int64(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		// 第一次查询返回旧账（模拟落账延迟），之后返回新账。
+		if pending > 0 {
+			served = pending
+			pending = 0
+		}
+		in := served
+		cr := cache
+		mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"credits_float": 0.01,
+				"extra_info": map[string]any{
+					"input_token":      in,
+					"output_token":     10,
+					"cache_read_token": cr,
+					"cache_write_token": 0,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := New(3 * time.Second)
+	ctx := context.Background()
+
+	// 三轮：每轮 prompt=1000，cache_read 累计 900/1800/2700。
+	for i := 0; i < 3; i++ {
+		mu.Lock()
+		pending = int64(i+1) * 1000
+		cache = int64(i+1) * 900
+		mu.Unlock()
+
+		u, ok := c.FetchDelta(ctx, srv.URL, "tok", "lag-sess", 1000)
+		if !ok {
+			t.Fatalf("第 %d 轮在账单延迟下丢了（应重试到追上）", i+1)
+		}
+		if u.CacheReadTok != 900 {
+			t.Fatalf("第 %d 轮 cache_read=%d，期望 900", i+1, u.CacheReadTok)
+		}
+	}
+}
+
+// TestFetchDeltaRealignsAfterGap —— 中间漏了一轮（并发/失败），必须重新对齐而不是算错。
+func TestFetchDeltaRealignsAfterGap(t *testing.T) {
+	bill := int64(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"user_usage_group_by_session": map[string]any{
+				"credits_float": 0.01,
+				"extra_info": map[string]any{
+					"input_token": bill, "output_token": 5,
+					"cache_read_token": bill, "cache_write_token": 0,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := New(2 * time.Second)
+	ctx := context.Background()
+
+	bill = 1000
+	if u, ok := c.FetchDelta(ctx, srv.URL, "tok", "gap", 1000); !ok || u.CacheReadTok != 1000 {
+		t.Fatalf("首轮应成功: ok=%v cr=%d", ok, u.CacheReadTok)
+	}
+	// 中间漏了两轮（账单直接到 4000），我们这边只记 1000+1000=2000 → 对不上。
+	bill = 4000
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "gap", 1000); ok {
+		t.Fatal("累计对不上时必须丢弃，不能把别人的命中算进来")
+	}
+	// 对齐之后：账单 5000，我们期望 4000+1000=5000 → 恢复。
+	bill = 5000
+	if _, ok := c.FetchDelta(ctx, srv.URL, "tok", "gap", 1000); !ok {
+		t.Fatal("重新对齐后应恢复")
+	}
+}

@@ -59,7 +59,7 @@ type Client struct {
 
 	// mu/last 记录每个会话上一次的账单，用于算增量（见 FetchDelta）。
 	mu   sync.Mutex
-	last map[string]Usage
+	last map[string]tracker
 }
 
 // New 构造回查客户端。timeout <= 0 时用默认 3 秒。
@@ -71,7 +71,7 @@ func New(timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	return &Client{http: &http.Client{Timeout: timeout}, last: make(map[string]Usage, 64)}
+	return &Client{http: &http.Client{Timeout: timeout}, last: make(map[string]tracker, 64)}
 }
 
 // SetDisabled 关闭回查（配置热改用）。
@@ -166,64 +166,93 @@ func Verify(bill Usage, ssePromptTokens int64) bool {
 	return ssePromptTokens > 0 && bill.InputTokens == ssePromptTokens
 }
 
-// maxTracked 记住多少个会话的上次账单。超了整表清空——
+// maxTracked 记住多少个会话的累计状态。超了整表清空——
 // 这是旁路统计，宁可偶尔漏一轮，也不能无限涨内存。
 const maxTracked = 4096
 
+// tracker 一个会话的累计对账状态。
+//
+// 为什么要记「累计期望值」而不是「上一次账单」：
+//   账单按 session 累计，且**落账有延迟**——上一轮刚结束就查，可能还是
+//   上上轮的数值。用「与上一次账单做差」在延迟下会算错（同一轮被重复采纳，
+//   或者两轮合并）。改成拿「我们这边的累计 prompt 和」与账单一比，
+//   对不上就重试；账单一次落多轮也自然能对上。
+type tracker struct {
+	expected   int64 // 本会话累计 prompt（我们已受理的轮次之和）
+	acceptedCR int64 // 已归属给台账的累计 cache_read
+}
+
 // FetchDelta 取「本轮」的账单增量。
 //
-// 为什么不是 Fetch + Verify 就够了（2026-12-04 线上实测踩到）：
+// 逻辑：
 //
-//	账单是**按 session 累计**的。同一个 session 打 3 次、每次 prompt 916，
-//	账单返回 input_token=2748（3×916）。用 Verify 的严格相等，只有第 1 次
-//	能通过，第 2、3 次全被丢掉——实测 3 次请求只补进 1 次。
+//	expected += 本轮 prompt
+//	账单 input 必须**等于** expected，才算「账已经落到本轮」
+//	本轮 cache_read = 账单 cache_read - 已归属 cache_read
 //
-// 所以正确做法是记住该 session 上一次的账单，用差值判定：
-//
-//	首轮：bill.input == prompt            → 直接用 bill 的 cache_read
-//	后续：bill.input - prev.input == prompt → 用 cache_read 的差值
-//	其余：丢弃（并发/重试/串了别的 turn）
-//
-// 差值还必须保证 cache_read 单调不减，否则说明账单被重置过（新会话复用
-// 同一个 id），本轮丢弃。
+// 账单没跟上就重试（0 / 300ms / 900ms）——实测落账延迟在百毫秒级。
+// 仍然对不上（漏轮、并发、会话被重置）就按账单重新对齐，本轮不报数。
 func (c *Client) FetchDelta(ctx context.Context, base, accessToken, sessionID string, ssePromptTokens int64) (Usage, bool) {
-	bill, ok := c.Fetch(ctx, base, accessToken, sessionID)
-	if !ok {
-		return Usage{}, false
-	}
 	if ssePromptTokens <= 0 {
 		return Usage{}, false
 	}
 	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + sessionID
 
+	// 先把本轮计入期望值（先登记再查询，避免并发时两轮都当"首轮"）。
 	c.mu.Lock()
-	prev, seen := c.last[key]
+	tr := c.last[key]
 	if len(c.last) > maxTracked {
-		c.last = make(map[string]Usage, 64)
-		seen = false
+		c.last = make(map[string]tracker, 64)
+		tr = tracker{}
 	}
-	c.last[key] = bill
+	tr.expected += ssePromptTokens
+	c.last[key] = tr
+	want := tr.expected
 	c.mu.Unlock()
 
-	// 首轮（或这轮就是账单里唯一的 turn）：精确相等。
-	if bill.InputTokens == ssePromptTokens {
-		return bill, true
-	}
-	// 后续轮：账单累积了整条会话，用差值。
-	if seen {
-		dIn := bill.InputTokens - prev.InputTokens
-		dCr := bill.CacheReadTok - prev.CacheReadTok
-		if dIn == ssePromptTokens && dCr >= 0 && dCr <= ssePromptTokens {
-			return Usage{
-				InputTokens:   dIn,
-				OutputTokens:  bill.OutputTokens - prev.OutputTokens,
-				CacheReadTok:  dCr,
-				CacheWriteTok: bill.CacheWriteTok - prev.CacheWriteTok,
-				Credits:       bill.Credits - prev.Credits,
-			}, true
+	// 账单落账有延迟：对不上就重试几次。
+	var bill Usage
+	var got bool
+	for _, delay := range []time.Duration{0, 300 * time.Millisecond, 900 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return Usage{}, false
+			case <-time.After(delay):
+			}
+		}
+		bill, got = c.Fetch(ctx, base, accessToken, sessionID)
+		if got && bill.InputTokens >= want {
+			break
 		}
 	}
-	return Usage{}, false
+	if !got {
+		return Usage{}, false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.last[key]
+
+	if bill.InputTokens != want {
+		// 对不上：多半是我们漏了轮次（并发/失败/会话被重置）。
+		// 按账单重新对齐，本轮不报数——宁可少一轮，也不能把别人的算进来。
+		c.last[key] = tracker{expected: bill.InputTokens, acceptedCR: bill.CacheReadTok}
+		return Usage{}, false
+	}
+	dCR := bill.CacheReadTok - cur.acceptedCR
+	if dCR < 0 || dCR > ssePromptTokens {
+		c.last[key] = tracker{expected: bill.InputTokens, acceptedCR: bill.CacheReadTok}
+		return Usage{}, false
+	}
+	c.last[key] = tracker{expected: want, acceptedCR: bill.CacheReadTok}
+	return Usage{
+		InputTokens:   ssePromptTokens,
+		OutputTokens:  bill.OutputTokens, // 仅供参考，不回写台账
+		CacheReadTok:  dCR,
+		CacheWriteTok: 0,
+		Credits:       0,
+	}, true
 }
 
 // String 便于日志排查（不打印 token 明文）。
