@@ -41,6 +41,19 @@ type Config struct {
 	// KeyQuotaFile 多密钥日用量的落盘文件（相对 config.json 所在目录）。
 	// 空 = "data/keyquota.json"。只在启动时读路径，改它需重启。
 	KeyQuotaFile string `json:"key_quota_file"`
+	// Billing 缓存命中回查（2026-12-04）。
+	//
+	// Trae 的 SSE token_usage 里 cache_read_input_tokens **恒为 0**，真实命中只在
+	// /api/v1/commercial/get_session_usage 的 extra_info 里（实测多轮会话 97~99%）。
+	// 开启后每条成功请求会**异步**多问一次账单，把命中数补进用量台账；
+	// 响应早已发给客户端，不受影响。
+	//
+	// 零值 = 关闭。要开就写 {"enabled": true}（timeout 缺省 5 秒）。
+	Billing struct {
+		Enabled bool `json:"enabled"`
+		// TimeoutSeconds 单次回查的超时（秒）。实测账单立即可查，5 秒绰绰有余。
+		TimeoutSeconds int `json:"timeout_seconds"`
+	} `json:"billing"`
 	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
 	//
 	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，

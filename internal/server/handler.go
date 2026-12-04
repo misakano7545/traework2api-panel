@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/billing"
 	"traework2api/internal/httpauth"
 	"traework2api/internal/keyquota"
 	"traework2api/internal/pool"
@@ -56,6 +58,10 @@ type Config struct {
 	// QuotaTotal 百分比配额的分母（所有 key 合计的日请求总量）。
 	// 0 = 未配置：此时 "30%" 这类写法解析不出绝对值，按「不限」处理。
 	QuotaTotal int64
+	// Billing 计费账单回查（2026-12-04）：把上游 SSE 报 0 的缓存命中，
+	// 事后从 /api/v1/commercial/get_session_usage 补回来。
+	// nil = 不启用。回查是**异步**的，绝不阻塞响应。
+	Billing *billing.Client
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -1208,6 +1214,8 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		ok := serr == nil && !streamErr
 		h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
+			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
+			h.backfillCacheHit(acct.UID, peek.Model, sessKey, attemptStart, usg)
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Unbind(sessKey)
@@ -1245,7 +1253,9 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
-	h.noteUsage(acct.UID, peek.Model, attemptStart, true, usageOf(resp), tr)
+	usg2 := usageOf(resp)
+	h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg2, tr)
+	h.backfillCacheHit(acct.UID, peek.Model, sessKey, attemptStart, usg2)
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
@@ -1352,6 +1362,63 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 		return
 	}
 	h.cfg.Usage.Add(time.Now(), uid, model, d, ok)
+}
+
+// backfillCacheHit 异步回查计费账单，把 SSE 报 0 的缓存命中补进台账（2026-12-04）。
+//
+// 为什么必须回查：Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，
+// 真实命中只在 /api/v1/commercial/get_session_usage 的 extra_info 里
+// （实测 333 prompt / 256 cache_read；多轮会话稳定 97~99%）。
+// 不回查 = 面板长期把「命中 97%」显示成 0%，等于系统性低估自己。
+//
+// 触发条件（三条同时满足才查，越严越好——这是一次额外的上游请求）：
+//  1. 本轮**成功**且有 prompt_tokens；
+//  2. SSE 没给出非零缓存（给了就说明上游愿意报，不必再问）；
+//  3. 有 session_key——账单按它索引，没有就无从查起。
+//
+// 校验：账单 input_token 必须精确等于本轮 prompt_tokens（见 billing.Verify）。
+// 不等就丢弃：账单按 (账号, session) 聚合，并发/重试会串账，
+// 把别人的命中算到这轮头上比不报更糟。
+//
+// 全程异步：起 goroutine，超时由 billing.Client 自己管；
+// 任何失败都静默保留 SSE 原值，主链路完全不受影响。
+func (h *Handler) backfillCacheHit(uid, model, sessKey string, started time.Time, upstreamUsage map[string]any) {
+	if h.cfg.Billing == nil || h.cfg.Usage == nil || sessKey == "" || upstreamUsage == nil {
+		return
+	}
+	pt, ok := numField(upstreamUsage, "prompt_tokens")
+	if !ok || pt <= 0 {
+		return
+	}
+	// 上游已经报了非零命中 → 无需回查（省一次请求）。
+	if cr, has := numField(upstreamUsage, "cache_read_input_tokens"); has && cr > 0 {
+		return
+	}
+	if cr, has := numField(upstreamUsage, "cached_tokens"); has && cr > 0 {
+		return
+	}
+	a := h.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return
+	}
+	base := h.cfg.Upstream.AgentBaseFor(a)
+	token := a.JWT()
+	if base == "" || token == "" {
+		return
+	}
+	// 桶键必须用**发起请求那一刻**的小时，否则跨整点的回查会写进下一小时。
+	scope := usage.HourScope(started)
+	uid, model = uid, model
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		bill, ok := h.cfg.Billing.Fetch(ctx, base, token, sessKey)
+		if !ok || !billing.Verify(bill, pt) {
+			return
+		}
+		h.cfg.Usage.AddCacheHit(scope, uid, model, bill.CacheReadTok)
+	}()
 }
 
 // toolCallCount 数非流式聚合响应里 choices[0].message.tool_calls 的条数。
