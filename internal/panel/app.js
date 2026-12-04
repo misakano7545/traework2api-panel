@@ -1036,9 +1036,10 @@ function fmtHit(a) {
   // 后者如果只显示「0.0%」，人会以为是面板坏了或者自己没找对地方。
   const t = hit === 0
     ? '上游明确回报 0 命中（' + s + ' 个样本，prompt ' + fmtNum(pt) + '）\n' +
-      '即这条渠道未启用前缀缓存——不是面板没统计到。'
+      '即上游 SSE 不报缓存数——不是没有缓存，也不是面板没统计到。\n' +
+      '（Trae 的真实命中率只能从计费账单查，见 config.billing 回查开关）'
     : '命中 ' + fmtNum(hit) + ' / prompt ' + fmtNum(pt) + '（' + s + ' 个样本）';
-  const label = r.toFixed(1) + '%' + (hit === 0 ? ' <span style="color:var(--ink-3);font-size:11px">未启用</span>' : '');
+  const label = r.toFixed(1) + '%' + (hit === 0 ? ' <span style="color:var(--ink-3);font-size:11px">未上报</span>' : '');
   return '<span title="' + esc(t) + '">' + label + '</span>';
 }
 
