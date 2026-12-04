@@ -723,6 +723,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <button class="xs" id="btnKeepalive" title="立刻对全账号刷新 token（不花积分）">全部保活</button>
           <button class="xs" id="btnImport" title="粘贴「登录回调链接」或「凭证 JSON」导入账号（与「添加账号」同一条换票/落盘管线）">导入凭证</button>
           <button class="xs" id="btnRotateDeviceAll" title="给每个号换一套签到/积分用的设备指纹（9074 风控标记时用；服务端按设备记账，换号即重新计数）">全部换指纹</button>
+          <select id="accGroup" title="按分组筛选（分组是本地面板资料，不影响选号）" style="font-size:12px;padding:2px 4px">
+            <option value="">全部分组</option>
+            <option value="__ungrouped__">未分组</option>
+          </select>
         </header>
         <div class="tbl-wrap">
         <table class="acc">
@@ -1185,6 +1189,33 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <button id="btnAddClose">关闭</button>
       <button id="btnAddFinish" class="primary" hidden>换票并加入</button>
       <button id="btnRefreshLogin" class="primary" hidden>用 refreshToken 加入</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 账号资料：备注名 / 分组。只写本地面板（data/profiles.json），不碰凭证与选号。 -->
+<div class="veil" id="profVeil">
+  <div class="dlg" style="width:420px">
+    <header>
+      <h3>账号资料</h3>
+      <div class="hint" id="profWho"></div>
+    </header>
+    <div class="body">
+      <label class="fld"><span class="lb">备注名</span>
+        <input id="profRemark" maxlength="64" placeholder="例如：主力号 / 备用 / 客户A" autocomplete="off">
+        <span class="hint">给自己看的说明，最多 64 字。留空即清除。</span>
+      </label>
+      <label class="fld"><span class="lb">分组</span>
+        <input id="profGroup" maxlength="32" list="profGroupList" placeholder="例如：免费号 / 付费号" autocomplete="off">
+        <datalist id="profGroupList"></datalist>
+        <span class="hint">用于筛选，最多 32 字。留空即清除。</span>
+      </label>
+      <div class="state err" id="profErr" hidden></div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnProfClose">取消</button>
+      <button id="btnProfSave" class="primary">保存</button>
     </footer>
   </div>
 </div>
