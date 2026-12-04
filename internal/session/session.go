@@ -215,6 +215,46 @@ func ExtractKey(body []byte) string {
 	return deriveKey(obj)
 }
 
+// InjectConversationID 把会话键写进出站 body 的 conversation_id（2026-12-04）。
+//
+// 为什么要做这件事：客户端（DSH / Claude Code 等）大多**不带** conversation_id，
+// 于是 ExtractKey 只能从 system+首条 user 派生一个键——这个键此前只用于**我们本地**
+// 选号，上游完全看不到。而上游的 prompt 缓存是按它自己的 conversation_id 分桶的：
+// 同一个键打过去，上游才认为「还是那条对话」，前缀缓存才命中。
+//
+// 实测依据（magpie 的 opencode-trae-auth 0.2.64 注释，它把 conversation_id 与
+// usage/function/messages 并列为 Trae CN 3.4.20 自己的 llm_utils_chat 请求字段）：
+// 不传时 Trae 按自己的规则归因，传了则按我们给的键归因。
+//
+// 所以：**没有就补上**。已经有的一律不动——客户端自己维护的 id 更准
+// （它知道哪几轮属于同一条对话，我们只能从前缀猜）。
+//
+// key 为空（纯图片/无 user 文本，派生不出）时原样返回，不做任何改写。
+func InjectConversationID(body []byte, key string) []byte {
+	if key == "" || len(body) == 0 {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body // 解析不了就不碰：宁可少命中缓存，也不能把请求改坏
+	}
+	// 任一形态已存在就退让：客户端/上层已经给了归因依据。
+	if strOrEmpty(obj["conversation_id"]) != "" || strOrEmpty(obj["conversationId"]) != "" {
+		return body
+	}
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		if strOrEmpty(meta["conversation_id"]) != "" || strOrEmpty(meta["conversationId"]) != "" {
+			return body
+		}
+	}
+	obj["conversation_id"] = key
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // hasUserIDKey 报告请求是否带 user 维度标识（只用于派生回退闸）。
 func hasUserIDKey(obj map[string]any) bool {
 	if meta, ok := obj["metadata"].(map[string]any); ok {

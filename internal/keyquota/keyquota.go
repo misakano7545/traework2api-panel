@@ -16,8 +16,11 @@ package keyquota
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,9 +30,98 @@ const dayLayout = "2006-01-02"
 
 // Key 一条网关密钥及其配额。Name 是给人看的标识，也是计数键。
 type Key struct {
-	Name          string `json:"name"`
-	Secret        string `json:"key"`
-	DailyRequests int64  `json:"daily_requests"` // 0 = 不限
+	Name   string `json:"name"`
+	Secret string `json:"key"`
+	// DailyRequests 日配额：**绝对次数或百分比**（2026-12-04 增加百分比）。
+	//
+	//	"daily_requests": 2000    绝对次数
+	//	"daily_requests": "30%"   占 key_quota_total_daily 的 30%
+	//	省略 / 0                  不限
+	//
+	// 为什么要百分比形态：总量调大调小时，绝对数得逐个改，容易漏改出一把
+	// 超额的 key；写百分比则跟着总量自动缩放。
+	DailyRequests Quota `json:"daily_requests"`
+}
+
+// Quota 日配额的两种表达（绝对次数 / 百分比），二选一。
+//
+// 反序列化同时接受数字与带 % 的字符串，让手写 config.json 两种写法都能直接用。
+type Quota struct {
+	Abs int64   // 绝对次数
+	Pct float64 // 百分比 0-100（>0 时优先于 Abs）
+	Set bool    // 显式配置过（区分「写了 0」与「没写」）
+}
+
+// UnmarshalJSON 接受 2000 / "2000" / "30%" / null。
+func (q *Quota) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		return nil
+	}
+	if s[0] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return err
+		}
+		str = strings.TrimSpace(str)
+		if str == "" {
+			return nil
+		}
+		if strings.HasSuffix(str, "%") {
+			v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(str, "%")), 64)
+			if err != nil {
+				return fmt.Errorf("daily_requests %q: %w", str, err)
+			}
+			// 0-100 之外一律拒绝：>100 会让单 key 额度超过总量，<0 没意义。
+			// 宁可启动报错，也不要静默算出一个奇怪的上限。
+			if v < 0 || v > 100 {
+				return fmt.Errorf("daily_requests 百分比须在 0-100 之间: %q", str)
+			}
+			q.Pct, q.Abs, q.Set = v, 0, true
+			return nil
+		}
+		v, err := strconv.ParseInt(str, 10, 64)
+		if err != nil {
+			return fmt.Errorf("daily_requests %q: 既不是数字也不是百分比", str)
+		}
+		q.Abs, q.Pct, q.Set = v, 0, true
+		return nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("daily_requests %s: %w", s, err)
+	}
+	if f < 0 {
+		return fmt.Errorf("daily_requests 不能为负: %s", s)
+	}
+	q.Abs, q.Pct, q.Set = int64(f), 0, true
+	return nil
+}
+
+// MarshalJSON 按原形态写回：百分比写 "30%"，否则写数字。
+func (q Quota) MarshalJSON() ([]byte, error) {
+	if !q.Set {
+		return []byte("0"), nil
+	}
+	if q.Pct > 0 {
+		return json.Marshal(fmt.Sprintf("%g%%", q.Pct))
+	}
+	return json.Marshal(q.Abs)
+}
+
+// Resolve 把配额口径解析成**绝对次数**。
+//
+// total <= 0（没配总量）时百分比无法落地：返回 0 = 不限，由调用方在启动日志里
+// 告警。为什么不默认封死：这是自建网关，配额是治理手段不是安全边界；
+// 配错了让它放开跑，比让整条链路 429 到不可用要好。
+func (q Quota) Resolve(total int64) int64 {
+	if q.Pct > 0 {
+		if total <= 0 {
+			return 0
+		}
+		return int64(float64(total) * q.Pct / 100)
+	}
+	return q.Abs
 }
 
 // state 落盘结构。

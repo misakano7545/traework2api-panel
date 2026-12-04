@@ -41,6 +41,12 @@ type Config struct {
 	// KeyQuotaFile 多密钥日用量的落盘文件（相对 config.json 所在目录）。
 	// 空 = "data/keyquota.json"。只在启动时读路径，改它需重启。
 	KeyQuotaFile string `json:"key_quota_file"`
+	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
+	//
+	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，
+	// 则两把的日上限分别是 3000 / 5000 次。
+	// 0 = 未配置：百分比无法解析，按「不限」处理并在启动日志告警。
+	KeyQuotaTotalDaily int64 `json:"key_quota_total_daily"`
 	AuthDir   string `json:"auth_dir"`   // "./auths"
 	StateFile string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。

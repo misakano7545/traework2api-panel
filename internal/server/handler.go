@@ -53,6 +53,9 @@ type Config struct {
 	Keys []keyquota.Key
 	// KeyQuota Key 级日用量计数器；nil = 不做 Key 级限流。
 	KeyQuota *keyquota.Counter
+	// QuotaTotal 百分比配额的分母（所有 key 合计的日请求总量）。
+	// 0 = 未配置：此时 "30%" 这类写法解析不出绝对值，按「不限」处理。
+	QuotaTotal int64
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -152,6 +155,9 @@ type Runtime struct {
 	Keys []keyquota.Key
 	// Quota 多密钥的日用量计数器；nil = 不做 Key 级限流。
 	Quota *keyquota.Counter
+	// QuotaTotal 百分比配额的**分母**（所有 key 合计的日请求总量）。
+	// 0 = 未配置：此时 "30%" 这类写法解析不出绝对值，按「不限」处理。
+	QuotaTotal int64
 }
 
 // keyList 返回 runtime 里的密钥明文列表与对应名字（无多密钥配置时退回单 APIKey）。
@@ -169,11 +175,14 @@ func (rt Runtime) keyList() (secrets, names []string) {
 	return nil, nil
 }
 
-// quotaOf 该 Key 名字的日上限；找不到（旧单密钥/未知名）返回 0 = 不限。
+// quotaOf 该 Key 名字的日上限（**已解析成绝对次数**）；找不到返回 0 = 不限。
+//
+// 百分比形态在这里落地：以 Runtime.QuotaTotal 为分母。总量没配（<=0）时
+// Resolve 返回 0 = 不限（由启动日志告警，见 main.go）。
 func (rt Runtime) quotaOf(name string) int64 {
 	for _, k := range rt.Keys {
 		if k.Name == name {
-			return k.DailyRequests
+			return k.DailyRequests.Resolve(rt.QuotaTotal)
 		}
 	}
 	return 0
@@ -218,6 +227,9 @@ func (h *Handler) runtime() Runtime {
 		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
 		Keys:  h.cfg.Keys,
 		Quota: h.cfg.KeyQuota,
+		// QuotaTotal 也要一起返回：quotaOf 用它解析百分比，漏了就等于
+		// 所有 "30%" 都退化成「不限」（这是 Keys 漏读同一个坑）。
+		QuotaTotal: h.cfg.QuotaTotal,
 	}
 }
 
@@ -925,6 +937,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	peek.Model = configName
 
 	body = setModelInBody(body, configName, h.modelPickOnly(realm, configName))
+	// 会话归因：把（派生或显式）会话键写进上游 conversation_id，让上游 prompt 缓存
+	// 按同一桶命中。客户端已带则一律不动（它比我们猜得准）。
+	body = session.InjectConversationID(body, sessKey)
 	body = h.applyPrompt(body)
 	// 国际版：没开档位的模型走租户槽位（config_name=槽位 + model=具体模型）。
 	if route, ok := upstream.IntlSlotRoute(configName); ok && realm == auth.RealmIntl {

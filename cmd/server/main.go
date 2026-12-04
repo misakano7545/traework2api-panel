@@ -210,6 +210,7 @@ func main() {
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
 		Keys:              cfg.Keys,
 		KeyQuota:          kq,
+		QuotaTotal:        cfg.KeyQuotaTotalDaily,
 	})
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后
 	pn = panel.New(panel.Config{

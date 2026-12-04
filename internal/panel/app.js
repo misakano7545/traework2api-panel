@@ -255,13 +255,57 @@ function ago(t) {
 // uid → 今日是否已签。只在用户点「签到状态」后填充（按需拉取，不吃额度）；未拉取时行上无标记。
 let checkinState = {};
 
+// 账号表排序（2026-12-04 增加）：默认保持服务端顺序（状态优先，异常号浮上来）。
+// 「按剩余额度」用于回答「先把哪个号烧完」——泪痣那种快过期的号就该排最前。
+// 单位不同不混排：美元号（国际 Free）的 used/limit 与国内积分不可换算，
+// 排序时按「剩余占比」参与，缺失额度的一律排到最后（宁可让人看见"没数据"）。
+let accSortMode = 'default';
+
+function creditRatio(a) {
+  if (isUSD(a)) {
+    const lim = Number(a.limit_usd || 0);
+    if (!(lim > 0)) return -1;
+    return Math.max(0, 1 - Number(a.used_usd || 0) / lim);
+  }
+  const total = Number(a.credits_total || 0);
+  if (!(total > 0)) return -1;
+  return Math.max(0, Number(a.credits || 0) / total);
+}
+
+function sortAccounts(list) {
+  const arr = list.slice();
+  switch (accSortMode) {
+    case 'credit-desc':
+      // 剩余占比高的在前；同占比时剩余绝对值大的在前（更耐烧）。
+      arr.sort((x, y) => creditRatio(y) - creditRatio(x) || Number(y.credits || 0) - Number(x.credits || 0));
+      break;
+    case 'credit-asc':
+      arr.sort((x, y) => creditRatio(x) - creditRatio(y) || Number(x.credits || 0) - Number(y.credits || 0));
+      break;
+    case 'expire-asc':
+      // 0/缺失（永不过期或无数据）一律沉底，别让它冒充"今天到期"。
+      arr.sort((x, y) => {
+        const ex = Number(x.expire || 0), ey = Number(y.expire || 0);
+        if (!ex && !ey) return 0;
+        if (!ex) return 1;
+        if (!ey) return -1;
+        return ex - ey;
+      });
+      break;
+    case 'expire-desc':
+      arr.sort((x, y) => Number(y.expire || 0) - Number(x.expire || 0));
+      break;
+  }
+  return arr;
+}
+
 function renderAccounts(list) {
   const tb = $('accBody');
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 Trae 账号</div></td></tr>';
     return;
   }
-  tb.innerHTML = list.map(a => {
+  tb.innerHTML = sortAccounts(list).map(a => {
     const cls = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
     const st = [];
     if (a.disabled) st.push(tag('bad', '已禁用'));
@@ -1922,6 +1966,11 @@ function checkinMsg(rs, accounts) {
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
+  // 排序控件：只改本地渲染顺序，不重新拉数据（轮询会继续按当前模式排）。
+  const accSortSel = $('accSort');
+  if (accSortSel) {
+    accSortSel.onchange = () => { accSortMode = accSortSel.value; loadOverview(true); };
+  }
   // 导入凭证：粘贴「登录回调链接」或「凭证 JSON」，服务端按首字符分派，与「添加账号」同管线。
   $('btnImport').onclick = async () => {
     const txt = prompt('粘贴「登录回调链接」或「凭证 JSON」：');
