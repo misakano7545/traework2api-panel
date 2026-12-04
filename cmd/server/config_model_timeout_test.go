@@ -1,23 +1,35 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+// loadFrom 把 JSON 写进临时文件再走真实的 Load 路径（本仓没有内存版 ParseConfig）。
+func loadFrom(t *testing.T, raw string) (*Config, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatalf("写临时配置失败: %v", err)
+	}
+	return Load(p)
+}
 
 // TestModelHeaderTimeoutNormalize 校验新配置项的归一与校验。
 //
 // 键会被 normalize 成小写并去掉首尾空格；0、负数、>3600、空键名一律拒绝——
 // 宁可启动失败，也不要让运维以为配上了而实际没生效。
 func TestModelHeaderTimeoutNormalize(t *testing.T) {
-	c, err := ParseConfig([]byte(`{
+	c, err := loadFrom(t, `{
 		"upstream": {
 			"model_header_timeout_seconds": {
 				"  GLM-5.3  ": 300,
 				"cn:DeepSeek-V4.1-Flash": 600
 			}
 		}
-	}`))
+	}`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -41,7 +53,7 @@ func TestModelHeaderTimeoutRejects(t *testing.T) {
 		`{"upstream":{"model_header_timeout_seconds":{"   ":300}}}`,
 	}
 	for _, raw := range bad {
-		if _, err := ParseConfig([]byte(raw)); err == nil {
+		if _, err := loadFrom(t, raw); err == nil {
 			t.Errorf("应拒绝: %s", raw)
 		}
 	}
@@ -49,7 +61,7 @@ func TestModelHeaderTimeoutRejects(t *testing.T) {
 
 // TestModelHeaderTimeoutAbsentIsNoop 不配这个键时行为必须与改动前完全一致。
 func TestModelHeaderTimeoutAbsentIsNoop(t *testing.T) {
-	c, err := ParseConfig([]byte(`{}`))
+	c, err := loadFrom(t, `{}`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
