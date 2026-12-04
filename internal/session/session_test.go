@@ -36,6 +36,51 @@ func TestExtractKey(t *testing.T) {
 	}
 }
 
+// TestExtractKeyIgnoresSessionID —— 复审 P1#4 的拦截面：粘性键**不能**被顶层
+// session_id 抢走。它只服务账单回查，混进粘性键会改变账号路由。
+func TestExtractKeyIgnoresSessionID(t *testing.T) {
+	// 顶层 session_id 不得成为粘性键。
+	if got := ExtractKey([]byte(`{"session_id":"s1","messages":[]}`)); got == "s1" {
+		t.Fatalf("session_id 抢了粘性键: %q", got)
+	}
+	if got := ExtractKey([]byte(`{"sessionId":"s1","messages":[]}`)); got == "s1" {
+		t.Fatalf("sessionId 抢了粘性键: %q", got)
+	}
+	// 两种 ID 并存且不同：粘性键必须仍取 conversation_id。
+	mixed := `{"conversation_id":"c1","session_id":"s1","messages":[]}`
+	if got := ExtractKey([]byte(mixed)); got != "c1" {
+		t.Fatalf("并存时粘性键应取 conversation_id，got %q", got)
+	}
+}
+
+// TestBillingSessionID —— 复审 P1#4：账单回查单独提取 session_id。
+func TestBillingSessionID(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		upstreamID string
+		want       string
+	}{
+		{"上游优先", `{"session_id":"client-sid"}`, "upstream-sid", "upstream-sid"},
+		{"顶层", `{"session_id":"s1"}`, "", "s1"},
+		{"驼峰", `{"sessionId":"s2"}`, "", "s2"},
+		{"metadata 下划线", `{"metadata":{"session_id":"s3"}}`, "", "s3"},
+		{"metadata 驼峰", `{"metadata":{"sessionId":"s4"}}`, "", "s4"},
+		// 复合：conversation_id 与 session_id 并存且不同 → 必须取 session_id。
+		{"并存时取 session_id", `{"conversation_id":"c1","session_id":"s5"}`, "", "s5"},
+		{"三者并存", `{"conversation_id":"c1","prompt_cache_key":"p1","session_id":"s6"}`, "", "s6"},
+		// 只有 conversation_id 时，账单键只能为空（不能拿 conversation_id 去查）。
+		{"只有 conversation_id", `{"conversation_id":"c1"}`, "", ""},
+		{"空 body", ``, "", ""},
+		{"坏 JSON", `{not json`, "", ""},
+	}
+	for _, c := range cases {
+		if got := BillingSessionID([]byte(c.body), c.upstreamID); got != c.want {
+			t.Fatalf("%s: BillingSessionID=%q，应为 %q", c.name, got, c.want)
+		}
+	}
+}
+
 // 绑定可解析、TTL 到期即失效、Unbind 生效。
 func TestBindAndTTL(t *testing.T) {
 	r := New(Config{Enabled: true, TTL: time.Hour, GCInterval: time.Hour})

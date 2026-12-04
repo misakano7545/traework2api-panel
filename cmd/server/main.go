@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/billing"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
 	"traework2api/internal/reqlog"
@@ -146,6 +147,22 @@ func main() {
 	defer rec.Stop()
 	log.Printf("[usage] 用量台账 %s（%s）", usagePath, rec.Describe())
 
+	// 缓存命中回查：默认关闭，配置 billing.enabled=true 才生效。
+	var billc *billing.Client
+	if cfg.Billing.Enabled {
+		to := time.Duration(cfg.Billing.TimeoutSeconds) * time.Second
+		billc = billing.New(to)
+		// 并发上限按**实际生效值**打日志（复审 P2）：handler 在 <=0 时回落
+		// billConcurrencyDefault，这里必须与 server.NewHandler 同一口径，
+		// 否则配置写 0 时日志显示 0、实际却是 16。
+		billConc := cfg.Billing.MaxConcurrency
+		if billConc <= 0 {
+			billConc = server.BillConcurrencyDefault
+		}
+		log.Printf("[billing] 缓存命中回查已启用（超时 %v，并发上限 %d）——SSE 报 0 时异步补真值",
+			billc.Timeout(), billConc)
+	}
+
 	// 请求记录：内存指标 + 可选 JSONL 归档（面板「运行日志」页的请求记录）。
 	// 归档目录缺省为 state 文件同级的 requests/（改 state_file 即跟着搬）。
 	rlog := reqlog.New(reqlog.Config{
@@ -195,6 +212,9 @@ func main() {
 		Usage:             rec,
 		RequestLog:        rlog,
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
+		Billing:           billc,
+
+		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
 	})
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后
 	pn = panel.New(panel.Config{
