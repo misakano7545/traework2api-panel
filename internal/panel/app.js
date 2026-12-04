@@ -922,7 +922,7 @@ async function loadEvents() {
     rawEventsData = [];
     eventRows = [];
     if ($('eventBadge')) $('eventBadge').textContent = '读取失败';
-    tb.innerHTML = '<tr><td colspan="12" class="empty">' +
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
       (err.status === 501 ? '请求日志未启用（面板未挂载 RequestLog）'
         : '读取失败：' + esc(err.message || String(err))) + '</td></tr>';
   }
@@ -982,7 +982,7 @@ function renderEventTable() {
   if ($('eventBadge')) $('eventBadge').textContent = '共 ' + filtered.length + ' 条事件';
   if (!filtered.length) {
     eventRows = [];
-    tb.innerHTML = '<tr><td colspan="12" class="empty">' +
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
       (rawEventsData.length ? '没有符合当前筛选条件的事件' : '暂无请求事件（新请求产生后会出现在这里）') + '</td></tr>';
     return;
   }
@@ -1026,14 +1026,12 @@ function renderEventTable() {
     const cacheRate = cacheRateText(hit, miss);
     const ip = (e && e.client_ip) || '';
     const ua = (e && e.user_agent) || '';
-    const effort = (e && e.reasoning_effort) || '';
 
     return '<tr data-ev="' + i + '" title="点击查看该请求的完整字段">' +
       '<td class="time-cell"><div class="t-time">' + esc(tStr) + '</div>' +
         (dStr ? '<div class="t-date">' + esc(dStr) + '</div>' : '') + '</td>' +
       '<td><div class="acct-cell"><span>' + esc(acct || '—') + '</span></div></td>' +
       '<td class="model-cell"><div class="m-name">' + esc(model) + '</div></td>' +
-      '<td>' + (effort ? '<span class="pill-effort">' + esc(effort) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + resTag + '</td>' +
       '<td><span class="req-tag">' + esc(proto) + '</span><div class="req-path-sub">' + esc(path) + '</div></td>' +
       '<td><div class="metric-main">' + esc(dur) + '</div><div class="metric-sub">' + esc(ttfb) + '</div></td>' +
