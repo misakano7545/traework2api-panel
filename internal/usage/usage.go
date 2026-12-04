@@ -445,6 +445,47 @@ type Snapshot struct {
 // 天然不含更早的日桶。
 // hours<=0：全部历史（含已折叠日桶），供「全部历史」选项看长期趋势。
 //
+// AddCacheHit 把一次**事后回查**得到的缓存命中数补进台账（2026-12-04）。
+//
+// 为什么不复用 Add：Add 会把 Req/PT/CT/Lat 全部再累加一遍，而回查补的是
+// **同一个 turn 的第二个数字**，再调 Add 会让请求数翻倍——比不补更糟。
+// 所以这里只碰 CH/CHN。
+//
+// 语义：CHN 是「报了缓存字段的样本数」，回查成功说明这轮确实有缓存观测，
+// 因此 CHN++ 且 CH 加上真实命中数。触发条件保证该轮原本 HasCacheHit=false
+// （SSE 报 0 才回查），所以这里不需要去重。
+//
+// scopeKey 由调用方给出（发起请求那一刻的小时桶），避免回查延迟跨整点
+// 把命中算到下一个小时。
+func (r *Recorder) AddCacheHit(scopeKey, uid, model string, hitTokens int64) {
+	if r == nil || hitTokens <= 0 || scopeKey == "" {
+		return
+	}
+	if model == "" {
+		model = "(unknown)"
+	}
+	key := scopeKey + "|" + uid + "|" + model
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	b := r.buckets[key]
+	if b == nil {
+		// 桶已被 Rollup 折叠成日桶（或进程重启后重建）：
+		// 找不到就放弃——补一个只含缓存数的桶会造出「0 请求却有大命中」的怪行。
+		return
+	}
+	b.CH += hitTokens
+	b.CHN++
+	r.dirty = true
+}
+
+// HourScope 返回 t 所在小时桶的 scope 串（"h:2006-01-02T15"）。
+//
+// 暴露它，是为了让回查能写回**发起请求那一刻**的桶：
+// 账单回查有几百毫秒延迟，正好跨整点时会把命中串到下一小时。
+func HourScope(t time.Time) string { return "h:" + t.Format(hourLayout) }
+
 // nicks 是 uid→昵称映射，仅用于展示。
 func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 	if r == nil {

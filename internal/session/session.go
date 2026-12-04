@@ -191,6 +191,15 @@ func ExtractKey(body []byte) string {
 	if v := strOrEmpty(obj["prompt_cache_key"]); v != "" {
 		return v
 	}
+	// 顶层 session_id：必须认它，否则账单回查派生键永远查不到客户端自己写进
+	// 上游的 session_id 对应的账单（实测回查恒为空）。认了它，会话粘性、
+	// 上游归并、账单回查三者才是同一个键。
+	if v := strOrEmpty(obj["session_id"]); v != "" {
+		return v
+	}
+	if v := strOrEmpty(obj["sessionId"]); v != "" {
+		return v
+	}
 	if hasUserIDKey(obj) {
 		return ""
 	}

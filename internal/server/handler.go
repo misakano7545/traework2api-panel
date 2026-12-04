@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/billing"
 	"traework2api/internal/httpauth"
 	"traework2api/internal/pool"
 	"traework2api/internal/prompt"
@@ -47,6 +49,10 @@ type Config struct {
 	// 是否填调用来源（IP/UA）——比 token 计数敏感，运营可自行决定是否落盘。
 	RequestLog        *reqlog.Recorder
 	RequestClientInfo bool
+	// Billing 计费账单回查（2026-12-04）：把上游 SSE 报 0 的缓存命中，
+	// 事后从 /api/v1/commercial/get_session_usage 补回来。
+	// nil = 不启用。回查是异步的，绝不阻塞响应。
+	Billing *billing.Client
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -1054,13 +1060,13 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	attemptStart := time.Now()
 	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
 	if terr != nil {
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 		h.cfg.Pool.NoteError(acct.UID)
 		return false, terr
 	}
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 		h.noteFailure(acct.UID, peek.Model, kind)
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
@@ -1087,7 +1093,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 换号重试比把空回复当成功更合适（照 Trae2api-cn 的「首事件前空响应可重试」）。
 		// 注意不能算 NoteError：空转不是账号故障，罚它会白白把好号熔断掉。
 		if errors.Is(serr, upstream.ErrEmptyStream) {
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 			return false, serr
 		}
 		// 首包门（照 agent2api forward.rs 的 prefetch_head）：流内错误落在第一帧、
@@ -1096,7 +1102,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		if serr != nil {
 			var se *upstream.SOLOStreamError
 			if errors.As(serr, &se) {
-				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 				return false, serr
 			}
 		}
@@ -1107,7 +1113,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 一个说得清的结果（finish_reason=length），不会停在半截。
 		if serr != nil {
 			if c, ok := w.(interface{ committed() bool }); ok && !c.committed() {
-				h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 				return false, serr
 			}
 		}
@@ -1115,8 +1121,10 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 与回调有没有触发过。不看回调会把 1005 记成成功；反过来拿「有没有 token_usage」
 		// 当判据又会把「正文完整但没给 usage」的回复记成失败并解绑会话粘性。
 		ok := serr == nil && !streamErr
-		h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
+		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
+			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
+			h.backfillCacheHit(acct.UID, peek.Model, sessKey, scope, usg)
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Unbind(sessKey)
@@ -1137,16 +1145,16 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		var se *upstream.SOLOStreamError
 		if errors.As(err, &se) {
 			// 流内错误与 HTTP 级错误走同一张分类表（noteFailure），避免两处口径漂移。
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 			h.noteFailure(acct.UID, peek.Model, se.Kind())
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) {
 			// 同上：空转可换号重试，但不算账号故障（不 NoteError）。
-			h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 			return false, err
 		}
-		h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
@@ -1154,7 +1162,9 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
-	h.noteUsage(acct.UID, peek.Model, attemptStart, true, usageOf(resp), tr)
+	usg2 := usageOf(resp)
+	scope2 := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg2, tr)
+	h.backfillCacheHit(acct.UID, peek.Model, sessKey, scope2, usg2)
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
@@ -1223,7 +1233,7 @@ func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamEr
 // 但「刷新 token 失败」不记：那不是一次对话调用，记进去只会让用量虚高。
 // ok 以「上游是否给了 usage」为准：流内 error 事件（如 1005）响应体正常写完、
 // 函数返回 nil，只有 token_usage 才证明这次真的产出了回复。
-func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace) {
+func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace) string {
 	// 延迟下界 1ms：本地极快响应算 TPS 时不能除以 0。
 	latencyMs := time.Since(started).Milliseconds()
 	if latencyMs < 1 {
@@ -1243,8 +1253,12 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 		d.TotalTokens, d.HasTotal = tt, true
 	}
 	// 缓存命中：SOLO 的 token_usage 用 cache_read_input_tokens 报命中量。
-	// 上游没报这个键就是没有缓存信息（不是 0% 命中），HasCacheHit 保持 false。
-	if ch, has := numField(upstreamUsage, "cache_read_input_tokens"); has {
+	//
+	// 只有 > 0 才算「观测到缓存」：Trae 对这个键永远返回、值恒为 0，
+	// 若把「键存在」当成有样本，就会 CHN++（这里）+ CHN++（backfill 成功时），
+	// 同一个请求被算成两个缓存样本，面板命中率直接减半。
+	// 键存在但为 0 等于「没有缓存信息」，此时交给 backfillCacheHit 去账单里取真值。
+	if ch, has := numField(upstreamUsage, "cache_read_input_tokens"); has && ch > 0 {
 		d.CacheHitTokens, d.HasCacheHit = ch, true
 	}
 	// 请求记录（面板「运行日志」页的请求表）与用量台账吃同一个 Delta：token/积分/缓存命中
@@ -1255,9 +1269,72 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	// 否则这两件事被隐式绑在一起——「没用量台账」会顺带让运行日志的请求行也变成 tok=-。
 	tr.addUsage(model, d)
 	if h.cfg.Usage == nil {
+		return ""
+	}
+	// 桶键在这里一次算定并返回给调用方：回查补的缓存命中必须落进同一个桶。
+	// 两边各自取 time.Now() 会在跨整点的长请求上把分子分母拆到两个小时。
+	now := time.Now()
+	h.cfg.Usage.Add(now, uid, model, d, ok)
+	return usage.HourScope(now)
+}
+
+// backfillCacheHit 异步回查计费账单，把 SSE 报 0 的缓存命中补进台账（2026-12-04）。
+//
+// 为什么必须回查：Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，
+// 真实命中只在 /api/v1/commercial/get_session_usage 的 extra_info 里
+// （实测 333 prompt / 256 cache_read；多轮会话稳定 97~99%）。
+// 不回查 = 面板长期把「命中 97%」显示成 0%，等于系统性低估自己。
+//
+// 触发条件（三条同时满足才查，越严越好——这是一次额外的上游请求）：
+// 1. 本轮成功且有 prompt_tokens；
+// 2. SSE 没给出非零缓存（给了就说明上游愿意报，不必再问）；
+// 3. 有 session_key——账单按它索引，没有就无从查起。
+//
+// 校验：账单按 session 累计，FetchDelta 以「本会话累计期望值」对账，
+// 只有账单 input 追上本轮期望值才采纳（首轮精确相等，后续取差值）。
+// 对不上就丢弃：账单按 (账号, session) 聚合，并发/重试会串账，
+// 把别人的命中算到这轮头上比不报更糟。
+//
+// 全程异步：起 goroutine，超时由 billing.Client 自己管；
+// 任何失败都静默保留 SSE 原值，主链路完全不受影响。
+func (h *Handler) backfillCacheHit(uid, model, sessKey, scope string, upstreamUsage map[string]any) {
+	if h.cfg.Billing == nil || h.cfg.Usage == nil || sessKey == "" || upstreamUsage == nil {
 		return
 	}
-	h.cfg.Usage.Add(time.Now(), uid, model, d, ok)
+	pt, ok := numField(upstreamUsage, "prompt_tokens")
+	if !ok || pt <= 0 {
+		return
+	}
+	// 上游已经报了非零命中 → 无需回查（省一次请求）。
+	if cr, has := numField(upstreamUsage, "cache_read_input_tokens"); has && cr > 0 {
+		return
+	}
+	if cr, has := numField(upstreamUsage, "cached_tokens"); has && cr > 0 {
+		return
+	}
+	a := h.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return
+	}
+	base := h.cfg.Upstream.AgentBaseFor(a)
+	token := a.JWT()
+	if base == "" || token == "" {
+		return
+	}
+	// 桶键由 noteUsage 传入（它写 PT/CT 用的同一个桶），这里不再自己算时间——
+	// 两边各取一次时钟会在跨整点的长请求上把分子分母拆到两个小时。
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// FetchDelta 而不是 Fetch+Verify：账单按 session 累计，
+		// 严格相等只有首轮能过，后续轮全被丢（实测 3 轮只补进 1 轮）。
+		bill, ok := h.cfg.Billing.FetchDelta(ctx, base, token, sessKey, pt)
+		if !ok || bill.CacheReadTok <= 0 {
+			return
+		}
+		h.cfg.Usage.AddCacheHit(scope, uid, model, bill.CacheReadTok)
+	}()
 }
 
 // toolCallCount 数非流式聚合响应里 choices[0].message.tool_calls 的条数。
