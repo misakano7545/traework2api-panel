@@ -308,6 +308,58 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 #reqSummary { flex: 1 1 320px; }
 #reqNote { flex: 0 1 260px; text-align: right; }
 
+/* ── 请求事件（独立大屏；数据取自 /panel/api/request_logs）──────────────
+   与「运行日志」页里的请求记录表并存：那张是「进程内最近 N 条 + 时间区间」的
+   快速视图，这张是跨重启归档的多列大屏（推理强度 / 缓存 / 执行器 / 上下文展开）。
+   配色一律走本仓既有 token，事件标签复用 .tag 三态，不另起一套 .tag-badge。 */
+.events-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 16px 20px 12px; }
+.events-title-wrap h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; font-weight: 600; }
+.events-title-wrap .subtext { font-size: 12px; color: var(--ink-3); margin-top: 4px; }
+.events-badge { background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 11.5px; font-weight: 500; color: var(--ink-2); }
+.events-filter-bar { display: flex; align-items: center; gap: 14px; padding: 12px 20px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; background: var(--surface); }
+.events-filter-group { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+.events-filter-group label { font-weight: 500; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+.events-filter-group select { width: auto; min-width: 140px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 12.5px; outline: none; }
+.events-filter-group select:focus { border-color: var(--accent); }
+.event-tbl-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.event-table { width: 100%; min-width: 1480px; border-collapse: collapse; font-size: 12px; text-align: left; }
+.event-table th { padding: 11px 14px; font-weight: 600; color: var(--ink-3); border-bottom: 1px solid var(--line); font-size: 11.5px; white-space: nowrap; background: var(--surface-2); }
+.event-table td { padding: 12px 14px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; white-space: nowrap; }
+.event-table tbody tr:hover { background: rgba(0, 0, 0, 0.02); }
+.event-table tbody tr[data-ev] { cursor: pointer; }
+.time-cell .t-time { font-weight: 600; color: var(--ink); font-size: 13px; line-height: 1.2; }
+.time-cell .t-date { font-size: 11px; color: var(--ink-3); margin-top: 3px; }
+.acct-cell { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+.model-cell .m-name { font-weight: 600; color: var(--ink); font-size: 12.5px; }
+.pill-effort { background: var(--surface-2); border: 1px solid var(--line); padding: 2px 7px; border-radius: 6px; font-size: 11.5px; color: var(--ink-2); font-weight: 500; }
+.req-tag { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 12px; color: var(--accent); }
+.req-path-sub { font-size: 10.5px; color: var(--ink-3); margin-top: 2px; }
+.metric-main { font-weight: 600; color: var(--ink); font-size: 13px; }
+.metric-sub { font-size: 11px; color: var(--ink-3); margin-top: 2px; }
+.token-cell .tok-total { font-weight: 600; color: var(--ink); font-size: 12.5px; }
+.token-breakdown { display: flex; flex-direction: column; gap: 2px; font-size: 11px; margin-top: 3px; }
+.token-breakdown-row { display: flex; gap: 8px; }
+.tok-in { color: var(--accent); font-weight: 500; }
+.tok-out { color: var(--ok); font-weight: 500; }
+.tok-think { color: #9333ea; font-weight: 500; }
+.cache-cell .cache-rate { font-weight: 600; color: var(--ink); font-size: 12.5px; }
+.cache-breakdown { display: flex; flex-direction: column; gap: 2px; font-size: 11px; margin-top: 3px; }
+.cache-hit { color: var(--warn); font-weight: 500; }
+.cache-miss { color: var(--ink-3); }
+.executor-name { font-weight: 600; color: var(--ink); font-size: 12px; }
+.ip-mono { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
+.ua-cell { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--ink-3); cursor: help; }
+/* 上下文弹窗：一条消息一块，长文 pre-wrap；纵向滚动交给 .dlg .body。 */
+.ev-ctx-msg { margin-bottom: 12px; }
+.ev-ctx-msg:last-child { margin-bottom: 0; }
+.ev-ctx-role { display: inline-block; margin-bottom: 5px; padding: 1px 8px; border-radius: 5px;
+  background: var(--surface-2); border: 1px solid var(--line); font-size: 11.5px;
+  font-weight: 600; color: var(--ink-2); letter-spacing: .3px; }
+.ev-ctx-msg pre { margin: 0; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--line-soft);
+  border-radius: 7px; font: 12px/1.7 var(--mono); color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+.ev-ctx-empty { padding: 26px 8px; text-align: center; color: var(--ink-3); font-size: 12.5px; }
+
 /* ── 配置表单 ─────────────────────────────────────────────────────── */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
@@ -641,6 +693,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
+      <li><a href="#events" data-view="events">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.2h11M2.5 6.4h7.5M2.5 9.6h9M2.5 12.8h5"/><circle cx="12.6" cy="6.4" r="1.5"/></svg>
+        请求事件</a></li>
       <li><a href="#logs" data-view="logs">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.5h11M2.5 8h11M2.5 12.5h7"/></svg>
         运行日志</a></li>
@@ -1078,6 +1133,81 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     </section>
 
     <!-- 日志 -->
+    <!-- 请求事件（独立大屏）：多列并排看推理强度/缓存/执行器，点行展开上下文。
+         与下方「运行日志」里的请求记录表是两个视角，共用 /panel/api/request_logs。 -->
+    <section class="view" id="view-events" hidden>
+      <div class="box">
+        <header class="events-header">
+          <div class="events-title-wrap">
+            <h3>请求事件 <span class="events-badge" id="eventBadge">共 0 条事件</span></h3>
+            <div class="subtext">逐条请求的结果、延时、Token 与缓存命中；点任意一行展开该轮的请求上下文。</div>
+          </div>
+          <span class="grow"></span>
+          <div class="events-actions">
+            <button class="xs ghost" id="btnEventExport" type="button">导出 JSON</button>
+          </div>
+        </header>
+
+        <div class="events-filter-bar">
+          <div class="events-filter-group">
+            <label for="eventFilterModel">模型</label>
+            <select id="eventFilterModel"><option value="">全部</option></select>
+          </div>
+          <div class="events-filter-group">
+            <label for="eventFilterAccount">来源</label>
+            <select id="eventFilterAccount"><option value="">全部</option></select>
+          </div>
+          <div class="events-filter-group">
+            <label for="eventFilterStatus">状态</label>
+            <select id="eventFilterStatus">
+              <option value="">全部</option>
+              <option value="success">成功</option>
+              <option value="429">429 限流</option>
+              <option value="error">错误</option>
+            </select>
+          </div>
+          <button class="xs ghost" id="btnEventClearFilters" type="button">清除筛选</button>
+          <span class="grow"></span>
+          <div class="events-filter-group">
+            <label for="eventFilterLimit">展示</label>
+            <select id="eventFilterLimit">
+              <option value="50">最近 50 条</option>
+              <option value="100" selected>最近 100 条</option>
+              <option value="200">最近 200 条</option>
+              <option value="300">最近 300 条</option>
+              <option value="500">最近 500 条</option>
+              <option value="1000">最近 1000 条</option>
+            </select>
+          </div>
+          <button class="xs primary" id="btnEventRefresh" type="button">刷新</button>
+        </div>
+
+        <div class="event-tbl-wrap">
+          <table class="event-table">
+            <thead>
+              <tr>
+                <th style="min-width: 90px">时间</th>
+                <th style="min-width: 170px">来源</th>
+                <th style="min-width: 170px">模型</th>
+                <th style="min-width: 80px">推理强度</th>
+                <th style="min-width: 100px">结果</th>
+                <th style="min-width: 95px">请求</th>
+                <th style="min-width: 100px">延时</th>
+                <th style="min-width: 90px">生成速度</th>
+                <th style="min-width: 125px">Token</th>
+                <th style="min-width: 115px">缓存</th>
+                <th style="min-width: 120px">客户端 IP</th>
+                <th style="min-width: 180px">用户代理</th>
+              </tr>
+            </thead>
+            <tbody id="eventTableBody">
+              <tr><td colspan="12" class="empty">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="view-logs" hidden>
 <div class="box">
         <header>
@@ -1203,6 +1333,21 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     <footer>
       <span class="grow"></span>
       <button class="primary" id="btnKey">进入</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 请求上下文：从「请求事件」点行打开。内容可能很长，滚动交给 .dlg .body，不挤占表格高度。 -->
+<div class="veil" id="evCtxVeil">
+  <div class="dlg" style="width:880px">
+    <header>
+      <h3>请求上下文</h3>
+      <div class="hint" id="evCtxHint"></div>
+    </header>
+    <div class="body" id="evCtxBody"></div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnEvCtxClose" type="button">关闭</button>
     </footer>
   </div>
 </div>
