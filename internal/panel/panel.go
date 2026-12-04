@@ -112,6 +112,10 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/json", p.withAuth(p.accountCredential))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.accountImport))
 	p.mux.HandleFunc("GET /panel/api/checkin_status", p.withAuth(p.checkinStatus))
+	// 指纹诊断（2026-12-04，只读）：把「哪套指纹真的发给了哪个上游」摊开。
+	// 起因：面板只有 device_seed 一个旋钮，看起来像「换指纹」，但 SOLO 主链路
+	// 的 X-Device-Id 来自登录时固化的 DeviceID，换 seed 对它完全无效。
+	p.mux.HandleFunc("GET /panel/api/fingerprint", p.withAuth(p.fingerprintReport))
 	return p
 }
 

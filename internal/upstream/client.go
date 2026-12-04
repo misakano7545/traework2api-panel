@@ -292,6 +292,14 @@ func (c *Client) agentBaseFor(a *auth.Auth) string {
 	return c.effectiveAgentBase(realm)
 }
 
+// AgentBaseFor 对外暴露账号的 agent 网关基址。
+//
+// 为什么需要：billing 回查（/api/v1/commercial/get_session_usage）挂在**同一个**
+// agent 网关上，但 handler 拿不到 effectiveAgentBase（未导出）。
+// 不从 auth.ApiHost 取——那是换票/用户信息用的 api.trae.cn，打这条路径是 404
+// （2026-12-04 实测）。
+func (c *Client) AgentBaseFor(a *auth.Auth) string { return c.agentBaseFor(a) }
+
 // identFor 账号地区对应的身份版本组（User-Agent / X-Ide-Version / *-Version-Code）。
 //
 // 实现已收敛到 identity.go：这里只做「地区 → 版本对」的转发，别再复制一份判断逻辑

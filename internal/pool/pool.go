@@ -130,6 +130,27 @@ type entry struct {
 	// usedSeq 上次被选中时的池内单调序号（不持久化）。LRU 兜底用它而非墙钟：
 	// 同毫秒内连续选号时 lastUsed 完全相同，墙钟比较退化成恒取第一个候选。
 	usedSeq uint64
+
+	// ── 模型维度软限流（2026-12-04）────────────────────────────────────
+	// 上游 429 是**账号×模型**维度：实测同一账号上，kimi-k3.1-pro 被限流的同时
+	// deepseek-v4.1-flash / glm-5.3-flash 照常出正文。旧实现把 429 记成账号级
+	// until，于是一个模型的限流把整号拉黑 → 调用方「被限流了就换个模型」这个
+	// 最自然的自救方式直接失效（TraeWorkAssistant #206 同款缺陷）。
+	//
+	// modelCool 只在 model 非空时生效；model 为空（上游没回模型名）仍落回
+	// 账号级 until，维持旧语义。
+	modelCool map[string]time.Time
+	// modelSoftStreak 是**每个模型各自的**退避档位。不能复用账号级 softStreak：
+	// 否则模型 A 的 429 会把模型 B 的下一次冷却直接抬到高档位。
+	modelSoftStreak map[string]int
+
+	// ── 单号日上限（2026-12-04）────────────────────────────────────
+	// dayKey 是本地日历日（"2006-01-02"），dayReq 是当天的选中次数。
+	// 语义是「预占」：在选号那一刻就 +1（不是等请求回来再记），否则并发涌入的
+	// 请求会各自看到「还没到上限」而一起越过——这是 codex 指出的必错点。
+	// 失败也计入：目标是限制打上游的次数，不是限制成功回复数。
+	dayKey string
+	dayReq int64
 }
 
 // Limits 池的运行期参数（面板热改，见 ApplyLimits）。
@@ -147,6 +168,9 @@ type Limits struct {
 	PlanCooldown       time.Duration // 1005 硬冷却
 	SoftCooldown       time.Duration // 429/404 软冷却基数
 	SoftCooldownMax    time.Duration // 软冷却指数退避封顶
+	// DailyReqCap 单账号每日请求上限（0 = 不限）。到顶的号当天不再参与选号，
+	// 次日 0 点自动恢复。默认 0（保持旧行为，不改变现有部署）。
+	DailyReqCap int64
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -180,6 +204,48 @@ func (e *entry) healthy(now time.Time) bool {
 	return true
 }
 
+// coolForModel 该账号在**这个模型**上是否仍在软限流冷却中（2026-12-04）。
+//
+// 上游 429 只限一个模型，同一账号上的别的模型照常可用；把 429 记成账号级
+// 会让「换个模型继续用」失效。model 为空 = 上游没回模型名，落回账号级 until
+// （由 healthy 判），这里一律返回 false。
+func (e *entry) coolForModel(model string, now time.Time) bool {
+	if model == "" || e.modelCool == nil {
+		return false
+	}
+	u, ok := e.modelCool[model]
+	return ok && now.Before(u)
+}
+
+// dayOf 本地日历日键（与 usage 的 dayLayout 同一时区口径：用户直觉的本地日）。
+//
+// 常量在这里各自定义而不是引 usage 包：pool 是更底层的包，不该为了一个格式串
+// 反向依赖 usage（否则 usage → pool 的依赖方向就成环了）。
+func dayOf(t time.Time) string { return t.Format("2006-01-02") }
+
+// dailyCapped 该账号今天是否已达日请求上限。
+//
+// 跨日清零在**读**的一侧做（惰性），不依赖定时器：进程跨过 0 点没有人调它也不会
+// 错误地继续封锁；任何一次选号/pick 顺带把过期的日计清零。
+func (e *entry) dailyCapped(now time.Time, cap int64) bool {
+	if cap <= 0 {
+		return false // 0 = 不限
+	}
+	if e.dayKey != dayOf(now) {
+		return false // 跨日了，下一个 tick 会重置计数
+	}
+	return e.dayReq >= cap
+}
+
+// rollDayLocked 跨日时重置日计数（持锁调用）。
+func (e *entry) rollDayLocked(now time.Time) {
+	d := dayOf(now)
+	if e.dayKey != d {
+		e.dayKey = d
+		e.dayReq = 0
+	}
+}
+
 // stateAccount 单账号的持久化快照。
 //
 // 以前这段是**三处**抄写的匿名 struct（stateFile 里一次、saveLocked 里两次），
@@ -206,6 +272,14 @@ type stateAccount struct {
 	Unit     string  `json:"credit_unit,omitempty"`
 	UsedUSD  float64 `json:"used_usd,omitempty"`
 	LimitUSD float64 `json:"limit_usd,omitempty"`
+	// 模型维度软限流（2026-12-04）：与 Until 同理要持久化，否则重启后
+	// 「该模型已被限流」的记忆消失，重启瞬间就会拿同一个模型再撞一次 429。
+	ModelCool       map[string]time.Time `json:"model_cool,omitempty"`
+	ModelSoftStreak map[string]int       `json:"model_soft_streak,omitempty"`
+	// 单号日上限的当日计数。必须持久化：重启后若从 0 重新计，等于每次重启
+	// 白送一整天额度，上限形同虚设。
+	DayKey string `json:"day_key,omitempty"`
+	DayReq int64  `json:"day_req,omitempty"`
 }
 
 // stateFile 持久化格式。
@@ -307,6 +381,11 @@ func (p *Pool) ApplyLimits(l Limits) {
 	if l.SoftCooldownMax > 0 {
 		cur.SoftCooldownMax = l.SoftCooldownMax
 	}
+	// DailyReqCap 用 >= 0：0 是「不限」这个有意义的显式值，不能用 > 0 判
+	// （否则面板上想把上限关掉就永远关不掉）。负值视为「不改」。
+	if l.DailyReqCap >= 0 {
+		cur.DailyReqCap = l.DailyReqCap
+	}
 	p.lim = cur
 }
 
@@ -360,7 +439,7 @@ func (p *Pool) Pick() *auth.Auth {
 func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.pickLocked(tried, "")
+	e := p.pickLocked(tried, "", "")
 	if e == nil {
 		return nil
 	}
@@ -372,9 +451,22 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 // markPickedLocked 记一次选中（调用方持写锁）：时间戳 + 单调序号。
 // 两条都要有：lastUsed 供 minPickGap 与闲置加成，usedSeq 供同毫秒下的 LRU 兜底排序。
 func (p *Pool) markPickedLocked(e *entry) {
-	e.lastUsed = time.Now()
+	now := time.Now()
+	e.lastUsed = now
 	p.pickSeq++
 	e.usedSeq = p.pickSeq
+	// 日计数预占在这里：选中即 +1，不等请求返回。
+	// 若等到结果回来再记，同一瞬间涌入的并发请求会各自看到「还没到上限」
+	// 而一起越过去（codex 指出的必错点）。markPickedLocked 持有 p.mu，天然串行。
+	e.rollDayLocked(now)
+	e.dayReq++
+	// 只在**真的启用日上限**时才落盘（cap<=0 时这个计数字段无意义）。
+	// 不落盘的代价是「每次重启白送一整天额度」，上限形同虚设
+	// （TestDailyCapStateIsIncludedInEntry 抓出来的）。
+	// 默认 cap=0 的用户完全不受影响，热路径行为与改动前一致。
+	if p.lim.DailyReqCap > 0 {
+		p.saveLocked()
+	}
 }
 
 // Peek / PeekExcluding 与 Pick 同策略，但**不占在途名额**：给只读探询用。
@@ -389,7 +481,7 @@ func (p *Pool) PickRealmExcluding(realm string, tried map[string]bool) *auth.Aut
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.pickLocked(tried, realm)
+	e := p.pickLocked(tried, realm, "")
 	if e == nil {
 		return nil
 	}
@@ -401,16 +493,50 @@ func (p *Pool) PickRealmExcluding(realm string, tried map[string]bool) *auth.Aut
 func (p *Pool) PeekExcluding(tried map[string]bool) *auth.Auth {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if e := p.pickLocked(tried, ""); e != nil {
+	if e := p.pickLocked(tried, "", ""); e != nil {
 		return e.a
 	}
 	return nil
 }
 
+// PickModelExcluding 按**模型维度**选号：跳过在该 model 上刚吃过 429 的号，
+// 但同一个号在别的 model 上仍是候选（上游 429 只限一个模型）。
+//
+// **会占用在途名额**，语义同 PickExcluding。
+func (p *Pool) PickModelExcluding(realm, model string, tried map[string]bool) *auth.Auth {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.pickLocked(tried, realm, model)
+	if e == nil {
+		return nil
+	}
+	e.inFlight++
+	p.markPickedLocked(e)
+	return e.a
+}
+
+// AcquireIfHealthyModel 会话粘性路径的模型感知版本：粘住的号在这个 model 上
+// 处于软限流冷却时视为不可用，让调用方解绑重选——否则 sticky 会绕过模型冷却。
+func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	e, ok := p.byUID[uid]
+	if !ok || !e.healthy(now) || e.coolForModel(model, now) {
+		return nil, false
+	}
+	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+		return nil, false
+	}
+	e.inFlight++
+	p.markPickedLocked(e)
+	return e.a, true
+}
+
 // pickLocked 选号策略本体（调用方持锁）：healthy + 未达在途上限 → 快过期优先 → 权重加权随机。
 // pickLocked 选号。realm 非空时只在该地区的账号里挑：国际版模型国内号做不了、
 // 国内版模型国际号做不了，混着挑等于随机把请求打到一个必然 4001 的号上。
-func (p *Pool) pickLocked(tried map[string]bool, realm string) *entry {
+func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
 	now := time.Now()
 	var cands []*entry
 	for uid, e := range p.byUID {
@@ -423,7 +549,16 @@ func (p *Pool) pickLocked(tried map[string]bool, realm string) *entry {
 		if !e.healthy(now) {
 			continue
 		}
+		// 模型维度软限流：该号在这个模型上刚吃过 429，就跳过它——
+		// 但同一个号在别的模型上仍是候选（上游只限一个模型）。
+		if e.coolForModel(model, now) {
+			continue
+		}
 		if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+			continue
+		}
+		// 单号日上限：到顶的号当天不再参与选号，跨日自动恢复。
+		if e.dailyCapped(now, p.lim.DailyReqCap) {
 			continue
 		}
 		cands = append(cands, e)
@@ -950,6 +1085,8 @@ func (p *Pool) NoteDegrade(uid string) {
 
 // CooldownSoft 软限流冷却（429/404）：基数软冷却 × 2^(n-1)，封顶 soft_cooldown_max。
 // 连续被限流的号需要比单次更长的静默期，否则只是把 429 摊薄。
+//
+// **账号级**：只给「上游没告诉我们模型」的场景用。已知 model 时用 CooldownSoftModel。
 func (p *Pool) CooldownSoft(uid, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -965,6 +1102,57 @@ func (p *Pool) CooldownSoft(uid, reason string) {
 	e.setCooldownLocked(time.Now().Add(d), reason)
 	e.errCount = 0
 	p.saveLocked()
+}
+
+// CooldownSoftModel 模型维度软限流（2026-12-04）。
+//
+// 上游 429 只限一个模型：实测同一账号上 kimi-k3.1-pro 被限流的同时
+// deepseek-v4.1-flash / glm-5.3-flash 照常出正文。旧实现把 429 记成账号级
+// until，导致「被限流了就换个模型」这个最自然的自救方式直接失效。
+//
+// 这里只给该 model 打冷却，账号上的其它模型不受影响。退避档位也是**每个模型各自一份**
+// （modelSoftStreak），避免模型 A 的 429 把模型 B 下一次冷却抬到高档位。
+//
+// model 为空 = 上游没回模型名，落回账号级 CooldownSoft（旧语义）。
+func (p *Pool) CooldownSoftModel(uid, model, reason string) {
+	if model == "" {
+		p.CooldownSoft(uid, reason)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if e.modelCool == nil {
+		e.modelCool = make(map[string]time.Time, 4)
+	}
+	if e.modelSoftStreak == nil {
+		e.modelSoftStreak = make(map[string]int, 4)
+	}
+	e.modelSoftStreak[model]++
+	streak := e.modelSoftStreak[model]
+	d := p.lim.SoftCooldown << (streak - 1)
+	if d <= 0 || d > p.lim.SoftCooldownMax {
+		d = p.lim.SoftCooldownMax
+	}
+	e.modelCool[model] = time.Now().Add(d)
+	// 账号级连败计数归零：这次失败已按模型维度记账，不该再叠加到「整号熔断」上。
+	e.errCount = 0
+	p.saveLocked()
+}
+
+// ModelCooledUntil 该账号在这个模型上的冷却截止时刻（零值 = 没在冷却）。
+// 面板/诊断用。
+func (p *Pool) ModelCooledUntil(uid, model string) time.Time {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.modelCool == nil {
+		return time.Time{}
+	}
+	return e.modelCool[model]
 }
 
 // CooldownPlan 1005 权益不足的硬冷却（plan_credit，固定时长不叠加）。
@@ -985,8 +1173,16 @@ func (p *Pool) NoteSuccess(uid string) {
 		// breakerStreak/softStreak/degradeCount 持久化在 state.json（errCount 只在内存）：
 		// 清了持久字段就必须落盘，否则崩在下次落盘前会带着虚高退避档位回来（下次一次 429
 		// 跳到高档位）。成功是热路径，所以只在真清了持久字段时才写一次。
-		persisted := e.degradeCount != 0 || e.breakerStreak != 0 || e.softStreak != 0
+		persisted := e.degradeCount != 0 || e.breakerStreak != 0 || e.softStreak != 0 ||
+			len(e.modelCool) != 0 || len(e.modelSoftStreak) != 0
 		e.errCount, e.degradeCount, e.breakerStreak, e.softStreak = 0, 0, 0, 0
+		// 模型维度冷却一并清：成功说明上游对该模型恢复，留着会白白饿死该模型的流量。
+		if len(e.modelCool) != 0 {
+			e.modelCool = nil
+		}
+		if len(e.modelSoftStreak) != 0 {
+			e.modelSoftStreak = nil
+		}
 		if persisted {
 			p.saveLocked()
 		}
@@ -1103,6 +1299,10 @@ func (p *Pool) load() {
 			unit:             s.Unit,
 			usedUSD:          s.UsedUSD,
 			limitUSD:         s.LimitUSD,
+			modelCool:        s.ModelCool,
+			modelSoftStreak:  s.ModelSoftStreak,
+			dayKey:           s.DayKey,
+			dayReq:           s.DayReq,
 		}
 	}
 }
@@ -1131,6 +1331,11 @@ func (p *Pool) saveLocked() {
 			Unit:          e.unit,
 			UsedUSD:       e.usedUSD,
 			LimitUSD:      e.limitUSD,
+			// 只在非空时写：10 个号全空时省下这两行，state.json 与旧版保持逐字节可比。
+			ModelCool:       e.modelCool,
+			ModelSoftStreak: e.modelSoftStreak,
+			DayKey:          e.dayKey,
+			DayReq:          e.dayReq,
 		}
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"traework2api/internal/keyquota"
 	"traework2api/internal/prompt"
 )
 
@@ -32,6 +33,33 @@ import (
 type Config struct {
 	Listen    string `json:"listen"`     // ":7864"
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权（仅本机用）；单一来源就是这一项
+	// Keys 多密钥（2026-12-04）：非空时**优先于** APIKey。每项带名字与每日请求上限，
+	// 用于给不同下游（magpie / dsh / 人自己）分开发 key 并各自限额。
+	// 名字是配额记账的键，改名字等于换一个额度桶。
+	// 热改由面板 SaveConfig 走 ApplyRuntime（与 api_key 同一条路）。
+	Keys []keyquota.Key `json:"keys"`
+	// KeyQuotaFile 多密钥日用量的落盘文件（相对 config.json 所在目录）。
+	// 空 = "data/keyquota.json"。只在启动时读路径，改它需重启。
+	KeyQuotaFile string `json:"key_quota_file"`
+	// Billing 缓存命中回查（2026-12-04）。
+	//
+	// Trae 的 SSE token_usage 里 cache_read_input_tokens **恒为 0**，真实命中只在
+	// /api/v1/commercial/get_session_usage 的 extra_info 里（实测多轮会话 97~99%）。
+	// 开启后每条成功请求会**异步**多问一次账单，把命中数补进用量台账；
+	// 响应早已发给客户端，不受影响。
+	//
+	// 零值 = 关闭。要开就写 {"enabled": true}（timeout 缺省 5 秒）。
+	Billing struct {
+		Enabled bool `json:"enabled"`
+		// TimeoutSeconds 单次回查的超时（秒）。实测账单立即可查，5 秒绰绰有余。
+		TimeoutSeconds int `json:"timeout_seconds"`
+	} `json:"billing"`
+	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
+	//
+	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，
+	// 则两把的日上限分别是 3000 / 5000 次。
+	// 0 = 未配置：百分比无法解析，按「不限」处理并在启动日志告警。
+	KeyQuotaTotalDaily int64 `json:"key_quota_total_daily"`
 	AuthDir   string `json:"auth_dir"`   // "./auths"
 	StateFile string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
@@ -111,12 +139,26 @@ type Config struct {
 		IdleWeightMax     float64 `json:"idle_weight_max"`      // 5
 		// ExpiringSoon 快过期窗口（如 "168h"）：窗口内到期的积分优先消耗；空 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// DailyReqCap 单账号每日请求上限（0 或空 = 不限）。到顶的号当天不再参与选号，
+		// 跨日（本地日历日）自动恢复。热生效。
+		//
+		// 计数是**选中即预占**：并发涌入时若等结果回来再记，会一起越过上限。
+		// 失败也计入——限制的是打上游的次数，不是成功回复数。
+		DailyReqCap int64 `json:"daily_req_cap"`
 	} `json:"pool"`
 
 	SessionSticky struct {
 		Enabled    bool   `json:"enabled"`     // 同一会话粘同一账号（上游 prompt 缓存命中）
 		TTL        string `json:"ttl"`         // "30m"
 		GCInterval string `json:"gc_interval"` // "5m"
+		// IdleTTL 会话空闲多久后允许「松绑换号」（0 = 不换，等于永粘）。
+		//
+		// 为什么需要：粘性越久命中缓存越多，但粘住的号一旦额度耗尽/被限流，
+		// 整个会话就卡死在那个号上（旧实现只有 TTL 到期才放手，而 TTL 命中即续期
+		// → 活跃会话永不松绑）。这个口给「粘住但该号明显更差」的场景一个出路：
+		// 会话空闲超过 IdleTTL 后的第一次请求，允许在当前候选里重新挑。
+		// 默认 0 = 保持旧行为（永粘到 TTL 到期）。
+		IdleTTL string `json:"idle_ttl"`
 	} `json:"session_sticky"`
 
 	Prompt struct {
@@ -149,6 +191,8 @@ type Config struct {
 	DegradeCooldownMaxD time.Duration `json:"-"`
 	SessionTTL          time.Duration `json:"-"`
 	SessionGCInterval   time.Duration `json:"-"`
+	// SessionIdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
+	SessionIdleTTL time.Duration `json:"-"`
 	BalanceRefreshInt   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
 	ExpiringSoonDur     time.Duration `json:"-"` // 0 = 禁用
 }
@@ -405,6 +449,15 @@ func (c *Config) normalize() error {
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
 	}
+	// 空串 = 不启用松绑（0），与「填了坏值」区分：填坏值要报错，别静默关掉。
+	if s := strings.TrimSpace(c.SessionSticky.IdleTTL); s != "" {
+		if c.SessionIdleTTL, err = time.ParseDuration(s); err != nil {
+			return fmt.Errorf("session_sticky.idle_ttl: %w", err)
+		}
+		if c.SessionIdleTTL < 0 {
+			return fmt.Errorf("session_sticky.idle_ttl must be >= 0")
+		}
+	}
 	if c.Pool.ExpiringSoon != "" {
 		if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
 			return fmt.Errorf("pool.expiring_soon: %w", err)
@@ -589,6 +642,15 @@ func RestartFields(bound, next *Config) []string {
 	}
 	if next.SessionSticky.GCInterval != bound.SessionSticky.GCInterval {
 		out = append(out, "session_sticky.gc_interval")
+	}
+	if next.SessionSticky.IdleTTL != bound.SessionSticky.IdleTTL {
+		out = append(out, "session_sticky.idle_ttl")
+	}
+	if next.Pool.DailyReqCap != bound.Pool.DailyReqCap {
+		out = append(out, "pool.daily_req_cap")
+	}
+	if next.KeyQuotaFile != bound.KeyQuotaFile {
+		out = append(out, "key_quota_file")
 	}
 	// 请求归档整段是启动时建的（reqlog.New 之后不再重配）；request_client_info 是热项，不在此列。
 	if next.Logging.RequestArchiveEnabled != bound.Logging.RequestArchiveEnabled ||
