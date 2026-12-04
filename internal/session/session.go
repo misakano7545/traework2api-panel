@@ -209,6 +209,19 @@ func ExtractKey(body []byte) string {
 	if v := strOrEmpty(obj["prompt_cache_key"]); v != "" {
 		return v
 	}
+	// 顶层 session_id（2026-12-04）：**必须认它**，否则会出现两处错位——
+	//   1. InjectSessionID 只在缺省时才注入，客户端给了 session_id 就原样发往上游，
+	//      上游按它挂账；
+	//   2. 而 ExtractKey 不认它 → sessKey 走 deriveKey 得到 "d-<hash>"，
+	//      账单回查拿 "d-<hash>" 去查，永远查不到（实测：账单挂在客户端写的
+	//      session_id 下，回查恒为空）。
+	// 认了它，会话粘性、上游归并、账单回查三者才是同一个键。
+	if v := strOrEmpty(obj["session_id"]); v != "" {
+		return v
+	}
+	if v := strOrEmpty(obj["sessionId"]); v != "" {
+		return v
+	}
 	if hasUserIDKey(obj) {
 		return ""
 	}
