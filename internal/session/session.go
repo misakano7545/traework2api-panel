@@ -34,6 +34,12 @@ type Config struct {
 	Enabled    bool
 	TTL        time.Duration
 	GCInterval time.Duration
+	// IdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
+	//
+	// 动机：粘住的号额度耗尽/被限流时，旧实现只有 TTL 到期能放手，而 Resolve
+	// 命中即续期——活跃会话永远不松绑，整条会话卡死在那个号上。
+	// IdleTTL 给「闲置一会儿后重新挑」一个口子，同时保留活跃会话的缓存命中。
+	IdleTTL time.Duration
 }
 
 // Router 会话 → 账号 的粘性表。
@@ -72,6 +78,11 @@ func (r *Router) Apply(cfg Config) {
 	r.cfg.Enabled = cfg.Enabled
 	if cfg.TTL > 0 {
 		r.cfg.TTL = cfg.TTL
+	}
+	// IdleTTL 用 >=0：0 是「不松绑」这个有意义的显式值（面板上把松绑关掉），
+	// 不能跟着 TTL 那样用 >0 判——否则一旦启用过就永远关不掉。
+	if cfg.IdleTTL >= 0 {
+		r.cfg.IdleTTL = cfg.IdleTTL
 	}
 }
 
@@ -129,6 +140,13 @@ func (r *Router) Resolve(key string) (string, bool) {
 	}
 	e, ok := r.bindings[key]
 	if !ok || time.Since(e.last) > r.cfg.TTL {
+		return "", false
+	}
+	// IdleTTL：闲置超过它就不再认这条绑定（让调用方重新挑号）。
+	// 用 last（上次**请求**时刻）而不是绑定时刻：活跃会话每轮都刷新 last，
+	// 只有真正闲下来的会话才会被放走——这正是「缓存命中率」与「别卡死」的平衡点。
+	// **不能在这里删绑定**：删了就等于强制换号，破坏粘性；这里只是让本次不命中。
+	if r.cfg.IdleTTL > 0 && time.Since(e.last) > r.cfg.IdleTTL {
 		return "", false
 	}
 	e.last = time.Now() // 命中即续期：活跃会话不该被 GC 掉

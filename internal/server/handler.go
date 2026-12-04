@@ -15,6 +15,7 @@ import (
 
 	"traework2api/internal/auth"
 	"traework2api/internal/httpauth"
+	"traework2api/internal/keyquota"
 	"traework2api/internal/pool"
 	"traework2api/internal/prompt"
 	"traework2api/internal/reqlog"
@@ -47,6 +48,11 @@ type Config struct {
 	// 是否填调用来源（IP/UA）——比 token 计数敏感，运营可自行决定是否落盘。
 	RequestLog        *reqlog.Recorder
 	RequestClientInfo bool
+	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey，每把可带每日请求上限。
+	// 与 APIKey 同时存在时 Keys 生效（APIKey 留作单一密钥的兼容入口）。
+	Keys []keyquota.Key
+	// KeyQuota Key 级日用量计数器；nil = 不做 Key 级限流。
+	KeyQuota *keyquota.Counter
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -140,6 +146,37 @@ type Runtime struct {
 	MaxFunction string
 	// APIKey 空 = 不鉴权。整份 Runtime 一起套用，所以"面板里把密钥清空"也能立即生效。
 	APIKey string
+	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
+	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
+	// 为空 = 退回单 APIKey 的老行为（含「都不配 = 不鉴权」）。
+	Keys []keyquota.Key
+	// Quota 多密钥的日用量计数器；nil = 不做 Key 级限流。
+	Quota *keyquota.Counter
+}
+
+// keyList 返回 runtime 里的密钥明文列表与对应名字（无多密钥配置时退回单 APIKey）。
+func (rt Runtime) keyList() (secrets, names []string) {
+	if len(rt.Keys) > 0 {
+		for _, k := range rt.Keys {
+			secrets = append(secrets, k.Secret)
+			names = append(names, k.Name)
+		}
+		return secrets, names
+	}
+	if rt.APIKey != "" {
+		return []string{rt.APIKey}, []string{"default"}
+	}
+	return nil, nil
+}
+
+// quotaOf 该 Key 名字的日上限；找不到（旧单密钥/未知名）返回 0 = 不限。
+func (rt Runtime) quotaOf(name string) int64 {
+	for _, k := range rt.Keys {
+		if k.Name == name {
+			return k.DailyRequests
+		}
+	}
+	return 0
 }
 
 // DefaultMaxFunction 未配置时用哪个面上发 Max（客户端自己的主对话面）。
@@ -159,6 +196,13 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.PromptMode, h.cfg.PromptText = rt.PromptMode, rt.PromptText
 	h.cfg.MaxFunction = rt.MaxFunction
 	h.cfg.APIKey = rt.APIKey
+	// 多密钥：面板保存配置时一并套用（与 api_key 同一条路，热生效）。
+	// 注意 Keys 用「传了就覆盖」而不是「非空才覆盖」：否则面板上清空 Keys、
+	// 退回单密钥这条路径永远走不通。
+	h.cfg.Keys = rt.Keys
+	if rt.Quota != nil {
+		h.cfg.KeyQuota = rt.Quota
+	}
 }
 
 func (h *Handler) runtime() Runtime {
@@ -170,6 +214,10 @@ func (h *Handler) runtime() Runtime {
 		PromptText:   h.cfg.PromptText,
 		MaxFunction:  h.cfg.MaxFunction,
 		APIKey:       h.cfg.APIKey,
+		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
+		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
+		Keys:  h.cfg.Keys,
+		Quota: h.cfg.KeyQuota,
 	}
 }
 
@@ -193,21 +241,45 @@ func (h *Handler) applyPrompt(body []byte) []byte {
 	return body
 }
 
-// authOK 校验 Bearer 密钥；未设密钥（want 空）= 放行（仅本机）。
-// 各入站协议的 withAuth 包装只负责把失败写成自己协议形状的错误体，比较逻辑只此一份。
-func (h *Handler) authOK(r *http.Request) bool {
-	// 密钥随配置热改（面板改了立刻用新的），所以每次都从 runtime 读，不缓存到局部闭包。
-	want := h.runtime().APIKey
-	if want == "" {
-		return true
+// authOK 校验 Bearer 密钥并顺带做 **Key 级日配额**判定（2026-12-04）。
+//
+// 与旧行为的关系：
+//   - 无多密钥配置时退化为「单 APIKey」原逻辑，配额不生效（quotaOf 返回 0 = 不限）；
+//   - 两者都不配 = 不鉴权，恒放行。
+//
+// 配额是**预占**语义：放行即 +1，不等请求结束（见 keyquota.Counter.Allow）。
+// 超限时调用方回 429（与上游限流同一码，客户端天然知道要退避）。
+//
+// 返回 (放行, Key 名)。Key 名用于台账/面板；未鉴权时为 ""。
+func (h *Handler) authOK(r *http.Request) (string, bool) {
+	rt := h.runtime()
+	secrets, names := rt.keyList()
+	if len(secrets) == 0 {
+		return "", true // 未启用鉴权（仅本机用）
 	}
-	return httpauth.VerifyBearer(r, want)
+	name, ok := httpauth.MatchKey(r, secrets, names)
+	if !ok {
+		return "", false
+	}
+	// 单密钥（旧配置）不记配额：没配上限，也就没有记账的意义。
+	if len(rt.Keys) == 0 || rt.Quota == nil {
+		return name, true
+	}
+	allow, _, _ := rt.Quota.Allow(name, time.Now(), rt.quotaOf(name))
+	return name, allow
 }
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !h.authOK(r) {
-			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+		name, ok := h.authOK(r)
+		if !ok {
+			// 密钥本身无效与「额度用尽」是两件事，必须分开回：
+			// 前者改 key 才能解决，后者等到明天就恢复（客户端可按 429 退避）。
+			if name == "" {
+				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+				return
+			}
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "daily request quota exhausted for this API key")
 			return
 		}
 		next(w, r)
@@ -884,8 +956,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	tried := map[string]bool{}
 	var lastErr error
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 按地区选号：国际版模型只有国际号能做，反之亦然。
-		acct, release := h.acquireAccount(tried, sessKey, realm)
+		// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
+		// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
+		acct, release := h.acquireAccount(tried, sessKey, realm, configName)
 		if acct == nil {
 			break
 		}
@@ -999,10 +1072,13 @@ func bodyShape(body []byte) string {
 //
 // 返回的 release 必须在这次尝试结束（无论成败）后调用一次——在途名额泄漏会把账号
 // 慢慢挤出池（达到 max_in_flight 后不再可选）。
-func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm string) (*auth.Auth, func()) {
+func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm, model string) (*auth.Auth, func()) {
 	if sessKey != "" && h.cfg.Session != nil {
 		if uid, ok := h.cfg.Session.Resolve(sessKey); ok && !tried[uid] {
-			if a, ok := h.cfg.Pool.AcquireIfHealthy(uid); ok {
+			// 模型感知：粘住的号若刚在这个 model 上吃过 429，视为不可用并解绑，
+			// 否则会话粘性会绕过模型维度冷却（上游只限一个模型，换号没用，
+			// 但换成同一号的别的模型是可以的——这条由调用方轮换其他号实现）。
+			if a, ok := h.cfg.Pool.AcquireIfHealthyModel(uid, model); ok {
 				if realm == "" || a.Realm() == realm {
 					return a, func() { h.cfg.Pool.Release(uid) }
 				}
@@ -1013,7 +1089,7 @@ func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm string) (
 			h.cfg.Session.Unbind(sessKey)
 		}
 	}
-	a := h.cfg.Pool.PickRealmExcluding(realm, tried)
+	a := h.cfg.Pool.PickModelExcluding(realm, model, tried)
 	if a == nil {
 		return nil, func() {}
 	}
@@ -1192,7 +1268,10 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
 		}
 		h.markPaidOnly(realm, model, uid)
 	case upstream.ErrSoftRate:
-		h.cfg.Pool.CooldownSoft(uid, "429 rate limit")
+		// 429 只限**账号×模型**：实测同一账号上，被限流的模型回 429 的同时
+		// 别的模型照常出正文。记成账号级会让「换个模型继续用」失效，
+		// 一个模型的限流放大成全池瘫痪（TraeWorkAssistant #206 同款）。
+		h.cfg.Pool.CooldownSoftModel(uid, model, "429 rate limit")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.NoteSessionDead(uid)
 	case upstream.ErrServer:

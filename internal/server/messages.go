@@ -24,8 +24,14 @@ func (h *Handler) withAnthropicAuth(next http.HandlerFunc) http.HandlerFunc {
 				r.Header.Set("Authorization", "Bearer "+k)
 			}
 		}
-		if !h.authOK(r) {
-			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+		if name, ok := h.authOK(r); !ok {
+			// 密钥无效与额度用尽分开回：Anthropic 协议里前者是 authentication_error，
+			// 后者对应 rate_limit_error（客户端按 429 退避）。
+			if name == "" {
+				writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+				return
+			}
+			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "daily request quota exhausted for this API key")
 			return
 		}
 		next(w, r)

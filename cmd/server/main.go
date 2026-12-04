@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/keyquota"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
 	"traework2api/internal/reqlog"
@@ -47,6 +48,7 @@ func limitsOf(c *Config) pool.Limits {
 		PlanCooldown:       c.PlanCreditDur,
 		SoftCooldown:       c.SoftRateDur,
 		SoftCooldownMax:    c.SoftRateMaxDur,
+		DailyReqCap:        c.Pool.DailyReqCap,
 	}
 }
 
@@ -146,6 +148,16 @@ func main() {
 	defer rec.Stop()
 	log.Printf("[usage] 用量台账 %s（%s）", usagePath, rec.Describe())
 
+	// Key 级日配额：与 usage 台账分开落盘（不同维度，复用会污染聚合口径）。
+	kqPath := cfg.KeyQuotaFile
+	if strings.TrimSpace(kqPath) == "" {
+		kqPath = filepath.Join(filepath.Dir(cfg.StateFile), "keyquota.json")
+	}
+	kq := keyquota.New(kqPath)
+	if len(cfg.Keys) > 0 {
+		log.Printf("[keyquota] 多密钥 %d 把，配额台账 %s", len(cfg.Keys), kqPath)
+	}
+
 	// 请求记录：内存指标 + 可选 JSONL 归档（面板「运行日志」页的请求记录）。
 	// 归档目录缺省为 state 文件同级的 requests/（改 state_file 即跟着搬）。
 	rlog := reqlog.New(reqlog.Config{
@@ -170,6 +182,7 @@ func main() {
 		Enabled:    cfg.SessionSticky.Enabled,
 		TTL:        cfg.SessionTTL,
 		GCInterval: cfg.SessionGCInterval,
+		IdleTTL:    cfg.SessionIdleTTL,
 	})
 	defer sess.Stop()
 
@@ -195,6 +208,8 @@ func main() {
 		Usage:             rec,
 		RequestLog:        rlog,
 		RequestClientInfo: cfg.Logging.RequestClientInfo,
+		Keys:              cfg.Keys,
+		KeyQuota:          kq,
 	})
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后
 	pn = panel.New(panel.Config{
@@ -243,7 +258,7 @@ func main() {
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)
-			sess.Apply(session.Config{Enabled: next.SessionSticky.Enabled, TTL: next.SessionTTL})
+			sess.Apply(session.Config{Enabled: next.SessionSticky.Enabled, TTL: next.SessionTTL, IdleTTL: next.SessionIdleTTL})
 			// 来源记录开关是热项（每次请求现读）；归档段需重启，由 RestartFields 如实报出。
 			h.SetRequestClientInfo(next.Logging.RequestClientInfo)
 			return RestartFields(bound, next), nil
