@@ -1211,13 +1211,15 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 				return false, serr
 			}
 		}
-		// 传输层失败（读错误 / 首字节超时 / 上游断连）：一个字节都没写给客户端就换号——
-		// 这条流对客户端还不存在，换号是最干净的恢复（首帧心跳之后 committed 也为真，
-		// 所以换号窗口的判据必须是「客户端已经看到内容」，见 ssecommit.go）。
-		// 已经开过口就只能就地收尾；solosse 在上抛前已补了截断终态，客户端拿到的是
+		// 传输层失败（读错误 / 首字节超时 / 上游断连）：一个数据帧都没写给客户端就换号——
+		// 这条流对客户端还不存在，换号是最干净的恢复。
+		// 判据必须是 dataCommitted（写过真正的数据帧），不是 committed（写过任意字节）：
+		// 首帧心跳会先写 `: keepalive` 注释帧，那时客户端一个字都还没收到，完全来得及换号。
+		// 2026-12-06 修正：此前用 committed，等于让一个纯保活帧把重试能力吃掉。
+		// 已经下发过数据帧就只能就地收尾；solosse 在上抛前已补了截断终态，客户端拿到的是
 		// 一个说得清的结果（finish_reason=length），不会停在半截。
 		if serr != nil {
-			if c, ok := w.(interface{ committed() bool }); ok && !c.committed() {
+			if c, ok := w.(interface{ dataCommitted() bool }); ok && !c.dataCommitted() {
 				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 				return false, serr
 			}
