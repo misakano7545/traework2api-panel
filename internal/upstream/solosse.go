@@ -395,6 +395,174 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 	return resp, &StreamStat{SessionID: sessionID}, nil
 }
 
+// StreamAggregated 把 Aggregate 的结果「回放」成 OpenAI SSE 流。
+//
+// 为什么需要（2026-12-06，伪流式）：真流式一旦写出第一个 chat.completion.chunk，
+// 客户端就已经把它当成 assistant 输出的一部分，之后上游断流/流内报错**无法换号**
+// （换号只能得到重复、缺口或两段互相矛盾的回答，且没有通用的 SSE rewind 语义）。
+// 纯聚合模式的核心就是把「下发」推迟到整条回复成功之后：失败时一个数据帧都没写，
+// 换号对客户端完全透明。
+//
+// 代价是 TTFT 变成完整回答耗时，所以默认关闭，由 stream_recovery.mode 打开。
+//
+// 合成规则（对齐 OpenAI SSE 规范与客户端解析习惯）：
+//   - 正文 → delta.content
+//   - 思考链 → delta.reasoning_content（与 streamOpts 的写法保持一致）
+//   - tool_calls → delta.tool_calls（**流式形状**：index/id/type/function，不是 message 形状）
+//   - 最后一个 chunk 带 finish_reason，usage 挂在这一帧
+//   - 只写一次 [DONE]
+//
+// 返回 error 只在写客户端失败时非 nil（此时已下发数据，调用方不能再换号）。
+func StreamAggregated(w http.ResponseWriter, resp map[string]any, stat *StreamStat, model string) error {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	fl, _ := w.(http.Flusher)
+
+	id, _ := resp["id"].(string)
+	if id == "" {
+		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	}
+	created := time.Now().Unix()
+	if v, ok := resp["created"].(float64); ok && v > 0 {
+		created = int64(v)
+	} else if v, ok := resp["created"].(int64); ok && v > 0 {
+		created = v
+	}
+
+	// 先把 choices[0] 的 message 拆出来（Aggregate 固定产 map 形状）。
+	var message map[string]any
+	var finish string
+	if ch, ok := resp["choices"].([]any); ok && len(ch) > 0 {
+		if c0, ok := ch[0].(map[string]any); ok {
+			message, _ = c0["message"].(map[string]any)
+			finish, _ = c0["finish_reason"].(string)
+		}
+	}
+	if finish == "" {
+		finish = "stop"
+	}
+
+	writeChunk := func(delta map[string]any, finishReason string, usage map[string]any) error {
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": delta,
+			}},
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		if finishReason != "" {
+			choice["finish_reason"] = finishReason
+		}
+		if usage != nil {
+			chunk["usage"] = usage
+		}
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return nil
+	}
+
+	// role 帧：与真流式路径一致，客户端靠它初始化 assistant 消息。
+	if err := writeChunk(map[string]any{"role": "assistant", "content": ""}, "", nil); err != nil {
+		return err
+	}
+
+	var usage map[string]any
+	if u, ok := resp["usage"].(map[string]any); ok {
+		usage = u
+	}
+
+	if message != nil {
+		if rc, ok := message["reasoning_content"].(string); ok && rc != "" {
+			if err := writeChunk(map[string]any{"reasoning_content": rc}, "", nil); err != nil {
+				return err
+			}
+		}
+		if c, ok := message["content"].(string); ok && c != "" {
+			if err := writeChunk(map[string]any{"content": c}, "", nil); err != nil {
+				return err
+			}
+		}
+		if tcs, ok := message["tool_calls"].([]map[string]any); ok && len(tcs) > 0 {
+			if err := writeToolCallDeltas(w, tcs, writeChunk); err != nil {
+				return err
+			}
+		} else if tcsAny, ok := message["tool_calls"].([]any); ok && len(tcsAny) > 0 {
+			conv := make([]map[string]any, 0, len(tcsAny))
+			for _, x := range tcsAny {
+				if m, ok := x.(map[string]any); ok {
+					conv = append(conv, m)
+				}
+			}
+			if err := writeToolCallDeltas(w, conv, writeChunk); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 收尾帧：finish_reason + usage，然后唯一的 [DONE]。
+	if err := writeChunk(map[string]any{}, finish, usage); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	if stat != nil {
+		_ = w
+	}
+	return nil
+}
+
+// writeToolCallDeltas 把聚合后的 tool_calls 拍成流式形状。
+//
+// 关键差别（踩过就懂）：流式客户端要的是
+//
+//	delta.tool_calls = [{"index":0,"id":"call_x","type":"function",
+//	                     "function":{"name":"get_weather","arguments":"{\"city\":\"SH\"}"}}]
+//
+// 而不是 message 形状的 {"message":{"tool_calls":[...]}}。把 message 形状直接塞进
+// delta 会让 openai-python / Claude 客户端解析不出工具调用，表现为「模型没调工具」。
+func writeToolCallDeltas(w http.ResponseWriter, tcs []map[string]any,
+	writeChunk func(map[string]any, string, map[string]any) error) error {
+	deltas := make([]any, 0, len(tcs))
+	for i, tc := range tcs {
+		fn := map[string]any{}
+		if f, ok := tc["function"].(map[string]any); ok {
+			fn = f
+		}
+		entry := map[string]any{
+			"index": i,
+			"type":  "function",
+		}
+		if id, ok := tc["id"].(string); ok && id != "" {
+			entry["id"] = id
+		}
+		entry["function"] = map[string]any{
+			"name":      fn["name"],
+			"arguments": fn["arguments"],
+		}
+		deltas = append(deltas, entry)
+	}
+	return writeChunk(map[string]any{"tool_calls": deltas}, "", nil)
+}
+
 // mergeToolCallJSON 把 SOLO output.tool_calls（json.RawMessage，可能 null/对象/数组）
 // 合并进 toolCalls（按 index）。
 func mergeToolCallJSON(toolCalls map[int]map[string]any, toolOrder *[]int, raw json.RawMessage) {
