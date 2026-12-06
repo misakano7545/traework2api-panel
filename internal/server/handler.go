@@ -1312,7 +1312,9 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
 		// 429 只限**账号×模型**：实测同一账号上，被限流的模型回 429 的同时
 		// 别的模型照常出正文。记成账号级会让「换个模型继续用」失效，
 		// 一个模型的限流放大成全池瘫痪（TraeWorkAssistant #206 同款）。
-		h.cfg.Pool.CooldownSoftModel(uid, model, "429 rate limit")
+		// 4054（模型请求失败请稍后重试）也归这里：它同样是模型侧瞬态，
+		// 同账号别的模型可能照常可用，按账号×模型冷却才不会连坐。
+		h.cfg.Pool.CooldownSoftModel(uid, model, "soft rate / 4054 transient")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.NoteSessionDead(uid)
 	case upstream.ErrServer:

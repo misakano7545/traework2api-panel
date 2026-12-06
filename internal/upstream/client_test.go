@@ -52,6 +52,13 @@ func TestClassify(t *testing.T) {
 		{403, `{"code":99999}`, ErrClient},
 		// Code 大写 + 字符串数字（换证接口那种信封）也要认得出。
 		{400, `{"Code":"4001"}`, ErrNone},
+		// 4054 模型请求失败（瞬态）。此前 HTTP 级落到「4xx 一律 Client」→ NoteDegrade 降权，
+		// 流内却落到「认不出的业务码」→ ErrServer，两个方向都罚过头。现在统一按软限流。
+		{400, `{"code":4054,"msg":"模型请求失败，请稍后重试"}`, ErrSoftRate},
+		{500, `{"code":4054}`, ErrServer}, // 传输层信号（5xx）优先，仍按服务端故障
+		{200, `{"code":4054,"msg":"模型请求失败，请稍后重试"}`, ErrSoftRate},
+		// 反例：只是文案里出现「模型请求失败」但业务码是 4026（上下文超长）→ 仍不罚号。
+		{400, `{"code":4026,"msg":"模型请求失败"}`, ErrNone},
 	}
 	for _, c := range cases {
 		if got := Classify(c.status, c.body); got != c.want {

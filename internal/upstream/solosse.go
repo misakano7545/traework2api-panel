@@ -124,6 +124,14 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 轮转过的每个号都跟着躺下，几次就能把整池冻住。放在 4008/quota 之前，别被 "exceeded" 抢走。
 	case code == 4026 || strings.Contains(lower, "context length"):
 		return ErrNone, true
+	// 4054 = 模型侧瞬态失败（实测文案「模型请求失败，请稍后重试」）。
+	// 2026-12-06：此前**完全没有判据** —— 文案里既没有 quota/exceeded/rate，也没有
+	// 结构化码命中，于是掉进下面的兜底：HTTP 走 Classify → ErrClient → NoteDegrade 降权；
+	// 流内走 Kind() → 业务码 4054 不在 4xx/5xx 区间 → 默认 ErrServer。同一个码两条路
+	// 罚得还不一样，而且都罚得过头。它明确是「稍后重试」的瞬态，按软限流处理。
+	// 放在 4008/quota 之前：虽然 4054 文案不含那几个词，但顺序上保持「具体码优先」。
+	case code == 4054 || strings.Contains(lower, "模型请求失败"):
+		return ErrSoftRate, true
 	// 4008/quota 走**软冷却**（README 有实测政策），不是 12h 计划冷却：它是可自愈的限流，
 	// 不是权益不足。
 	case code == 4008 || strings.Contains(lower, "quota") ||
