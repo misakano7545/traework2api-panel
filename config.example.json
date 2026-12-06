@@ -52,6 +52,11 @@
     "mode": "passthrough",
     "file": ""
   },
+  "stream_recovery": {
+    "mode": "off",
+    "first_token_timeout_ms": 10000,
+    "max_aggregate_bytes": 67108864
+  },
   "billing": {
     "enabled": false,
     "timeout_seconds": 5,
