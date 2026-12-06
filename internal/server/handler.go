@@ -1187,40 +1187,22 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 纯聚合模式（stream_recovery.mode=aggregate）：先把整条回复攒完，
 		// 成功后才合成 SSE 下发。断流/流内错误都发生在下发之前 → 可以无损换号。
 		// 代价是 TTFT 变成完整回答耗时，默认关闭。
+		// 纯聚合：直接攒完再下发。
 		if h.cfg.StreamMode == "aggregate" {
-			// 必须包 ContinueReader：SOLO 有 32000 硬截断（done 仍报 stop），
-			// 那种情况是「该续写」而不是「该换号」。不包的话聚合模式会把半截
-			// 回答当完整答复下发——比 off 模式还差（off 模式会续写）。
-			// ContinueReader 在 SOLO SSE 层之下，两种模式共用同一份。
-			cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
-			resp, stat, aerr := upstream.AggregateStatCapped(cont, h.cfg.StreamMaxAggregateBytes)
-			rc.Close()
-			if aerr != nil {
-				// 一个数据帧都没写，换号对客户端完全透明。
-				// 空流不算账号故障（同真流式那条：罚号会把好号白白熔断）。
-				if !errors.Is(aerr, upstream.ErrEmptyStream) {
-					var se *upstream.SOLOStreamError
-					if errors.As(aerr, &se) {
-						h.handleStreamError(acct.UID, peek.Model, se)
-					}
-				}
-				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-				return false, aerr
+			return h.attemptAggregated(w, acct, body, peek, rc, attemptStart, tr, shown, sessKey)
+		}
+		// 混合：先预读到「首字出现」或「超时」为止。
+		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
+		//   「已缓冲 + 剩余」，下游 ContinueReader 照常工作）；
+		//   迟迟不来 → 此时客户端一个字节都还没收到，转聚合以保留换号能力。
+		// 关键：不重发请求，预读到的字节原样交给下游继续消费。
+		if h.cfg.StreamMode == "hybrid" {
+			pf := upstream.PrefetchFirstToken(rc, h.cfg.StreamFirstTokenTimeout, h.cfg.StreamMaxAggregateBytes)
+			if pf.Err != nil || pf.TimedOut {
+				// 超时或预读失败：转聚合（失败时聚合侧会立刻报错 → 换号）。
+				return h.attemptAggregated(w, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey)
 			}
-			if tr != nil {
-				tr.ToolCalls = stat.ToolCalls
-			}
-			usg := usageOf(resp)
-			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
-			// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
-			if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
-				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
-				return true, nil // 已下发，不能再换号
-			}
-			scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
-			h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
-			h.bindSession(sessKey, acct.UID)
-			return true, nil
+			rc = pf.Reader // 看到首字：走真流式
 		}
 		h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 		// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
@@ -1324,6 +1306,56 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
 	resp["model"] = shown
 	writeJSON(w, http.StatusOK, resp)
+	return true, nil
+}
+
+// attemptAggregated aggregate / hybrid 两种模式的统一实现：
+// 先把整条回复聚合完，成功后才合成 SSE 下发。
+//
+// 两种模式的区别只在**入口**：hybrid 会先做一次首字预取（PrefetchFirstToken），
+// 首字来得快就直接退回真流式（TTFT 不受影响），迟迟不来才进到这里。
+// 到了这里，语义完全一致——断流/流内错误都还没下发任何数据帧，可以无损换号。
+//
+// 返回 (true, nil) 表示已写给客户端；返回 (false, err) 表示这次尝试失败，调用方可换号。
+func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body []byte,
+	peek chatRequest, src io.ReadCloser, attemptStart time.Time, tr *reqTrace,
+	shown, sessKey string) (bool, error) {
+
+	if src == nil {
+		return false, errors.New("aggregate: nil upstream body")
+	}
+	// 必须包 ContinueReader：SOLO 有 32000 硬截断（done 仍报 stop），
+	// 那种情况是「该续写」而不是「该换号」。不包的话聚合模式会把半截
+	// 回答当完整答复下发——比 off 模式还差（off 模式会续写）。
+	// ContinueReader 在 SOLO SSE 层之下，两种模式共用同一份。
+	cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, src)
+	resp, stat, aerr := upstream.AggregateStatCapped(cont, h.cfg.StreamMaxAggregateBytes)
+	src.Close()
+	if aerr != nil {
+		// 一个数据帧都没写，换号对客户端完全透明。
+		// 空流不算账号故障（同真流式那条：罚号会把好号白白熔断）。
+		if !errors.Is(aerr, upstream.ErrEmptyStream) {
+			var se *upstream.SOLOStreamError
+			if errors.As(aerr, &se) {
+				h.handleStreamError(acct.UID, peek.Model, se)
+			}
+		}
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		return false, aerr
+	}
+	if tr != nil {
+		tr.ToolCalls = stat.ToolCalls
+	}
+	usg := usageOf(resp)
+	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
+	if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+		return true, nil // 已下发，不能再换号
+	}
+	scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+	h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
+	h.bindSession(sessKey, acct.UID)
 	return true, nil
 }
 
