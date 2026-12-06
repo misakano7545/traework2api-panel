@@ -1189,6 +1189,39 @@ func (p *Pool) NoteSuccess(uid string) {
 	}
 }
 
+// NoteSuccessModel 记一次成功，并且**只清该模型**的软冷却档位。
+//
+// 为什么要它（2026-12-06）：原 NoteSuccess 会把该账号的 modelCool/modelSoftStreak
+// 整张表清空。但模型级冷却的意义恰恰是「模型 A 挂了不影响模型 B」——如果同一个
+// 账号上模型 B 成功一次就把模型 A 的冷却抹掉，那么 A 的 429/4054 会立刻被放回来，
+// 下一轮又撞上，退避档位也被清零，等于模型隔离形同虚设。
+// 账号级字段（errCount/degradeCount/breakerStreak/softStreak）仍照旧清零：
+// 成功确实证明该账号本身是好的。
+func (p *Pool) NoteSuccessModel(uid, model string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	persisted := e.degradeCount != 0 || e.breakerStreak != 0 || e.softStreak != 0
+	e.errCount, e.degradeCount, e.breakerStreak, e.softStreak = 0, 0, 0, 0
+	// 只清这个模型的档位；其它模型的冷却必须留着。
+	if model != "" {
+		if _, ok := e.modelCool[model]; ok {
+			delete(e.modelCool, model)
+			persisted = true
+		}
+		if _, ok := e.modelSoftStreak[model]; ok {
+			delete(e.modelSoftStreak, model)
+			persisted = true
+		}
+	}
+	if persisted {
+		p.saveLocked()
+	}
+}
+
 // Status 查询单账号状态。
 func (p *Pool) Status(uid string) (Status, bool) {
 	p.mu.RLock()

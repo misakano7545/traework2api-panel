@@ -225,6 +225,39 @@ func TestNoteSuccessResetsCounter(t *testing.T) {
 	}
 }
 
+// NoteSuccessModel 只清**本模型**的软冷却档位。
+//
+// 为什么必须有这条：模型级冷却的全部意义是「模型 A 挂了不影响模型 B」。
+// 若成功一次就把整张 modelCool 清空，那么同账号上模型 B 的一次成功会立刻
+// 把模型 A 的 429/4054 冷却抹掉、退避档位也归零，下一轮又撞上同一个墙——
+// 模型隔离形同虚设，且退避永远涨不上去。
+func TestNoteSuccessModelOnlyClearsThatModel(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+
+	p.CooldownSoftModel("u1", "modelA", "429 rate limit")
+	p.CooldownSoftModel("u1", "modelB", "4054 transient")
+
+	if p.ModelCooledUntil("u1", "modelA").IsZero() || p.ModelCooledUntil("u1", "modelB").IsZero() {
+		t.Fatal("两个模型都该处于冷却")
+	}
+
+	// 模型 A 成功 → 只解 A，B 的冷却必须留着。
+	p.NoteSuccessModel("u1", "modelA")
+	if u := p.ModelCooledUntil("u1", "modelA"); !u.IsZero() {
+		t.Fatalf("modelA 成功后应解除冷却，实际 %v", u)
+	}
+	if u := p.ModelCooledUntil("u1", "modelB"); u.IsZero() {
+		t.Fatal("modelB 的冷却被误清——模型隔离失效")
+	}
+
+	// 反例：账号级 NoteSuccess（无模型参数）仍清全部，保持旧语义。
+	p.NoteSuccess("u1")
+	if u := p.ModelCooledUntil("u1", "modelB"); !u.IsZero() {
+		t.Fatalf("账号级 NoteSuccess 应清全部模型冷却，实际 modelB=%v", u)
+	}
+}
+
 // 网关冷却只延长不缩短：同一账号上并发请求时，12h 的 plan 硬冷却会被随后到达的一次 60s
 // 软冷却（429）改写成 60s —— 号提前回池被再选中，重复打 1005/429，面板原因也被改写。
 // 四种失败路径（plan/breaker/degrade/soft）都直接写 e.until，所以判据必须收在一处。

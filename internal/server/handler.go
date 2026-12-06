@@ -1177,7 +1177,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	}
 
 	if peek.Stream {
-		h.cfg.Pool.NoteSuccess(acct.UID)
+		h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 		// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
 		// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；
 		// 续写失败/显式限额/工具分片 → 自动降级为旧行为（截断终态）。
@@ -1265,7 +1265,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
-	h.cfg.Pool.NoteSuccess(acct.UID)
+	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
