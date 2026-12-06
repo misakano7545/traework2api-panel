@@ -65,6 +65,13 @@ type Config struct {
 	// BillingMaxConcurrency 同时在跑的回查数上限（0 = 用缺省 16）。
 	// 名额满时这次回查直接跳过并计一次 skipped，不排队、不阻塞响应。
 	BillingMaxConcurrency int
+	// StreamMode 流式失败恢复模式：off（默认，现行为）/ aggregate / hybrid。
+	// 见 cmd/server/config.go 的 StreamRecovery 注释。
+	StreamMode string
+	// StreamFirstTokenTimeout 仅 hybrid 用：首字等待上限，超时转聚合。
+	StreamFirstTokenTimeout time.Duration
+	// StreamMaxAggregateBytes 聚合缓冲上限（0 = 用缺省 64 MiB）。
+	StreamMaxAggregateBytes int64
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -1177,6 +1184,44 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	}
 
 	if peek.Stream {
+		// 纯聚合模式（stream_recovery.mode=aggregate）：先把整条回复攒完，
+		// 成功后才合成 SSE 下发。断流/流内错误都发生在下发之前 → 可以无损换号。
+		// 代价是 TTFT 变成完整回答耗时，默认关闭。
+		if h.cfg.StreamMode == "aggregate" {
+			// 必须包 ContinueReader：SOLO 有 32000 硬截断（done 仍报 stop），
+			// 那种情况是「该续写」而不是「该换号」。不包的话聚合模式会把半截
+			// 回答当完整答复下发——比 off 模式还差（off 模式会续写）。
+			// ContinueReader 在 SOLO SSE 层之下，两种模式共用同一份。
+			cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
+			resp, stat, aerr := upstream.AggregateStatCapped(cont, h.cfg.StreamMaxAggregateBytes)
+			rc.Close()
+			if aerr != nil {
+				// 一个数据帧都没写，换号对客户端完全透明。
+				// 空流不算账号故障（同真流式那条：罚号会把好号白白熔断）。
+				if !errors.Is(aerr, upstream.ErrEmptyStream) {
+					var se *upstream.SOLOStreamError
+					if errors.As(aerr, &se) {
+						h.handleStreamError(acct.UID, peek.Model, se)
+					}
+				}
+				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				return false, aerr
+			}
+			if tr != nil {
+				tr.ToolCalls = stat.ToolCalls
+			}
+			usg := usageOf(resp)
+			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+			// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
+			if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
+				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+				return true, nil // 已下发，不能再换号
+			}
+			scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+			h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
+			h.bindSession(sessKey, acct.UID)
+			return true, nil
+		}
 		h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 		// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
 		// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；

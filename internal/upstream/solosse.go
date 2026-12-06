@@ -395,6 +395,40 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 	return resp, &StreamStat{SessionID: sessionID}, nil
 }
 
+// errAggregateTooLarge 聚合缓冲超限。因为此时一个数据帧都还没下发，调用方可以换号。
+var errAggregateTooLarge = errors.New("聚合缓冲超过上限")
+
+// cappedReader 读到 max 字节后返回错误而不是静默截断。
+//
+// 为什么要它：伪流式把整条回复攒在内存里才下发，一个超长输出（或上游持续吐垃圾）
+// 就能把网关撑爆。静默截断更糟——客户端会拿到一个「看起来正常」的半截回答，
+// 而 we 又因为已下发无法换号。显式失败至少还能走换号路径。
+type cappedReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, errAggregateTooLarge
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+// AggregateStatCapped 同 AggregateStat，但总读取量超过 maxBytes 时返回错误。
+// maxBytes <= 0 表示不限。
+func AggregateStatCapped(r io.Reader, maxBytes int64) (map[string]any, *StreamStat, error) {
+	if maxBytes <= 0 {
+		return AggregateStat(r)
+	}
+	return AggregateStat(&cappedReader{r: r, remaining: maxBytes})
+}
+
 // StreamAggregated 把 Aggregate 的结果「回放」成 OpenAI SSE 流。
 //
 // 为什么需要（2026-12-06，伪流式）：真流式一旦写出第一个 chat.completion.chunk，

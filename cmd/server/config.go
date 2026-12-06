@@ -150,6 +150,32 @@ type Config struct {
 		DailyReqCap int64 `json:"daily_req_cap"`
 	} `json:"pool"`
 
+	// StreamRecovery 流式失败恢复（2026-12-06）。
+	//
+	// 背景：真流式一旦写出第一个 chat.completion.chunk，客户端就已经把它当成
+	// assistant 输出的一部分，之后上游断流/流内报错**无法换号**——换号只能得到
+	// 重复、缺口或两段互相矛盾的回答，且没有通用的 SSE rewind 语义。
+	//
+	// Mode 三档（默认 off，行为与之前完全一致）：
+	//   off       现有行为：边解析边下发，首帧前失败可换号，首帧后只能收尾
+	//   aggregate 先完整聚合，成功后才合成 SSE 下发。断流/流内错误全部发生在
+	//             下发之前 → 可以无损换号。代价是 TTFT 变成完整回答耗时
+	//   hybrid    首字在 FirstTokenTimeoutMs 内到达走真流式（保留 TTFT 优势），
+	//             超时则继续消费当前上游 body 转聚合（不重发，不额外烧 token）
+	//
+	// 未知 mode 必须显式报错，不能静默回退 off —— 否则用户以为开了恢复，实际没开。
+	StreamRecovery struct {
+		Mode string `json:"mode"`
+		// FirstTokenTimeoutMs 混合模式下等待首个有效增量的阈值（毫秒）。
+		// "有效"指 response / reasoning_content / 有效 tool_calls 非空；
+		// metadata / timing_cost / 空 output / token_usage 都不算首字。
+		// <= 0 时 hybrid 直接走聚合。
+		FirstTokenTimeoutMs int `json:"first_token_timeout_ms"`
+		// MaxAggregateBytes 聚合缓冲上限（字节）。<= 0 用缺省 64 MiB。
+		// 超限时本次 attempt 显式失败；因为还没下发数据帧，仍可换号。
+		MaxAggregateBytes int64 `json:"max_aggregate_bytes"`
+	} `json:"stream_recovery"`
+
 	SessionSticky struct {
 		Enabled    bool   `json:"enabled"`     // 同一会话粘同一账号（上游 prompt 缓存命中）
 		TTL        string `json:"ttl"`         // "30m"
@@ -474,6 +500,22 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = 5
+	}
+	// 流式恢复：未知 mode 必须显式报错，不能静默回退 off
+	// ——否则用户以为开了恢复，实际没开，断流照样丢回复。
+	switch strings.ToLower(strings.TrimSpace(c.StreamRecovery.Mode)) {
+	case "":
+		c.StreamRecovery.Mode = "off"
+	case "off", "aggregate", "hybrid":
+		c.StreamRecovery.Mode = strings.ToLower(strings.TrimSpace(c.StreamRecovery.Mode))
+	default:
+		return fmt.Errorf("stream_recovery.mode: 未知取值 %q（只认 off / aggregate / hybrid）", c.StreamRecovery.Mode)
+	}
+	if c.StreamRecovery.FirstTokenTimeoutMs <= 0 {
+		c.StreamRecovery.FirstTokenTimeoutMs = 10000
+	}
+	if c.StreamRecovery.MaxAggregateBytes <= 0 {
+		c.StreamRecovery.MaxAggregateBytes = 64 << 20 // 64 MiB
 	}
 	if c.Pool.MaxInFlight < 0 {
 		// 负数不是「不限」：池以 >0 为限流判据，夹成 0 等于把非法值静默变成最宽松档。

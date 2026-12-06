@@ -225,6 +225,9 @@ func main() {
 		KeyQuota:          kq,
 		Billing:           billc,
 		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
+		StreamMode:            cfg.StreamRecovery.Mode,
+		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
+		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
 		QuotaTotal:        cfg.KeyQuotaTotalDaily,
 	})
 	// 账号资料（备注名/分组）：独立文件，与凭证/池状态互不干扰。
