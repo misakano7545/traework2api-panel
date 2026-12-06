@@ -209,19 +209,10 @@ func ExtractKey(body []byte) string {
 	if v := strOrEmpty(obj["prompt_cache_key"]); v != "" {
 		return v
 	}
-	// 顶层 session_id（2026-12-04）：**必须认它**，否则会出现两处错位——
-	//   1. InjectSessionID 只在缺省时才注入，客户端给了 session_id 就原样发往上游，
-	//      上游按它挂账；
-	//   2. 而 ExtractKey 不认它 → sessKey 走 deriveKey 得到 "d-<hash>"，
-	//      账单回查拿 "d-<hash>" 去查，永远查不到（实测：账单挂在客户端写的
-	//      session_id 下，回查恒为空）。
-	// 认了它，会话粘性、上游归并、账单回查三者才是同一个键。
-	if v := strOrEmpty(obj["session_id"]); v != "" {
-		return v
-	}
-	if v := strOrEmpty(obj["sessionId"]); v != "" {
-		return v
-	}
+	// 顶层 session_id **故意不认**（2026-12-06 合并结论）：
+	// 它是「上游挂账/账单聚合」的键，不是「账号路由」的键。把两者混用会让
+	// 同一 conversation_id 的会话被 session_id 拆到不同账号，属于无关的行为变更；
+	// 反过来只让账单回查用它，两件事各归各（见 BillingSessionID）。
 	if hasUserIDKey(obj) {
 		return ""
 	}
@@ -274,6 +265,48 @@ func InjectSessionID(body []byte, key string) []byte {
 		return body
 	}
 	return out
+}
+
+// BillingSessionID 提取**账单回查**用的 session_id，与粘性会话键彻底分离。
+//
+// 为什么不能复用 ExtractKey（复审 P1#4）：
+//   - ExtractKey 是**粘性路由**的键，优先 conversation_id / prompt_cache_key。
+//     账单接口按上游真实 session_id 聚合，拿 conversation_id 去查恒为空；
+//   - 反过来，把顶层 session_id 塞进 ExtractKey 会改变账号路由（同一
+//     conversation_id 的会话被拆到不同键），属于无关的行为变更。
+//
+// 优先级（全部来自请求体显式字段，不做任何派生——派生值是本地哈希，上游不认识）：
+//
+//	顶层 session_id / sessionId → metadata.session_id / sessionId
+//
+// upstreamID 是上游 SSE metadata 事件回给我们的 session_id（真值），非空时
+// 直接采用：客户端自己写在 body 里的 id 不一定是上游最终使用的那个。
+func BillingSessionID(body []byte, upstreamID string) string {
+	if v := strings.TrimSpace(upstreamID); v != "" {
+		return v
+	}
+	if len(body) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	if v := strOrEmpty(obj["session_id"]); v != "" {
+		return v
+	}
+	if v := strOrEmpty(obj["sessionId"]); v != "" {
+		return v
+	}
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		if v := strOrEmpty(meta["session_id"]); v != "" {
+			return v
+		}
+		if v := strOrEmpty(meta["sessionId"]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // hasUserIDKey 报告请求是否带 user 维度标识（只用于派生回退闸）。

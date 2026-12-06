@@ -159,7 +159,11 @@ func main() {
 	if cfg.Billing.Enabled {
 		to := time.Duration(cfg.Billing.TimeoutSeconds) * time.Second
 		billc = billing.New(to)
-		log.Printf("[billing] 缓存命中回查已启用（超时 %v）——SSE 报 0 时异步补真值", to)
+		n := cfg.Billing.MaxConcurrency
+		if n <= 0 {
+			n = server.BillConcurrencyDefault
+		}
+		log.Printf("[billing] 缓存命中回查已启用（超时 %v，并发上限 %d）——SSE 报 0 时异步补真值", to, n)
 	}
 	kq := keyquota.New(kqPath)
 	if len(cfg.Keys) > 0 {
@@ -219,6 +223,7 @@ func main() {
 		Keys:              cfg.Keys,
 		KeyQuota:          kq,
 		Billing:           billc,
+		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
 		QuotaTotal:        cfg.KeyQuotaTotalDaily,
 	})
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后

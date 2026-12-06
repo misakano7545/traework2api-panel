@@ -62,6 +62,9 @@ type Config struct {
 	// 事后从 /api/v1/commercial/get_session_usage 补回来。
 	// nil = 不启用。回查是**异步**的，绝不阻塞响应。
 	Billing *billing.Client
+	// BillingMaxConcurrency 同时在跑的回查数上限（0 = 用缺省 16）。
+	// 名额满时这次回查直接跳过并计一次 skipped，不排队、不阻塞响应。
+	BillingMaxConcurrency int
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -98,6 +101,9 @@ type Handler struct {
 	paidMu     sync.Mutex
 	paidFree   map[string]bool
 	planDenied map[string]time.Time
+
+	// billSem 回查并发名额（复审 P1#5）。nil = 不启用回查。
+	billSem chan struct{}
 }
 
 // NewHandler 构建 handler。
@@ -112,6 +118,14 @@ func NewHandler(cfg Config) *Handler {
 		cfg.DefaultModel = upstream.DefaultConfigName
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}}
+	if cfg.Billing != nil {
+		// 回查名额：够用又不至于把上游打满。0/负值退回缺省。
+		n := cfg.BillingMaxConcurrency
+		if n <= 0 {
+			n = billConcurrencyDefault
+		}
+		h.billSem = make(chan struct{}, n)
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	h.mux.HandleFunc("POST /v1/messages", h.withAnthropicAuth(h.messages))
@@ -1215,7 +1229,9 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
 			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
-			h.backfillCacheHit(acct.UID, peek.Model, sessKey, scope, usg)
+			// 账单口径的 session_id 优先取上游 metadata，其次取客户端自报（复审 P1#4：
+			// 不能用粘性路由键 sessKey——那里塞的是 conversation_id，账单查不到）。
+			h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Unbind(sessKey)
@@ -1229,7 +1245,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	// ContinueReader 产出的是 SOLO SSE，Aggregate 正好吃这个格式；它补的
 	// done{"finish_reason":"length"} 会被聚合成 length，客户端据此知道输出被截断。
 	cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
-	resp, err := upstream.Aggregate(cont)
+	resp, stat, err := upstream.AggregateStat(cont)
 	cont.Close()
 	rc.Close() // 已完全消费，立即释放上游连接（防轮转 continue 泄漏 body）
 	if err != nil {
@@ -1255,7 +1271,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	}
 	usg2 := usageOf(resp)
 	scope2 := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg2, tr)
-	h.backfillCacheHit(acct.UID, peek.Model, sessKey, scope2, usg2)
+	h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope2, usg2)
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
@@ -1313,6 +1329,16 @@ func (h *Handler) bindSession(sessKey, uid string) {
 	}
 }
 
+// billingSessionID 选账单回查用的 session_id（复审 P1#4）。
+//
+// 上游 metadata 事件里的 session_id 是**账单的真实聚合键**，优先用它；
+// 客户端自报的 session_id / metadata.session_id 只在缺少上游值时兜底。
+// 绝不能用粘性路由键 sessKey：那里优先塞的是 conversation_id，账单按它查
+// 恒为空；而把 session_id 塞进粘性键又会改变账号路由（另一个 P1）。
+func (h *Handler) billingSessionID(body []byte, upstreamSessionID string) string {
+	return session.BillingSessionID(body, upstreamSessionID)
+}
+
 // handleStreamError 流式响应中的上游业务错误 → pool 状态机。
 //
 // 与 HTTP 级错误同一张分类表：Kind() 现在能区分「模型/参数问题」（ErrNone，不记账）
@@ -1348,9 +1374,8 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	}
 	// 缓存命中：SOLO 的 token_usage 用 cache_read_input_tokens 报命中量。
 	//
-	// **只有 > 0 才算「观测到缓存」**（2026-12-04 codex 复审指出）：
-	// Trae 对这个键**永远返回、值恒为 0**，若把「键存在」当成有样本，就会
-	//   CHN++（这里） + CHN++（backfill 成功时） = 2，
+	// 只有 > 0 才算「观测到缓存」：Trae 对这个键永远返回、值恒为 0，
+	// 若把「键存在」当成有样本，就会 CHN++（这里）+ CHN++（backfill 成功时），
 	// 同一个请求被算成两个缓存样本，面板命中率直接减半。
 	// 键存在但为 0 等于「没有缓存信息」，此时交给 backfillCacheHit 去账单里取真值。
 	if ch, has := numField(upstreamUsage, "cache_read_input_tokens"); has && ch > 0 {
@@ -1366,13 +1391,27 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	if h.cfg.Usage == nil {
 		return ""
 	}
-	// 桶键在这里**一次算定**并返回给调用方：回查补的缓存命中必须落进同一个桶。
-	// 两边各自取 time.Now() 会在跨整点的长请求上把分子分母拆到两个小时
-	//（2026-12-04 codex 复审指出）。
-	now := time.Now()
-	h.cfg.Usage.Add(now, uid, model, d, ok)
-	return usage.HourScope(now)
+	// 桶键在这里一次算定并返回给调用方：回查补的缓存命中必须落进同一个桶。
+	// 两边各自取 time.Now() 会在跨整点的长请求上把分子分母拆到两个小时。
+	//
+	// 用 started（请求**发起**时刻）而不是完成时刻（复审 P1#1）：一小时长的流式请求
+	// 若按完成时间写，PT/CT 与回填的 CH 都会落到下一个小时，与「发起那一刻」的
+	// 其他请求错开。started 由 attempt 在出站前取，同一次尝试的所有记账共用它。
+	h.cfg.Usage.Add(started, uid, model, d, ok)
+	return usage.HourScope(started)
 }
+
+// billConcurrencyDefault 回查并发上限缺省值（配置 billing.max_concurrency 可改）。
+//
+// 复审 P1#5：回查是「每条成功请求一个新 goroutine」，而单次回查最长
+// billing.DefaultTimeout。上游持续慢时 goroutine 数随 QPS 线性上涨，
+// 既压上游也顶内存。这里用定长信号量兜住：满则**跳过**这次回查（少报一次
+// 命中优于拖垮主链路），并记一个 skipped 诊断计数。
+const billConcurrencyDefault = 16
+
+// BillConcurrencyDefault 供启动日志等处复用同一缺省值（复审 P2：
+// 日志必须打实际生效值，不能打原始配置）。
+const BillConcurrencyDefault = billConcurrencyDefault
 
 // backfillCacheHit 异步回查计费账单，把 SSE 报 0 的缓存命中补进台账（2026-12-04）。
 //
@@ -1381,19 +1420,23 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 // （实测 333 prompt / 256 cache_read；多轮会话稳定 97~99%）。
 // 不回查 = 面板长期把「命中 97%」显示成 0%，等于系统性低估自己。
 //
-// 触发条件（三条同时满足才查，越严越好——这是一次额外的上游请求）：
-//  1. 本轮**成功**且有 prompt_tokens；
-//  2. SSE 没给出非零缓存（给了就说明上游愿意报，不必再问）；
-//  3. 有 session_key——账单按它索引，没有就无从查起。
+// billSess 必须是**账单口径的 session_id**，不是粘性路由键（复审 P1#4）：
+// 账单按上游真实 session_id 聚合，拿 conversation_id 去查恒为空。
+// 取值优先级（见 callers）：
+//  1. 上游 SSE metadata 事件里的 session_id（最可靠，账单就是按它记的）；
+//  2. 客户端请求体里显式写的 session_id / metadata.session_id；
+//  3. 都没有 → 不查（宁可不报，也不拿错 ID 去撞别人的账单）。
 //
-// 校验：账单 input_token 必须精确等于本轮 prompt_tokens（见 billing.Verify）。
-// 不等就丢弃：账单按 (账号, session) 聚合，并发/重试会串账，
+// 校验：账单按 session 累计，FetchDelta 以「本会话累计期望值」对账，
+// 只有账单 input 追上本轮期望值才采纳（首轮精确相等，后续取差值）。
+// 对不上就丢弃：账单按 (账号, session) 聚合，并发/重试会串账，
 // 把别人的命中算到这轮头上比不报更糟。
 //
-// 全程异步：起 goroutine，超时由 billing.Client 自己管；
+// 全程异步：起 goroutine，超时与 ctx 共用 billing.Client.Timeout()（复审 P1#6，
+// 两处不一致时短的那个先截断，配置写多大都等于没写）；
 // 任何失败都静默保留 SSE 原值，主链路完全不受影响。
-func (h *Handler) backfillCacheHit(uid, model, sessKey, scope string, upstreamUsage map[string]any) {
-	if h.cfg.Billing == nil || h.cfg.Usage == nil || sessKey == "" || upstreamUsage == nil {
+func (h *Handler) backfillCacheHit(uid, model, billSess, scope string, upstreamUsage map[string]any) {
+	if h.cfg.Billing == nil || h.cfg.Usage == nil || billSess == "" || upstreamUsage == nil {
 		return
 	}
 	pt, ok := numField(upstreamUsage, "prompt_tokens")
@@ -1407,25 +1450,42 @@ func (h *Handler) backfillCacheHit(uid, model, sessKey, scope string, upstreamUs
 	if cr, has := numField(upstreamUsage, "cached_tokens"); has && cr > 0 {
 		return
 	}
-	a := h.cfg.Pool.AuthByUID(uid)
-	if a == nil {
-		return
+	// 有界并发（复审 P1#5）：拿不到名额就跳过，绝不排队。
+	// 名额在**解析账号之前**抢：跳过的代价必须比一次 pool 查询更低。
+	//
+	// billSem 为 nil 说明 Handler 是直接构造的（测试）而没走 NewHandler：
+	// 此时不做限流，行为与「未配置上限」一致。
+	if h.billSem != nil {
+		select {
+		case h.billSem <- struct{}{}:
+		default:
+			h.cfg.Billing.NoteSkip()
+			return
+		}
 	}
-	base := h.cfg.Upstream.AgentBaseFor(a)
-	token := a.JWT()
-	if base == "" || token == "" {
-		return
-	}
-	// 桶键由 noteUsage 传入（它写 PT/CT 用的同一个桶），这里不再自己算时间——
-	// 两边各取一次时钟会在跨整点的长请求上把分子分母拆到两个小时。
-	uid, model = uid, model
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if h.billSem != nil {
+			defer func() { <-h.billSem }()
+		}
+		// 账号在 goroutine 里解析：pool 查询失败不该占用名额，也不该在响应路径上。
+		if h.cfg.Pool == nil || h.cfg.Upstream == nil {
+			return
+		}
+		a := h.cfg.Pool.AuthByUID(uid)
+		if a == nil {
+			return
+		}
+		base := h.cfg.Upstream.AgentBaseFor(a)
+		token := a.JWT()
+		if base == "" || token == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), h.cfg.Billing.Timeout())
 		defer cancel()
-		// FetchDelta 而不是 Fetch+Verify：账单按 session **累计**，
+		// FetchDelta 而不是 Fetch+Verify：账单按 session 累计，
 		// 严格相等只有首轮能过，后续轮全被丢（实测 3 轮只补进 1 轮）。
-		bill, ok := h.cfg.Billing.FetchDelta(ctx, base, token, sessKey, pt)
+		bill, ok := h.cfg.Billing.FetchDelta(ctx, base, token, uid, billSess, pt)
 		if !ok || bill.CacheReadTok <= 0 {
 			return
 		}

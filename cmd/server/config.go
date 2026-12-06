@@ -53,6 +53,9 @@ type Config struct {
 		Enabled bool `json:"enabled"`
 		// TimeoutSeconds 单次回查的超时（秒）。实测账单立即可查，5 秒绰绰有余。
 		TimeoutSeconds int `json:"timeout_seconds"`
+		// MaxConcurrency 同时在跑的回查数上限。0 = 用缺省 16。
+		// 名额满时这次回查直接跳过（少报一次命中优于拖垮主链路），不排队。
+		MaxConcurrency int `json:"max_concurrency"`
 	} `json:"billing"`
 	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
 	//
