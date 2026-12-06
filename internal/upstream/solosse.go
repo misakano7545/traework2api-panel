@@ -62,6 +62,11 @@ var keepaliveInterval = 15 * time.Second
 // 0 = 不分档（退回只用 keepaliveInterval）。变量而非常量只为测试能调小。
 var headKeepaliveInterval = 1500 * time.Millisecond
 
+// HeadKeepaliveInterval 当前的首帧前保活节拍（0 = 不分档）。
+// 聚合/预取模式要把同一节拍用在「整条回答生成中」的静默窗口上，
+// 否则那个窗口比原来「首帧前」长得多，客户端会自己把连接关掉。
+func HeadKeepaliveInterval() time.Duration { return headKeepaliveInterval }
+
 // SetKeepaliveIntervals 调整保活节拍（head = 首帧前，idle = 首帧后）。idle<=0 关闭保活；
 // head<=0 表示不分档。供测试与热改入口使用：包级变量被每个请求读一次，对**新请求**生效。
 func SetKeepaliveIntervals(head, idle time.Duration) {

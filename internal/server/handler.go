@@ -1189,7 +1189,12 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 代价是 TTFT 变成完整回答耗时，默认关闭。
 		// 纯聚合：直接攒完再下发。
 		if h.cfg.StreamMode == "aggregate" {
-			return h.attemptAggregated(w, acct, body, peek, rc, attemptStart, tr, shown, sessKey)
+			// 聚合期间整条回答还没生成完，客户端会静默十几秒。补注释帧保活，
+			// 否则 Codex/ZCode 这类客户端会以为连接僵死而主动断开
+			// （headKeepaliveInterval 当初就是为同一个原因加的）。
+			kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
+			defer kw.Stop()
+			return h.attemptAggregated(kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey)
 		}
 		// 混合：先预读到「首字出现」或「超时」为止。
 		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
@@ -1200,7 +1205,10 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 			pf := upstream.PrefetchFirstToken(rc, h.cfg.StreamFirstTokenTimeout, h.cfg.StreamMaxAggregateBytes)
 			if pf.Err != nil || pf.TimedOut {
 				// 超时或预读失败：转聚合（失败时聚合侧会立刻报错 → 换号）。
-				return h.attemptAggregated(w, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey)
+				// 预取阶段同样是静默窗口，补保活。
+				kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
+				defer kw.Stop()
+				return h.attemptAggregated(kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey)
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
