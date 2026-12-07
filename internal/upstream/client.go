@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/deviceproof"
 )
 
 // ErrKind 错误分类，pool 据此决定冷却时长（SPEC §4.3）。
@@ -388,6 +389,16 @@ func exchangeRejectHint(body string) string {
 
 // refreshLocked 是 RefreshToken 的持锁内部实现；调用方必须已持有 a 写锁。
 // 任何失败路径都不改写 a 字段，保证旧 refreshToken 可重试。
+// refreshLocked 换票入口。
+//
+// 两套端点并存（2026-12-07）：
+//   - 新版 /trae/api/v3/oauth/ExchangeToken：要求 DeviceProof（ECDSA P-256 签名）。
+//     缺签名报 20405，而且换任何票都救不回来。
+//   - 旧版 /cloudide/api/v3/trae/oauth/ExchangeToken：不带设备证明。
+//
+// 有设备私钥就先走新版；新版失败再退回旧版——上游按账号灰度，同一个池里新旧
+// 账号混着，只走一条会有一半号刷不动。两条都失败时报新版的错误：它更能说清真因
+// （20405/20403 vs 旧版的泛化 400）。
 func (c *Client) refreshLocked(a *auth.Auth) error {
 	if strings.TrimSpace(a.RefreshToken) == "" {
 		return fmt.Errorf("no refreshToken")
@@ -396,6 +407,61 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 	if host == "" {
 		host = c.oauthBase()
 	}
+	var v3err error
+	if strings.TrimSpace(a.DevicePrivateKeyPEM) != "" && strings.TrimSpace(a.DeviceID) != "" {
+		if v3err = c.exchangeV3Locked(a, host); v3err == nil {
+			return nil
+		}
+	}
+	if err := c.exchangeLegacyLocked(a, host); err != nil {
+		if v3err != nil {
+			return v3err
+		}
+		return err
+	}
+	return nil
+}
+
+// exchangeV3Locked 新版换票：带 DeviceProof 签名。
+//
+// 签名原文 = POST\n<path>\n<ClientID>\n<RefreshToken>\n<ts>\n<nonce>
+// 注意第四段是 **RefreshToken** 而不是 AuthCode——这是刷新链路的实际口径，
+// 与 OAuth 授权码交换链路不同（那条不发 DeviceProof）。
+func (c *Client) exchangeV3Locked(a *auth.Auth, host string) error {
+	cred := &deviceproof.Credential{
+		DeviceID:   a.DeviceID,
+		MachineID:  a.MachineID,
+		PrivateKey: a.DevicePrivateKeyPEM,
+	}
+	// Sign 内部生成 Timestamp/Nonce，并按 ProofMessage 拼字。
+	proof, err := deviceproof.Sign(cred, EpExchangeV3, c.ClientID, a.RefreshToken, time.Now())
+	if err != nil {
+		return fmt.Errorf("deviceproof sign: %w", err)
+	}
+	body := map[string]any{
+		"ClientID":     c.ClientID,
+		"RefreshToken": a.RefreshToken,
+		"DeviceID":     a.DeviceID,
+		"PlatformCode": PlatformCode,
+		"DeviceProof":  proof,
+	}
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequest(http.MethodPost, host+EpExchangeV3, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	OAuthHeaders(req)
+	// 这个头缺失上游判 20403；客户端就是发空串，不是省略。
+	req.Header.Set("x-cloudide-token", "")
+	data, err := c.doJSON(req)
+	if err != nil {
+		return exchangeReject(err)
+	}
+	return applyExchangeResult(a, data)
+}
+
+// exchangeLegacyLocked 旧版换票（无设备证明）。
+func (c *Client) exchangeLegacyLocked(a *auth.Auth, host string) error {
 	body := map[string]any{
 		"ClientID":     c.ClientID,
 		"RefreshToken": a.RefreshToken, // 已持 a 写锁，直接读
@@ -410,16 +476,27 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 	OAuthHeaders(req)
 	data, err := c.doJSON(req)
 	if err != nil {
-		// 换票被拒：把 4xx 真因翻成人话。Classify 只给类别（400 → client），既不告诉运维
-		// 「这号该重登」，也不该拿它去降权——refreshToken 用不了是凭证级问题，归 SessionDead。
-		var ue *Error
-		if errors.As(err, &ue) {
-			if h := exchangeRejectHint(ue.Msg); h != "" {
-				return &Error{Kind: ErrSessionDead, Status: ue.Status, Msg: h}
-			}
-		}
-		return err
+		return exchangeReject(err)
 	}
+	return applyExchangeResult(a, data)
+}
+
+// exchangeReject 把换票被拒翻成人话。
+//
+// Classify 只给类别（400 → client），既不告诉运维「这号该重登」，也不该拿它去降权——
+// refreshToken 用不了是凭证级问题，归 SessionDead。
+func exchangeReject(err error) error {
+	var ue *Error
+	if errors.As(err, &ue) {
+		if h := exchangeRejectHint(ue.Msg); h != "" {
+			return &Error{Kind: ErrSessionDead, Status: ue.Status, Msg: h}
+		}
+	}
+	return err
+}
+
+// applyExchangeResult 解析换票响应并写回 a。
+func applyExchangeResult(a *auth.Auth, data []byte) error {
 	var resp struct {
 		Result struct {
 			Token         string `json:"Token"`
@@ -448,10 +525,6 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 	}
 	return nil
 }
-
-// msField 取毫秒时间戳字段：数字与字符串都在用（agent2api 实测中国版回的是字符串）。
-// 按 int64 解析会把整条换票响应判成解析失败 → 票不落盘 → 连续 401 后被判定失效，
-// 一个形状变化就能让全池账号掉线，所以这一处宽容。
 func msField(v any) int64 {
 	switch x := v.(type) {
 	case float64:

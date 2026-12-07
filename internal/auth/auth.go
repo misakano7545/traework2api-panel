@@ -46,6 +46,18 @@ type Auth struct {
 	EnterpriseID string
 	Nickname     string
 	FilePath     string // 落盘路径；refresh 后原子写回
+
+	// DevicePrivateKeyPEM 设备证明私钥（EC P-256，PKCS#8 或 SEC1 PEM）。
+	//
+	// 为什么需要（2026-12-07）：Trae 新版 ExchangeToken 要 DeviceProof 签名，
+	// 缺了直接 20405，且换任何票都救不回来。私钥来自本机 Trae 客户端的
+	// `iCubeAuthInfo://icube-dc:<deviceId>`（tc 信封，见 internal/deviceproof）。
+	//
+	// 敏感字段：json tag 带 `-`，保证不会被序列化进任何 API 响应/日志。
+	// 落盘仍要写（否则重启后又要重新提取），所以另用 SaveAtomic 的私有路径。
+	DevicePrivateKeyPEM string `json:"-"`
+	// DeviceCredSource 私钥来源，仅用于面板提示（"storage.json" / "manual" / ""）。
+	DeviceCredSource string `json:"device_cred_source,omitempty"`
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加写锁。
@@ -166,6 +178,10 @@ func parseNested(raw []byte) (*Auth, error) {
 			MachineID    string `json:"machineId"`
 			DeviceID     string `json:"deviceId"`
 			DeviceSeed   int64  `json:"deviceSeed"`
+			// DevicePrivateKeyPEM 设备证明私钥。磁盘上要存（否则重启后要重新提取），
+			// 但它只在 auths/*.json 里出现，绝不进任何 API 响应（Status 结构没有它）。
+			DevicePrivateKeyPEM string `json:"devicePrivateKeyPem"`
+			DeviceCredSource    string `json:"deviceCredSource"`
 		} `json:"auth"`
 		Account struct {
 			UID          string `json:"uid"`
@@ -185,6 +201,8 @@ func parseNested(raw []byte) (*Auth, error) {
 		MachineID:    n.Auth.MachineID,
 		DeviceID:     n.Auth.DeviceID,
 		DeviceSeed:   n.Auth.DeviceSeed,
+		DevicePrivateKeyPEM: n.Auth.DevicePrivateKeyPEM,
+		DeviceCredSource:    n.Auth.DeviceCredSource,
 		UID:          n.Account.UID,
 		EnterpriseID: n.Account.EnterpriseID,
 		Nickname:     n.Account.Nickname,
@@ -204,6 +222,8 @@ func parseFlat(raw []byte) (*Auth, error) {
 		MachineID    string `json:"machineId"`
 		DeviceID     string `json:"deviceId"`
 		DeviceSeed   int64  `json:"deviceSeed"`
+		DevicePrivateKeyPEM string `json:"devicePrivateKeyPem"`
+		DeviceCredSource    string `json:"deviceCredSource"`
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
@@ -220,6 +240,8 @@ func parseFlat(raw []byte) (*Auth, error) {
 		MachineID:    f.MachineID,
 		DeviceID:     f.DeviceID,
 		DeviceSeed:   f.DeviceSeed,
+		DevicePrivateKeyPEM: f.DevicePrivateKeyPEM,
+		DeviceCredSource:    f.DeviceCredSource,
 		UID:          f.UID,
 		EnterpriseID: f.EnterpriseID,
 		Nickname:     f.Nickname,
@@ -281,6 +303,8 @@ func (a *Auth) saveAtomicLocked() error {
 			"machineId":    a.MachineID,
 			"deviceId":     a.DeviceID,
 			"deviceSeed":   a.DeviceSeed,
+			"devicePrivateKeyPem": a.DevicePrivateKeyPEM,
+			"deviceCredSource":    a.DeviceCredSource,
 		},
 		"account": map[string]any{
 			"uid":          a.UID,

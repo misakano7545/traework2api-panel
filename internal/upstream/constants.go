@@ -89,7 +89,14 @@ const (
 	// 与单 function 的 EpModels 是两个视图（可见性标志与上下文口径都不同），
 	// 见 fetchBatchCatalog 的说明。同一 host 上并存，客户端走这个。
 	EpModelsBatch   = "/api/ide/v1/batch_get_detail_param"
-	EpExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+	EpExchange = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+	// EpExchangeV3 新版换票端点（2026-09-16 协议迁移）。
+	//
+	// 与旧端点并存：新版要求 DeviceProof 签名（ECDSA P-256），缺了报 20405；
+	// 没有设备私钥的账号仍走旧端点，保持向后兼容。
+	EpExchangeV3 = "/trae/api/v3/oauth/ExchangeToken"
+	// PlatformCode 新版换票请求体的固定值（客户端 IDE_PC）。
+	PlatformCode = "IDE_PC"
 	EpUserInfo      = "/cloudide/api/v3/trae/GetUserInfo"
 	EpCheckinStatus = "/trae/api/v2/ug/checkin_credits/status"
 	EpCheckinClaim  = "/trae/api/v2/ug/checkin_credits/claim"
