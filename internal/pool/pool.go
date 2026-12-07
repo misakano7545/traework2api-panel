@@ -16,6 +16,7 @@
 package pool
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +132,10 @@ type entry struct {
 	sessionDeadFails int
 	// 在途请求数（不持久化：重启即在途归零，没有需要恢复的在途请求）。
 	inFlight int
+	// detached 已被移出池（SyncToDir 剔除后置位）。在途计数在移出时已从
+	// p.total 结清，持有旧 *entry 的租约再释放必须变成 no-op，否则会把
+	// 全局计数减穿（见 ReleaseLease / detachLocked）。
+	detached bool
 	// lastUsed 上次被选中时间，用于闲置补偿（不持久化：重启后视为全部闲置）。
 	lastUsed time.Time
 	// usedSeq 上次被选中时的池内单调序号（不持久化）。LRU 兜底用它而非墙钟：
@@ -177,6 +182,13 @@ type Limits struct {
 	// DailyReqCap 单账号每日请求上限（0 = 不限）。到顶的号当天不再参与选号，
 	// 次日 0 点自动恢复。默认 0（保持旧行为，不改变现有部署）。
 	DailyReqCap int64
+	// ── 并发闸（2026-12-07，方案 A）──────────────────────────────────
+	// 三档闸按「全池 → 账号 → 账号×模型」逐层收紧，正交叠加；任一档满就不再发
+	// 新租约，但**降限不撤销在途**（在途请求按旧额度跑完，出锁时自然回落）。
+	//
+	// GlobalMaxInFlight 全池在途租约总上限。0 = 不限（默认，沿用旧行为）。
+	// 负值在 ApplyLimits 里表示「不改」，由配置层先拦掉。
+	GlobalMaxInFlight int
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -303,6 +315,10 @@ type Pool struct {
 	pickSeq uint64
 	// randInt64N 抽签随机源（nil = math/rand/v2）。见 SetRandInt64N。
 	randInt64N func(int64) int64
+	// total 当前在途租约总数（全池闸计数）。只由 holdLocked/releaseLease 改，持 p.mu。
+	// 与 Σ entry.inFlight 的关系：被剔除的账号 detachLocked 时已从 total 结清，
+	// 但它手里还没释放的租约不会再减一次（detached 拦住），所以 total 不会减穿。
+	total int
 }
 
 // SetRandInt64N 注入抽签随机源：返回 0 即「权重最高者中签」（改造前的取最大语义），
@@ -392,6 +408,11 @@ func (p *Pool) ApplyLimits(l Limits) {
 	if l.DailyReqCap >= 0 {
 		cur.DailyReqCap = l.DailyReqCap
 	}
+	// 并发闸同 DailyReqCap 口径：>= 0 表示显式设置（0 = 关闭这档闸），负值 = 不改。
+	// 「降限不撤销在途」：这里只改上限，在途计数与租约不动，出锁时自然回落。
+	if l.GlobalMaxInFlight >= 0 {
+		cur.GlobalMaxInFlight = l.GlobalMaxInFlight
+	}
 	p.lim = cur
 }
 
@@ -426,11 +447,29 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 			p.byUID[a.UID] = &entry{a: a}
 		}
 	}
-	for uid := range p.byUID {
+	for uid, e := range p.byUID {
 		if !seen[uid] {
+			p.detachLocked(e)
 			delete(p.byUID, uid)
 		}
 	}
+}
+
+// detachLocked 账号被移出池时结清它的在途计数（持锁）。
+//
+// 为什么必须在这里减 p.total：持有租约的请求可能在本账号被删除之后才结束，
+// 那时按 uid 找不到 entry，若还按 entry 释放就会把全局计数永久漏掉（池会
+// 慢慢被"幽灵在途"堵死）。置 detached 后，迟到的 ReleaseLease 变成 no-op。
+func (p *Pool) detachLocked(e *entry) {
+	if e == nil || e.detached {
+		return
+	}
+	e.detached = true
+	p.total -= e.inFlight
+	if p.total < 0 {
+		p.total = 0
+	}
+	e.inFlight = 0
 }
 
 // Pick 返回 healthy 中积分最高的账号；无可用返回 nil。
@@ -449,8 +488,7 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	if e == nil {
 		return nil
 	}
-	e.inFlight++
-	p.markPickedLocked(e)
+	p.takeLocked(e)
 	return e.a
 }
 
@@ -491,16 +529,20 @@ func (p *Pool) PickRealmExcluding(realm string, tried map[string]bool) *auth.Aut
 	if e == nil {
 		return nil
 	}
-	e.inFlight++
-	p.markPickedLocked(e)
+	p.takeLocked(e)
 	return e.a
 }
 
 func (p *Pool) PeekExcluding(tried map[string]bool) *auth.Auth {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if e := p.pickLocked(tried, "", ""); e != nil {
-		return e.a
+	// Peek 不占名额，因此不看全池闸：只读探询被「池满」挡住会让 /v1/models
+	// 在高峰期跟着 503，而它根本不需要占用任何在途名额。
+	now := time.Now()
+	if cands, _ := p.pickCandidatesLocked(tried, "", "", now, false); len(cands) > 0 {
+		if e := p.chooseLocked(cands, now); e != nil {
+			return e.a
+		}
 	}
 	return nil
 }
@@ -516,8 +558,7 @@ func (p *Pool) PickModelExcluding(realm, model string, tried map[string]bool) *a
 	if e == nil {
 		return nil
 	}
-	e.inFlight++
-	p.markPickedLocked(e)
+	p.takeLocked(e)
 	return e.a
 }
 
@@ -540,17 +581,34 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 	if e.dailyCapped(now, p.lim.DailyReqCap) {
 		return nil, false
 	}
-	e.inFlight++
-	p.markPickedLocked(e)
+	if p.globalFullLocked() {
+		return nil, false
+	}
+	p.takeLocked(e)
 	return e.a, true
 }
 
-// pickLocked 选号策略本体（调用方持锁）：healthy + 未达在途上限 → 快过期优先 → 权重加权随机。
+// pickCandidatesLocked 选号策略本体（调用方持锁）：healthy + 未达在途上限 → 快过期优先 → 权重加权随机。
 // pickLocked 选号。realm 非空时只在该地区的账号里挑：国际版模型国内号做不了、
 // 国内版模型国际号做不了，混着挑等于随机把请求打到一个必然 4001 的号上。
 func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
 	now := time.Now()
-	var cands []*entry
+	cands, _ := p.pickCandidatesLocked(tried, realm, model, now, true)
+	if len(cands) == 0 {
+		return nil
+	}
+	return p.chooseLocked(cands, now)
+}
+
+// pickCandidatesLocked 收集候选并标注容量闸状态（调用方持锁）。
+//
+// cands 已通过：tried / realm / 健康（冷却·禁用·暂停）/ 模型冷却 / 单号日上限，
+// 以及容量闸（gateGlobal 为 true 时含全池闸；单号在途上限总是计入）。
+// blocked 表示「**存在**健康候选，但被容量闸挡下」——调用方据此区分「没有号可用」
+// （503）与「号都在忙」（新闸开启时 429），不会把两种语义混成一个 503。
+// 旧行为（三档新闸全关）下 blocked 只可能来自单号在途上限，此时按旧语义返回 503。
+func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, now time.Time, gateGlobal bool) (cands []*entry, blocked bool) {
+	globalBlocked := gateGlobal && p.globalFullLocked()
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
@@ -566,19 +624,28 @@ func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
 		if e.coolForModel(model, now) {
 			continue
 		}
-		if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
-			continue
-		}
 		// 单号日上限：到顶的号当天不再参与选号，跨日自动恢复。
 		if e.dailyCapped(now, p.lim.DailyReqCap) {
 			continue
 		}
+		if globalBlocked {
+			blocked = true
+			continue
+		}
+		if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+			blocked = true
+			continue
+		}
 		cands = append(cands, e)
 	}
+	return cands, blocked
+}
+
+// chooseLocked 在已过滤的候选里做「快过期优先 + 加权抽签」（调用方持锁）。
+func (p *Pool) chooseLocked(cands []*entry, now time.Time) *entry {
 	if len(cands) == 0 {
 		return nil
 	}
-
 	// 快过期优先：窗口内到期的积分先花掉，避免过期作废。credits 为 0 的号没有可花的
 	// 积分，不算候选（否则会把空号排到前面）。
 	if p.lim.ExpiringSoon > 0 {
@@ -593,6 +660,174 @@ func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
 		}
 	}
 	return p.drawLocked(cands, now)
+}
+
+// ── 并发闸与租约（2026-12-07，方案 A）────────────────────────────────
+//
+// 决策：全池、单号、单号×模型三档闸，逐层收紧；任一档满就不发新租约。
+// 「降限不撤销在途」：改小上限不动已在跑的请求，它们出锁时计数自然回落。
+
+// ErrNoHealthy 池里没有可用账号（冷却/禁用/暂停/日上限/tried 全排除）。
+// 调用方按 503 处理（旧语义）。
+var ErrNoHealthy = errors.New("pool: no healthy account")
+
+// ErrCapacity 健康账号存在，但被容量闸挡下（全池在途上限，或排队关闭时的
+// 账号×模型上限）。调用方按 429 + Retry-After 处理。
+var ErrCapacity = errors.New("pool: capacity saturated")
+
+// Lease 一次在途名额的租约：必须由 ReleaseLease 释放，内部 sync.Once 幂等。
+//
+// 为什么引用原 *entry 而不是 uid：账号可能在本请求跑完前被 SyncToDir 剔除
+// （文件被删/被重登替换）。按 uid 释放会查不到账号，把全局计数永久漏掉；
+// 持有 entry 指针则删号时由 detachLocked 统一结清，之后 ReleaseLease 变成 no-op。
+type Lease struct {
+	e    *entry
+	once sync.Once
+}
+
+// UID 租约所属账号（日志/指标用）。
+func (l *Lease) UID() string {
+	if l == nil || l.e == nil || l.e.a == nil {
+		return ""
+	}
+	return l.e.a.UID
+}
+
+// AcquireRequest 一次取号请求。
+type AcquireRequest struct {
+	Tried  map[string]bool // 本请求已试过的 uid（换号轮转）
+	Realm  string          // 空 = 不限地区
+	Model  string          // 上游模型名（账号×模型闸；空 = 不按模型计）
+	Sticky string          // 会话粘住的 uid（空 = 有粘性就先用粘住的号）
+}
+
+// AcquireResult 取号结果。StickyDropped 为 true 表示粘住的号不可用（冷却/
+// 容量/地区不符），调用方应解绑会话，本轮重新分配。
+type AcquireResult struct {
+	Auth          *auth.Auth
+	Lease         *Lease
+	StickyDropped bool
+}
+
+// AcquireLease 取一个账号并占用在途名额（对话路径唯一入口）。
+//
+// 错误语义：ErrNoHealthy → 503（没有可用号）；ErrCapacity → 429（号都在忙）。
+// 租约必须在这次尝试结束后（含 panic）释放一次，见 ReleaseLease。
+func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tryAcquireLocked(req)
+}
+
+// tryAcquireLocked 单次取号（持锁）：粘性命中优先，否则按权重挑。
+func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
+	now := time.Now()
+	dropped := false
+	if req.Sticky != "" && !req.Tried[req.Sticky] {
+		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, now) {
+			l := p.takeLocked(e)
+			return AcquireResult{Auth: e.a, Lease: l}, nil
+		}
+		// 粘住的号不可用（冷却/禁用/日上限/容量/地区不符）→ 解绑，本轮重新分配。
+		dropped = true
+	}
+	cands, blocked := p.pickCandidatesLocked(req.Tried, req.Realm, req.Model, now, true)
+	if len(cands) == 0 {
+		res := AcquireResult{StickyDropped: dropped}
+		if blocked && p.newGatesOnLocked() {
+			return res, ErrCapacity
+		}
+		return res, ErrNoHealthy
+	}
+	e := p.chooseLocked(cands, now)
+	if e == nil {
+		return AcquireResult{StickyDropped: dropped}, ErrNoHealthy
+	}
+	l := p.takeLocked(e)
+	return AcquireResult{Auth: e.a, Lease: l, StickyDropped: dropped}, nil
+}
+
+// newGatesOnLocked 是否启用了本次新增的容量闸（全池/账号×模型/排队）。
+// 只有新闸开启时，「容量满」才映射成 429；否则沿用旧的 503 语义。
+func (p *Pool) newGatesOnLocked() bool {
+	return p.lim.GlobalMaxInFlight > 0
+}
+
+// canTakeLocked 该账号此刻能否被占用（粘性路径的完整闸门）。
+func (p *Pool) canTakeLocked(e *entry, realm, model string, now time.Time) bool {
+	if realm != "" && e.a.Realm() != realm {
+		return false
+	}
+	if !e.healthy(now) {
+		return false
+	}
+	if e.coolForModel(model, now) {
+		return false
+	}
+	if e.dailyCapped(now, p.lim.DailyReqCap) {
+		return false
+	}
+	if p.globalFullLocked() {
+		return false
+	}
+	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+		return false
+	}
+	return true
+}
+
+// globalFullLocked 全池闸是否已满（持锁）。
+func (p *Pool) globalFullLocked() bool {
+	return p.lim.GlobalMaxInFlight > 0 && p.total >= p.lim.GlobalMaxInFlight
+}
+
+// holdLocked 记一个在途名额（持锁）：单号 + 全池。不推进选中序号。
+func (p *Pool) holdLocked(e *entry) {
+	e.inFlight++
+	p.total++
+}
+
+// takeLocked 占用一个在途名额并生成租约（持锁）：单号数 + 全池数 + 选中记录。
+func (p *Pool) takeLocked(e *entry) *Lease {
+	p.holdLocked(e)
+	p.markPickedLocked(e)
+	return &Lease{e: e}
+}
+
+// TotalInFlight 当前全池在途租约数（面板/指标/测试用）。
+func (p *Pool) TotalInFlight() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.total
+}
+
+// ReleaseLease 释放一次租约（幂等）。租约引用的账号被剔除后仍是安全的 no-op：
+// 它的在途计数已在 detachLocked 时从 p.total 结清，不会再减穿全局计数。
+func (p *Pool) ReleaseLease(l *Lease) {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.releaseEntryLocked(l.e)
+	})
+}
+
+// releaseEntryLocked 释放一个在途名额（持锁）。detached 的 entry 已被结清，直接跳过。
+func (p *Pool) releaseEntryLocked(e *entry) {
+	if e == nil || e.detached {
+		return
+	}
+	if e.inFlight > 0 {
+		e.inFlight--
+	}
+	if p.total > 0 {
+		p.total--
+	}
 }
 
 // minPickGap 防并发撞号窗口：同一账号在该窗口内不重复被选中（除非候选全部刚被用过）。
@@ -730,7 +965,10 @@ func (p *Pool) Acquire(uid string) bool {
 	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
 		return false
 	}
-	e.inFlight++
+	if p.globalFullLocked() {
+		return false
+	}
+	p.holdLocked(e)
 	return true
 }
 
@@ -752,17 +990,23 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 	if e.dailyCapped(now, p.lim.DailyReqCap) {
 		return nil, false
 	}
-	e.inFlight++
-	p.markPickedLocked(e)
+	if p.globalFullLocked() {
+		return nil, false
+	}
+	p.takeLocked(e)
 	return e.a, true
 }
 
 // Release 释放一次在途名额（幂等：不会减到负数）。
+//
+// 注意：这是**按 uid 的历史接口**，只用于不经租约的老路径（测试/手工指定账号）。
+// 对话路径必须用 ReleaseLease：账号在请求结束前被删掉时，按 uid 查不到 entry，
+// 全池计数会漏（租约持有 entry 指针，删号时已由 detachLocked 结清）。
 func (p *Pool) Release(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.inFlight > 0 {
-		e.inFlight--
+	if e, ok := p.byUID[uid]; ok {
+		p.releaseEntryLocked(e)
 	}
 }
 

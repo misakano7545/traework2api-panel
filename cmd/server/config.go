@@ -148,6 +148,11 @@ type Config struct {
 		// 计数是**选中即预占**：并发涌入时若等结果回来再记，会一起越过上限。
 		// 失败也计入——限制的是打上游的次数，不是成功回复数。
 		DailyReqCap int64 `json:"daily_req_cap"`
+		// ── 并发闸（2026-12-07）────────────────────────────────────
+		// 三档闸逐层收紧：全池 → 单账号（max_in_flight）→ 单账号×模型。
+		// 所有新字段 0 = 关闭（默认，行为与旧版完全一致）；热生效，改完即用，
+		// 降限不撤销在途请求。负数在 normalize 里直接报错（不静默夹成 0）。
+		GlobalMaxInFlight int `json:"global_max_in_flight"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -522,6 +527,13 @@ func (c *Config) normalize() error {
 		log.Printf("config: pool.max_in_flight=%d 非法（负数），回退默认 3", c.Pool.MaxInFlight)
 		c.Pool.MaxInFlight = 3
 	}
+	// 并发闸（2026-12-07）：0 是「关闭」这个有意义的显式值（= 旧行为），
+	// 所以只拒负数——负数既不是「不限」也不是「关闭」，静默夹成 0 会把拼写错误
+	// 变成最宽松档，必须报错让人看见。热生效，不需要重启。
+	if c.Pool.GlobalMaxInFlight < 0 {
+		return fmt.Errorf("pool.global_max_in_flight must be >= 0 (0 = disabled)")
+	}
+
 	// 显式 0/负数直接报错（面板填 0 就该得到"必须 > 0"，而不是被静默改成 120）；
 	// 键缺席时 Default() 已给 120，所以老配置不会因此启动失败。
 	if c.Upstream.TimeoutSeconds <= 0 {

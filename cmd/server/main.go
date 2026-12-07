@@ -51,6 +51,8 @@ func limitsOf(c *Config) pool.Limits {
 		SoftCooldown:       c.SoftRateDur,
 		SoftCooldownMax:    c.SoftRateMaxDur,
 		DailyReqCap:        c.Pool.DailyReqCap,
+		// 并发闸（0 = 关闭，负值在 normalize 已拦）。
+		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
 	}
 }
 

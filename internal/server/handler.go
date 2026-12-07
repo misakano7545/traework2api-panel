@@ -997,10 +997,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	// capacityErr 记「健康号都在忙」造成的失败（新并发闸开启时才可能出现）：
+	// 这种情况一个号都没试过，结尾要回 429 + Retry-After，而不是谎报 503。
+	var capacityErr error
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
 		// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
-		acct, release := h.acquireAccount(tried, sessKey, realm, configName)
+		acct, release, acqErr := h.acquireAccount(r.Context(), tried, sessKey, realm, configName)
+		if acqErr != nil {
+			if errors.Is(acqErr, pool.ErrNoHealthy) {
+				break // 没有可用号：结尾回 503（旧语义）
+			}
+			// 容量满（429）：没试到任何号，换号轮转也没意义，直接收口。
+			capacityErr = acqErr
+			break
+		}
 		if acct == nil {
 			break
 		}
@@ -1056,6 +1067,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 请求已取消（客户端断开/超时）：没人收响应，不再写错误体，也不再排队。
+	if r.Context().Err() != nil {
+		return
+	}
+	if capacityErr != nil && lastErr == nil {
+		// 健康号都在忙：429 + Retry-After，让客户端按退避重试（而不是以为号都挂了）。
+		w.Header().Set("Retry-After", "1")
+		writeOpenAIError(w, http.StatusTooManyRequests, "capacity_exceeded",
+			"upstream capacity saturated (all healthy accounts busy): "+capacityErr.Error())
+		return
+	}
 	msg := "all accounts unavailable (cooling/disabled)"
 	if lastErr != nil {
 		msg += ": " + lastErr.Error()
@@ -1110,33 +1132,42 @@ func bodyShape(body []byte) string {
 		len(body), keys, len(msgs), roles, odd, parts, names)
 }
 
-// acquireAccount 挑一个账号并占用在途名额：会话粘性命中优先，否则按权重挑。
+// acquireAccount 挑一个账号并占用在途名额（租约版）：会话粘性命中优先，否则按权重挑。
 //
-// 返回的 release 必须在这次尝试结束（无论成败）后调用一次——在途名额泄漏会把账号
-// 慢慢挤出池（达到 max_in_flight 后不再可选）。
-func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm, model string) (*auth.Auth, func()) {
+// 返回的 release 必须在这次尝试结束（无论成败、含 panic）后调用一次——在途名额泄漏
+// 会把账号慢慢挤出池（达到 max_in_flight 后不再可选）。release 走 ReleaseLease，
+// 幂等且引用原 entry：账号在请求结束前被删掉时，全池计数不会漏。
+//
+// 错误语义（见 pool.AcquireLease）：
+//   - pool.ErrNoHealthy → 没有可用账号，调用方回 503（旧语义）；
+//   - pool.ErrCapacity   → 健康号都在忙（全池闸/账号×模型闸满），调用方回 429；
+//   - 其它（排队相关）同样按 429 处理。
+func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, sessKey, realm, model string) (*auth.Auth, func(), error) {
+	sticky := ""
 	if sessKey != "" && h.cfg.Session != nil {
 		if uid, ok := h.cfg.Session.Resolve(sessKey); ok && !tried[uid] {
-			// 模型感知：粘住的号若刚在这个 model 上吃过 429，视为不可用并解绑，
-			// 否则会话粘性会绕过模型维度冷却（上游只限一个模型，换号没用，
-			// 但换成同一号的别的模型是可以的——这条由调用方轮换其他号实现）。
-			if a, ok := h.cfg.Pool.AcquireIfHealthyModel(uid, model); ok {
-				if realm == "" || a.Realm() == realm {
-					return a, func() { h.cfg.Pool.Release(uid) }
-				}
-				// 粘住的号地区不符（换模型/换地区了）→ 还回在途名额再解绑，别白占着。
-				h.cfg.Pool.Release(uid)
-			}
+			sticky = uid
+		}
+	}
+	res, err := h.cfg.Pool.AcquireLease(ctx, pool.AcquireRequest{
+		Tried:  tried,
+		Realm:  realm,
+		Model:  model,
+		Sticky: sticky,
+	})
+	if err != nil {
+		if res.StickyDropped && sessKey != "" && h.cfg.Session != nil {
 			// 粘住的号不可用（冷却/禁用/在途满/地区不符）→ 解绑，本轮重新分配。
 			h.cfg.Session.Unbind(sessKey)
 		}
+		return nil, func() {}, err
 	}
-	a := h.cfg.Pool.PickModelExcluding(realm, model, tried)
-	if a == nil {
-		return nil, func() {}
+	if res.StickyDropped && sessKey != "" && h.cfg.Session != nil {
+		// 粘住的号没选中（容量满等）→ 解绑，否则下一轮还会拿着它重试。
+		h.cfg.Session.Unbind(sessKey)
 	}
-	uid := a.UID
-	return a, func() { h.cfg.Pool.Release(uid) }
+	lease := res.Lease
+	return res.Auth, func() { h.cfg.Pool.ReleaseLease(lease) }, nil
 }
 
 // attempt 对一个账号跑一次完整尝试：预刷新 token → 出站 → 分类记账 → 写响应。
