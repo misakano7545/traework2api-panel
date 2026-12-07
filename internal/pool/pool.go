@@ -485,7 +485,17 @@ type Pool struct {
 	pendingSidecar map[string]stateSidecarAccount
 	// sidecarLast 上一次写进 sidecar 的字节（内容没变就不重写）。
 	sidecarLast []byte
+	// selPersistAt 上一次为「选号三表推进」而落盘的时刻（节流用，持 p.mu）。
+	// 选号是每请求都推进的热路径，无节流会让每次 Pick 都写两个文件
+	// （实测 pipelineOn 22.6ms/op vs 2.6µs/op，且整段持锁）。
+	selPersistAt time.Time
 }
+
+// selPersistEvery 选号三表的落盘间隔：稳态下最多每 2 秒写一次。
+// 代价是崩溃/强杀可能丢最近 2 秒的份额窗计数（平滑权重也是同样量级），
+// 这些计数本身就是「近期流量分布」的近似值，丢 2 秒无实际影响；
+// 而 SetManualWeight / Remove / 冷却等运维可见状态仍然即时落盘。
+const selPersistEvery = 2 * time.Second
 
 // now 当前时刻（测试可注入；默认 time.Now）。
 func (p *Pool) now() time.Time {
@@ -661,12 +671,15 @@ func (p *Pool) SetManualWeight(uid string, w float64) bool {
 	}
 	if w <= 0 {
 		p.sel.manual.forget(uid)
+		// 人工权重是运维配置：立刻落盘，重启后不能回到「没配过」。
+		p.saveLocked()
 		return true
 	}
 	if w > manualWeightCap {
 		w = manualWeightCap
 	}
 	p.sel.manual.weight[uid] = w
+	p.saveLocked()
 	return true
 }
 
@@ -808,9 +821,23 @@ func (p *Pool) markPickedLocked(e *entry) {
 	// 不落盘的代价是「每次重启白送一整天额度」，上限形同虚设
 	// （TestDailyCapStateIsIncludedInEntry 抓出来的）。
 	// 默认 cap=0 的用户完全不受影响，热路径行为与改动前一致。
-	if p.lim.DailyReqCap > 0 {
-		p.saveLocked()
+	//
+	// 选号管线同理：份额窗/平滑权重只在管线打开时才有意义，打开时选中即落盘，
+	// 否则重启后三张表回到空表，「最欠服务」的公平性从头学起。
+	// 但选号是**每请求**推进的热路径，无节流会变成每请求两次磁盘写（实测
+	// 22.6ms/op 且整段持锁，会把取号串行化）。因此这里按 selPersistEvery 节流：
+	// 稳态每 2 秒一次，崩溃最多丢 2 秒的份额窗计数（本身就是近似值）。
+	if p.lim.DailyReqCap > 0 || p.lim.SelectionPipeline {
+		if p.selPersistDueLocked(now) {
+			p.saveLocked()
+			p.selPersistAt = now
+		}
 	}
+}
+
+// selPersistDueLocked 选号三表是否到了该落盘的时刻（节流；持 p.mu）。
+func (p *Pool) selPersistDueLocked(now time.Time) bool {
+	return p.selPersistAt.IsZero() || now.Sub(p.selPersistAt) >= selPersistEvery
 }
 
 // Peek / PeekExcluding 与 Pick 同策略，但**不占在途名额**：给只读探询用。
@@ -2327,7 +2354,7 @@ func (p *Pool) load() {
 	}
 	for uid, sc := range fallback {
 		if e, ok := p.byUID[uid]; ok {
-			e.applySidecar(sc)
+			p.applySidecarAccount(uid, e, sc)
 			continue
 		}
 		p.pendingSidecar[uid] = sc
@@ -2383,7 +2410,7 @@ func (p *Pool) loadSidecar() {
 	}
 	for uid, s := range res.Accounts {
 		if e, ok := p.byUID[uid]; ok {
-			e.applySidecar(s)
+			p.applySidecarAccount(uid, e, s)
 			continue
 		}
 		p.pendingSidecar[uid] = s
@@ -2443,7 +2470,7 @@ func (p *Pool) saveLocked() error {
 			if sf.SidecarFallback == nil {
 				sf.SidecarFallback = map[string]stateSidecarAccount{}
 			}
-			if s := sidecarAccountOf(e); !s.isEmpty() {
+			if s := p.sidecarAccountOf(uid, e); !s.isEmpty() {
 				sf.SidecarFallback[uid] = s
 			}
 		}

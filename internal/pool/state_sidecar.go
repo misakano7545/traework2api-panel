@@ -65,6 +65,36 @@ type stateSidecarAccount struct {
 	RotateCount     int       `json:"checkin_rotate_count,omitempty"`
 	LastRotate      time.Time `json:"checkin_last_rotate,omitempty"`
 	RotateHaltUntil time.Time `json:"checkin_rotate_halt_until,omitempty"`
+
+	// Selection 选号三表 + 人工权重（方案 C）。纯内存时重启清零，会让
+	// 60 秒份额窗/平滑权重/人工权重全部丢失；随 sidecar 一起持久化。
+	Selection *stateSidecarSelection `json:"selection,omitempty"`
+}
+
+// stateSidecarShare 份额窗的线格式：**只存窗口起点 + 环形桶计数 + 当前桶号**，
+// 不存 countAt 之类的派生值。重启后 countAt(now) 按 now-epoch 的差值自然丢弃
+// 过期桶，跨重启衰减与进程内语义一致。
+type stateSidecarShare struct {
+	Epoch   time.Time `json:"epoch,omitempty"`
+	Idx     int       `json:"idx,omitempty"`
+	Buckets []int     `json:"buckets,omitempty"`
+}
+
+// stateSidecarSelTable 单张选号表的线格式：平滑权重 + 份额窗。
+// Weight 用指针是为了区分「观测过且值为 0」（例如 remaining 表里已知无额度）
+// 与「这个键还没观测过」——float64 的 omitempty 会把两者都变成 0。
+type stateSidecarSelTable struct {
+	Weight *float64          `json:"weight,omitempty"`
+	Share  *stateSidecarShare `json:"share,omitempty"`
+}
+
+// stateSidecarSelection 三张表 + manual 权重。manual 表按 uid 键，expiry 表按
+// uid 键，remaining 表按 uid+model 复合键——落盘时拆成账号内的一份，避免把
+// 别人的状态写进当前账号条目。
+type stateSidecarSelection struct {
+	Manual    *stateSidecarSelTable            `json:"manual,omitempty"`
+	Expiry    *stateSidecarSelTable            `json:"expiry,omitempty"`
+	Remaining map[string]*stateSidecarSelTable `json:"remaining,omitempty"` // 键 = 模型名（空模型为 ""）
 }
 
 // isEmpty 该账号是否完全没有新增状态。全空时不写条目——开关关闭的账号不会
@@ -75,7 +105,8 @@ func (a stateSidecarAccount) isEmpty() bool {
 		a.StatusUntil.IsZero() &&
 		a.PendingUntil.IsZero() && a.PendingReason == "" &&
 		a.RotateDay == "" && a.RotateCount == 0 &&
-		a.LastRotate.IsZero() && a.RotateHaltUntil.IsZero()
+		a.LastRotate.IsZero() && a.RotateHaltUntil.IsZero() &&
+		a.Selection == nil
 }
 
 // SidecarPath 由 state_file 派生 sidecar 路径：同目录，主名相同，后缀
@@ -266,9 +297,10 @@ func writeStateSidecarRaw(path string, raw []byte) error {
 // 与 Pool 的接线
 // ---------------------------------------------------------------------------
 
-// sidecarAccountOf 把 entry 里属于 sidecar 的字段抽出来。
-func sidecarAccountOf(e *entry) stateSidecarAccount {
-	return stateSidecarAccount{
+// sidecarAccountOf 把 entry 里属于 sidecar 的字段抽出来（含该 uid 的三张选号表）。
+// 需要 Pool 是为了读 p.sel（选号表按 uid/uid+model 存在池级，不在 entry 上）。
+func (p *Pool) sidecarAccountOf(uid string, e *entry) stateSidecarAccount {
+	s := stateSidecarAccount{
 		FailLadders:     e.failLadders,
 		ClaimUntil:      e.claimUntil,
 		ClaimReason:     e.claimReason,
@@ -280,6 +312,130 @@ func sidecarAccountOf(e *entry) stateSidecarAccount {
 		LastRotate:      e.lastRotate,
 		RotateHaltUntil: e.rotateHaltUntil,
 	}
+	s.Selection = p.selectionSidecarOf(uid)
+	return s
+}
+
+// selectionSidecarOf 抽取该 uid 在 manual/expiry/remaining 三张表里的状态。
+// 三张表全空返回 nil（空值不写条目，沿用 isEmpty 口径）。
+func (p *Pool) selectionSidecarOf(uid string) *stateSidecarSelection {
+	if p.sel == nil {
+		return nil
+	}
+	out := &stateSidecarSelection{}
+	if p.sel.manual != nil {
+		out.Manual = selTableSidecarOf(p.sel.manual, uid)
+	}
+	if p.sel.expiry != nil {
+		out.Expiry = selTableSidecarOf(p.sel.expiry, uid)
+	}
+	if p.sel.remaining != nil {
+		// remaining 是 uid+model 复合键：只挑当前 uid 的键，按模型名拆开存。
+		prefix := uid + "\x00"
+		models := map[string]bool{}
+		for k := range p.sel.remaining.weight {
+			if strings.HasPrefix(k, prefix) {
+				models[strings.TrimPrefix(k, prefix)] = true
+			}
+		}
+		for k := range p.sel.remaining.share {
+			if strings.HasPrefix(k, prefix) {
+				models[strings.TrimPrefix(k, prefix)] = true
+			}
+		}
+		for model := range models {
+			if ent := selTableSidecarOf(p.sel.remaining, remainingKey(uid, model)); ent != nil {
+				if out.Remaining == nil {
+					out.Remaining = map[string]*stateSidecarSelTable{}
+				}
+				out.Remaining[model] = ent
+			}
+		}
+	}
+	if out.Manual == nil && out.Expiry == nil && len(out.Remaining) == 0 {
+		return nil
+	}
+	return out
+}
+
+// selTableSidecarOf 单张表单键的线格式。键没观测过（权重无键且份额窗为空）返回 nil。
+// 份额窗只写窗口起点 + 桶计数 + 当前桶号，重启后由 countAt(now) 自然衰减。
+func selTableSidecarOf(t *selTable, key string) *stateSidecarSelTable {
+	if t == nil {
+		return nil
+	}
+	w, hasWeight := t.weight[key]
+	r := t.share[key]
+	if !hasWeight && (r == nil || r.epoch.IsZero()) {
+		return nil
+	}
+	ent := &stateSidecarSelTable{}
+	if hasWeight {
+		w := w
+		ent.Weight = &w
+	}
+	if r != nil && !r.epoch.IsZero() {
+		share := &stateSidecarShare{Epoch: r.epoch, Idx: r.idx, Buckets: make([]int, shareBuckets)}
+		copy(share.Buckets, r.buckets[:])
+		ent.Share = share
+	}
+	return ent
+}
+
+// applySidecarAccount 把 sidecar 条目合并进 entry + 选号三表（sidecar 是权威来源）。
+// 调用方持 p.mu（或处于构造期）。
+func (p *Pool) applySidecarAccount(uid string, e *entry, s stateSidecarAccount) {
+	e.applySidecar(s)
+	p.applySelectionSidecar(uid, s.Selection)
+}
+
+// applySelectionSidecar 恢复该 uid 的三张选号表。份额窗的 epoch 是绝对时间，
+// 装载后第一次 countAt(now) 会按停机时长自动丢桶——不需要也不应该在加载时
+// 预计算「当前次数」。
+func (p *Pool) applySelectionSidecar(uid string, s *stateSidecarSelection) {
+	if s == nil {
+		return
+	}
+	if p.sel == nil {
+		p.sel = newSelectionState()
+	}
+	if s.Manual != nil {
+		applySelTableSidecar(p.sel.manual, uid, s.Manual)
+	}
+	if s.Expiry != nil {
+		applySelTableSidecar(p.sel.expiry, uid, s.Expiry)
+	}
+	for model, ent := range s.Remaining {
+		if ent == nil {
+			continue
+		}
+		applySelTableSidecar(p.sel.remaining, remainingKey(uid, model), ent)
+	}
+}
+
+// applySelTableSidecar 恢复单张表的单键。非法 idx 归零、负计数丢弃（fail-closed：
+// 坏值退回「没观测过」，绝不把负数带进权重/份额计算）。
+func applySelTableSidecar(t *selTable, key string, ent *stateSidecarSelTable) {
+	if t == nil || ent == nil {
+		return
+	}
+	// 条目存在且带权重 = 该键观测过：权重 0 也要保留（remaining 的 0 代表「已知无额度」）。
+	if ent.Weight != nil {
+		t.weight[key] = *ent.Weight
+	}
+	if ent.Share == nil || ent.Share.Epoch.IsZero() {
+		return
+	}
+	r := &shareRing{epoch: ent.Share.Epoch, idx: ent.Share.Idx}
+	if r.idx < 0 || r.idx >= shareBuckets {
+		r.idx = 0
+	}
+	for i := 0; i < shareBuckets && i < len(ent.Share.Buckets); i++ {
+		if v := ent.Share.Buckets[i]; v > 0 {
+			r.buckets[i] = v
+		}
+	}
+	t.share[key] = r
 }
 
 // applySidecar 把 sidecar 条目合并进 entry（sidecar 是这些字段的权威来源）。
@@ -309,7 +465,7 @@ func (p *Pool) saveSidecarLocked() error {
 	}
 	accounts := map[string]stateSidecarAccount{}
 	for uid, e := range p.byUID {
-		if s := sidecarAccountOf(e); !s.isEmpty() {
+		if s := p.sidecarAccountOf(uid, e); !s.isEmpty() {
 			accounts[uid] = s
 		}
 	}
@@ -343,7 +499,7 @@ func (p *Pool) saveSidecarLocked() error {
 // adoptPendingSidecarLocked 账号出现（Add/SyncToDir）时合并迁移暂存的条目。
 func (p *Pool) adoptPendingSidecarLocked(e *entry, uid string) {
 	if s, ok := p.pendingSidecar[uid]; ok {
-		e.applySidecar(s)
+		p.applySidecarAccount(uid, e, s)
 		delete(p.pendingSidecar, uid)
 	}
 }
