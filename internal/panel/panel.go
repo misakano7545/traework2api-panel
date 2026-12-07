@@ -324,6 +324,10 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 		"disabled":      disabled,
 		"usage_hours":   usagePanelHours,
 		"accounts":      rows,
+		// 调度均衡度（G7）：只看请求数分布，不改任何池状态。
+		// 实测 2026-12-07：18 号 12651 请求，Gini 0.4318 / 峰均比 3.85x / Top1 21.4%
+		// ——之前面板上没有任何数字能暴露"调度偏心"这件事。
+		"fairness": fairnessOf(rows),
 	}
 	for k, v := range hostInfo {
 		body[k] = v
@@ -1031,4 +1035,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+
+// fairnessOf 从账号行提取请求数，算均衡指标。
+// 只取有成功/失败记录（SuccessCount+ErrTotal>0）的号：从未被选中的号请求数为 0，
+// 它们的"没被用到"由 ActiveRatio 表达，不混进 Gini 的分母。
+func fairnessOf(rows []accountRow) pool.Fairness {
+	counts := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		n := r.SuccessCount + r.ErrTotal
+		if r.Usage != nil {
+			n = r.Usage.Requests
+		}
+		counts = append(counts, n)
+	}
+	return pool.ComputeFairness(counts)
 }

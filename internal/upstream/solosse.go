@@ -142,6 +142,14 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	case code == 4008 || strings.Contains(lower, "quota") ||
 		strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate"):
 		return ErrSoftRate, true
+	// 1001 / 20101 = 登录态失效（magpie 的 opencode-trae-auth 插件把 1001/20101/401 归
+	// 同一档 "lapsed"：不要当降权/熔断处理，而是标记该号需要重新登录）。
+	// 旧口径：这两个码在 HTTP 路径落进 Classify 的「4xx 一律 ErrClient」→ NoteDegrade 降权；
+	// 在流内路径落进 default → ErrServer 熔断计数。两条路都在惩罚一个「凭证过期」的号，
+	// 罚到熔断之后，即使重新登录也会带着一堆历史错误计数，需要更久才回到可用。
+	// 归 ErrSessionDead：走「连续达阈值才禁用」那套，语义正好是「这号需要重登」。
+	case code == 1001 || code == 20101:
+		return ErrSessionDead, true
 	case code == 401:
 		return ErrSessionDead, true
 	case code == 429:

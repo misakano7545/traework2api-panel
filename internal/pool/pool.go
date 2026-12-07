@@ -311,11 +311,11 @@ func (p *Pool) BumpDeviceSeed(uid string) (seed int64, ok bool, err error) {
 	if a == nil {
 		return 0, false, nil
 	}
-	a.SetDeviceSeed(a.DeviceSeedValue() + 1)
-	if err := a.SaveAtomic(); err != nil {
-		return a.DeviceSeedValue(), true, err
+	seed, err = a.BumpDeviceSeed()
+	if err != nil {
+		return seed, true, err
 	}
-	return a.DeviceSeedValue(), true, nil
+	return seed, true, nil
 }
 
 func (p *Pool) SetRandInt64N(f func(int64) int64) {
@@ -739,6 +739,11 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 		return nil, false
 	}
 	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+		return nil, false
+	}
+	// 与 pickLocked 同口径：到日上限的号不能再被这条旁路放过去。
+	// 这条路径此前是「受控选号」之外的漏洞（G3）：粘性/显式取号绕过日上限。
+	if e.dailyCapped(now, p.lim.DailyReqCap) {
 		return nil, false
 	}
 	e.inFlight++

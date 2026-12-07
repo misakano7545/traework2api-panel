@@ -174,6 +174,22 @@ func (a *Auth) SetDeviceSeed(seed int64) {
 	a.DeviceSeed = seed
 }
 
+// BumpDeviceSeed 在读-改-写全程持锁地给设备种子 +1 并落盘，返回新种子。
+//
+// 为什么必须是一个方法而不是 SetDeviceSeed(DeviceSeedValue()+1)：两步之间没有锁，
+// 调度器补签轮次与面板「换指纹」并发进来会各自读到同一个旧值、写回同一个新值，
+// 两次换指纹只前进 1 格（审计报告 P-3 实测可复现）。9074/9095 正是靠换一套设备
+// 身份脱开旧标记，丢更新等于换指纹白做。
+func (a *Auth) BumpDeviceSeed() (int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.DeviceSeed++
+	if err := a.saveAtomicLocked(); err != nil {
+		return a.DeviceSeed, err
+	}
+	return a.DeviceSeed, nil
+}
+
 // ExpiresAtValue 读 accessToken 到期时刻（Unix 秒），同 JWT 的读锁口径（面板「Token 到期」列）。
 func (a *Auth) ExpiresAtValue() int64 {
 	a.mu.RLock()

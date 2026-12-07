@@ -108,10 +108,13 @@ func TestAuditBumpDeviceSeedLostUpdateOnConcurrentCalls(t *testing.T) {
 				r, got, r*100+perRound, int64(r*100+perRound)-got)
 		}
 	}
-	if lost == 0 {
-		t.Fatalf("%d 轮都没复现丢更新（请更新审计报告为「未证实」）", rounds)
+	// 2026-12-07 已修（Auth.BumpDeviceSeed 读-改-写全程持锁）：
+	// 本用例由「证明缺陷存在」翻转为「回归断言」——任何一轮丢更新都算失败。
+	// 变异验证：把 BumpDeviceSeed 改回 SetDeviceSeed(Value()+1) 两步写法，此处必红。
+	if lost > 0 {
+		t.Fatalf("%d/%d 轮出现丢更新（BumpDeviceSeed 不再是原子读-改-写）", lost, rounds)
 	}
-	t.Logf("%d/%d 轮出现丢更新", lost, rounds)
+	t.Logf("%d 轮 × %d 并发，种子每次都精确前进，无丢更新", rounds, perRound)
 }
 
 // P-4 state.json 损坏（截断/半截 JSON）时 load() 静默整包丢弃：
