@@ -153,6 +153,7 @@ func main() {
 	p.SetFailLadder(cfg.Pool.FailLadder)
 	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline) // 方案 C 选号管线（缺省关）
 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
+	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
 	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
@@ -300,6 +301,7 @@ func main() {
 			p.SetFailLadder(next.Pool.FailLadder)
 			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
+			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
 				PromptMode:   next.Prompt.Mode,

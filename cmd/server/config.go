@@ -187,6 +187,7 @@ type Config struct {
 		// 两个开关都**缺省 false**（配置缺席 = 沿用旧行为，显式 true 才生效），
 		// 都是热项：走 Set* 两态设置（不进 ApplyLimits，零值≠不改），不在 RestartFields。
 		CheckinDualCooldown   bool `json:"checkin_dual_cooldown"`
+		CheckinDeviceRotation bool `json:"checkin_device_rotation"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。

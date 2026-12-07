@@ -114,6 +114,8 @@ type Status struct {
 	CheckinClaimUntil   time.Time `json:"checkin_claim_until,omitempty"`
 	CheckinStatusUntil  time.Time `json:"checkin_status_until,omitempty"`
 	CheckinPendingUntil time.Time `json:"checkin_pending_until,omitempty"`
+	CheckinRotateCount  int       `json:"checkin_rotate_count,omitempty"`
+	CheckinLastRotate   time.Time `json:"checkin_last_rotate,omitempty"`
 
 	// ModelCoolUntil 该号在**模型维度**上还冷却到什么时候（G12，2026-12-07）。
 	// 模型级 429 冷却此前只在池内部生效、面板完全看不见：运维看到「这个号有积分
@@ -158,7 +160,12 @@ type entry struct {
 	statusUntil   time.Time
 	pendingUntil  time.Time
 	pendingReason string
-	disabled      bool
+	// 设备轮换限频（方案 D）：按本地日计数 + 最小间隔 + 落盘失败当天停轮换。
+	rotateDay       string
+	rotateCount     int
+	lastRotate      time.Time
+	rotateHaltUntil time.Time
+	disabled        bool
 	// paused 暂停选号（人工）：不参与 Pick，但签到/保活/余额刷新/领权益照常。
 	// 与 disabled（全下线，调度器也不碰）是两个语义层级，勿合并。
 	paused   bool
@@ -285,6 +292,10 @@ type Limits struct {
 	// 9074 只冷 claim（status 照样能查），复核未翻转进 pending 只查状态。
 	// 关闭（缺省）= 旧行为：一个 CheckinCooling 闸挡整轮。
 	CheckinDualCooldown bool
+	// CheckinDeviceRotation 打开后，9074/9095 触发的换设备指纹受「≤2 次/日、
+	// 间隔 ≥1 小时」限频，落盘失败当天停轮换。关闭（缺省）= 旧行为：
+	// 每次 9074/9095 都立即换指纹。
+	CheckinDeviceRotation bool
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -378,11 +389,15 @@ type stateAccount struct {
 	CoolReason string    `json:"checkin_reason,omitempty"`
 	// 签到双冷却 / 设备轮换（方案 D）。omitempty：开关关闭时不写这些键，
 	// state.json 与旧版逐字节可比。
-	ClaimUntil    time.Time `json:"checkin_claim_until,omitempty"`
-	ClaimReason   string    `json:"checkin_claim_reason,omitempty"`
-	StatusUntil   time.Time `json:"checkin_status_until,omitempty"`
-	PendingUntil  time.Time `json:"checkin_pending_until,omitempty"`
-	PendingReason string    `json:"checkin_pending_reason,omitempty"`
+	ClaimUntil      time.Time `json:"checkin_claim_until,omitempty"`
+	ClaimReason     string    `json:"checkin_claim_reason,omitempty"`
+	StatusUntil     time.Time `json:"checkin_status_until,omitempty"`
+	PendingUntil    time.Time `json:"checkin_pending_until,omitempty"`
+	PendingReason   string    `json:"checkin_pending_reason,omitempty"`
+	RotateDay       string    `json:"checkin_rotate_day,omitempty"`
+	RotateCount     int       `json:"checkin_rotate_count,omitempty"`
+	LastRotate      time.Time `json:"checkin_last_rotate,omitempty"`
+	RotateHaltUntil time.Time `json:"checkin_rotate_halt_until,omitempty"`
 	// 连败/退避档位要持久化：重启丢掉退避档位等于每次重启都给故障号一次免费重试。
 	Breaker  int `json:"breaker_streak,omitempty"`
 	Soft     int `json:"soft_streak,omitempty"`
@@ -2100,6 +2115,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CheckinClaimUntil:   e.claimUntil,
 		CheckinStatusUntil:  e.statusUntil,
 		CheckinPendingUntil: e.pendingUntil,
+		CheckinRotateCount:  rotateCountOn(e, now),
+		CheckinLastRotate:   e.lastRotate,
 
 		ModelCoolUntil: liveModelCool(e.modelCool, now),
 		FailLadders:    ladders,
@@ -2149,6 +2166,10 @@ func (p *Pool) load() {
 			statusUntil:      s.StatusUntil,
 			pendingUntil:     s.PendingUntil,
 			pendingReason:    s.PendingReason,
+			rotateDay:        s.RotateDay,
+			rotateCount:      s.RotateCount,
+			lastRotate:       s.LastRotate,
+			rotateHaltUntil:  s.RotateHaltUntil,
 			breakerStreak:    s.Breaker,
 			softStreak:       s.Soft,
 			degradeCount:     s.Degrade,
@@ -2174,28 +2195,32 @@ func (p *Pool) saveLocked() error {
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for uid, e := range p.byUID {
 		sf.Accounts[uid] = stateAccount{
-			Credits:       e.credits,
-			CreditsTotal:  e.creditsTotal,
-			Expire:        e.expire,
-			ExpireCredits: e.expireCredits,
-			Disabled:      e.disabled,
-			Paused:        e.paused,
-			Reason:        e.reason,
-			Until:         e.until,
-			CoolUntil:     e.coolUntil,
-			CoolReason:    e.coolReason,
-			ClaimUntil:    e.claimUntil,
-			ClaimReason:   e.claimReason,
-			StatusUntil:   e.statusUntil,
-			PendingUntil:  e.pendingUntil,
-			PendingReason: e.pendingReason,
-			Breaker:       e.breakerStreak,
-			Soft:          e.softStreak,
-			Degrade:       e.degradeCount,
-			SessDead:      e.sessionDeadFails,
-			Unit:          e.unit,
-			UsedUSD:       e.usedUSD,
-			LimitUSD:      e.limitUSD,
+			Credits:         e.credits,
+			CreditsTotal:    e.creditsTotal,
+			Expire:          e.expire,
+			ExpireCredits:   e.expireCredits,
+			Disabled:        e.disabled,
+			Paused:          e.paused,
+			Reason:          e.reason,
+			Until:           e.until,
+			CoolUntil:       e.coolUntil,
+			CoolReason:      e.coolReason,
+			ClaimUntil:      e.claimUntil,
+			ClaimReason:     e.claimReason,
+			StatusUntil:     e.statusUntil,
+			PendingUntil:    e.pendingUntil,
+			PendingReason:   e.pendingReason,
+			RotateDay:       e.rotateDay,
+			RotateCount:     e.rotateCount,
+			LastRotate:      e.lastRotate,
+			RotateHaltUntil: e.rotateHaltUntil,
+			Breaker:         e.breakerStreak,
+			Soft:            e.softStreak,
+			Degrade:         e.degradeCount,
+			SessDead:        e.sessionDeadFails,
+			Unit:            e.unit,
+			UsedUSD:         e.usedUSD,
+			LimitUSD:        e.limitUSD,
 			// 只在非空时写：10 个号全空时省下这两行，state.json 与旧版保持逐字节可比。
 			ModelCool:       e.modelCool,
 			ModelSoftStreak: e.modelSoftStreak,

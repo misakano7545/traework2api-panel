@@ -255,12 +255,34 @@ func checkinPace() time.Duration {
 // 方案 D：轮换限频开关打开时先过闸（≤2 次/日、间隔 ≥1 小时、落盘失败当天停），
 // 通过才真正换指纹；关闭时行为与旧版完全一致（每次触发都换）。
 func (s *Scheduler) bumpCheckinDevice(uid string) {
+	if !s.cfg.Pool.CheckinDeviceRotation() {
+		// 旧行为（开关缺席）：每次 9074/9095 都立即换，不计数、不限频、不写轮换字段。
+		seed, ok, err := s.cfg.Pool.BumpDeviceSeed(uid)
+		switch {
+		case !ok:
+			log.Printf("checkin device bump %s: 账号不在池里", uid)
+		case err != nil:
+			log.Printf("checkin device bump %s: seed=%d 落盘失败: %v", uid, seed, err)
+		default:
+			log.Printf("checkin device bump %s: 已换设备指纹 seed=%d", uid, seed)
+		}
+		return
+	}
+	now := time.Now()
+	okRot, reason := s.cfg.Pool.TryBeginCheckinRotation(uid, now)
+	if !okRot {
+		log.Printf("checkin device bump %s: 跳过轮换（%s）", uid, reason)
+		return
+	}
 	seed, ok, err := s.cfg.Pool.BumpDeviceSeed(uid)
+	if ferr := s.cfg.Pool.FinishCheckinRotation(uid, now, err); ferr != nil {
+		log.Printf("checkin device bump %s: 停轮标记落盘失败: %v", uid, ferr)
+	}
 	switch {
 	case !ok:
 		log.Printf("checkin device bump %s: 账号不在池里", uid)
 	case err != nil:
-		log.Printf("checkin device bump %s: seed=%d 落盘失败: %v", uid, seed, err)
+		log.Printf("checkin device bump %s: seed=%d 落盘失败（今日停轮换）: %v", uid, seed, err)
 	default:
 		log.Printf("checkin device bump %s: 已换设备指纹 seed=%d", uid, seed)
 	}
