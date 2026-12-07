@@ -67,20 +67,38 @@ document.addEventListener('click', e => {
 addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
+// 请求超时：没有它，一个永不 settle 的 fetch 会让 ovBusy/usBusy 永远为真，
+// 轮询彻底停摆，而且因为没抛错，A2 的过期横幅也不会出现——页面静默冻结。
+// 15s > 轮询间隔(5s)，但小于「运维以为卡死」的阈值；超时按错误抛出，
+// 由 loadOverview/loadUsage 的 catch 走 markStale，横幅能覆盖「挂起」而不是只覆盖 HTTP 5xx。
+const API_TIMEOUT_MS = 15000;
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
   const sent = storedKey();               // 本次实际发出的密钥（快照）
   if (sent) h['Authorization'] = 'Bearer ' + sent;
   if (opts.body) h['Content-Type'] = 'application/json';
-  const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
-  if (r.status === 401) {
-    // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
-    if (sent === storedKey()) openKey();
-    throw new Error('密钥无效或未填写');
+  // 计时器覆盖「等响应头 + 读 body」全程：只包 fetch 的话，响应头到了但 body
+  // 停在半路仍会挂死，finally 里清掉计时器就再也无人中止。
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  try {
+    const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h, signal: ctrl.signal }));
+    if (r.status === 401) {
+      // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
+      if (sent === storedKey()) openKey();
+      throw new Error('密钥无效或未填写');
+    }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    return d;
+  } catch (e) {
+    // fetch 被我们 abort 时浏览器抛 AbortError（不同内核文案不同），统一翻译成
+    // 可读超时；调用方的 catch 只认 message，无需再分平台。
+    if (ctrl.signal.aborted) throw new Error('请求超时（' + Math.round(API_TIMEOUT_MS / 1000) + ' 秒无响应）');
+    throw e;
+  } finally {
+    clearTimeout(timer);
   }
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-  return d;
 }
 function toast(msg, cls) {
   const el = document.createElement('div');
@@ -428,12 +446,14 @@ function renderAccounts(raw) {
     // 输入框里是「已生效」的值（服务端回读，超上限已被夹到 100），旁边顺带摊开
     // 60s 份额窗与欠服务度，方便判断该不该动手。
     if (pipelineOn && !a.disabled) {
+      // 欠服务度 = (窗口计数+1)/EMA，数学上恒 >0：0 只代表「还没观测到 EMA」，
+      // 不是「最该优先」。EMA<=0 时显示 —，别把无数据说成最优。
+      const ema = Number(a.ema || 0);
+      const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
       const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
         + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
-        + (a.ema != null ? ' · 平滑权重 ' + Number(a.ema).toFixed(3) : '')
-        // 0 是有效且最该被看见的值（越小越优先）：旧写法 `a.under_service ?` 会把
-        // 0 当成「没有这个字段」，最欠服务的号反而藏起来。
-        + (a.under_service != null ? ' · 欠服务度 ' + Number(a.under_service).toFixed(3) + '（越小越优先）' : '');
+        + ' · 平滑权重 ' + (a.ema != null ? ema.toFixed(3) : '—')
+        + ' · 欠服务度 ' + (under != null ? under.toFixed(3) + '（越小越优先）' : '—（未观测）');
       acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
         + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
     }
@@ -560,9 +580,9 @@ function markStale(src, err) {
 }
 
 // ── 需处理事项（alertBar，任务 B）────────────────────────────────
-// 只回答「我现在要不要动手」：全部正常时整条隐藏（不占空白）。顺序即优先级：
-// 无可用账号 > 已禁用 > 签到待处理 > 排队 > 出口目录过期 > 冷却提示。
-// 每条 chip 可点击：前三条跳到账号表并套上对应快捷筛选，其余只做定位提示。
+// 只回答「我现在要不要动手」：全部正常时整条隐藏（不占空白）。
+// 顺序**严格按任务书**：无可用账号 > 签到待处理 > 已禁用 > 冷却中 > 排队 > 出口目录过期。
+// 每条 chip 都可点击：账号类跳到账号表并套快捷筛选；排队/出口展开各自明细。
 function alertChip(cls, text, act, title) {
   return '<span class="alert-chip ' + cls + '"' +
     (act ? ' data-act="' + act + '"' : '') +
@@ -581,13 +601,15 @@ function renderAlertBar(d) {
   if (total > 0 && healthy === 0) {
     chips.push(alertChip('bad', '无可用账号', 'all-disabled', '全部账号都在冷却或已禁用，网关已无法接单'));
   }
-  const disabled = list.filter(a => a.disabled).length;
-  if (disabled > 0) chips.push(alertChip('bad', disabled + ' 个号已禁用', 'filter-disabled', '这些号完全下线：不接对话、不签到、不保活'));
   // 签到待处理：签到冷却中（未禁用）、claim 已回执等复核，或任一冷却窗未到点。
   const checkinPending = list.filter(a => !a.disabled &&
     (a.checkin_cooling || untilMs(a.pending_checkin) || untilMs(a.checkin_pending_until) ||
       untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until))).length;
   if (checkinPending > 0) chips.push(alertChip('warn', checkinPending + ' 个号签到待处理', 'filter-checkin', '签到冷却或等待复核翻转；不影响对话选号'));
+  const disabled = list.filter(a => a.disabled).length;
+  if (disabled > 0) chips.push(alertChip('bad', disabled + ' 个号已禁用', 'filter-disabled', '这些号完全下线：不接对话、不签到、不保活'));
+  const cooling = list.filter(a => !a.disabled && a.cooling).length;
+  if (cooling > 0) chips.push(alertChip('mute', cooling + ' 个号冷却中', 'filter-cooling', '临时熔断，等窗口结束自动恢复'));
   const pr = d.pressure || null;
   if (pr && Number(pr.queue_len || 0) > 0) {
     const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
@@ -598,19 +620,18 @@ function renderAlertBar(d) {
   }
   const eg = d.egress || null;
   // 只在真有问题时提示；「拉取时间 + 来源 + 版本」放 tooltip，正文不占地方。
+  // 点击 chip 展开 #egressDetail（含完整状态表），不是死按钮。
   const egVer = eg ? (eg.catalog_version || eg.graph_version || '') : '';
   if (eg && eg.catalog_state === 'stale') {
-    chips.push(alertChip('warn', '出口目录过期', '',
+    chips.push(alertChip('warn', '出口目录过期', 'egress',
       '出口回退目录快照已过期。来源 ' + (eg.catalog_source || '—') +
       ' · 拉取于 ' + (eg.catalog_fetched_at || '—') +
       ' · 版本 ' + (egVer || '—') + '。仍按旧目录兜底。'));
   } else if (eg && eg.enabled && Number(eg.edges || 0) === 0) {
-    chips.push(alertChip('warn', '出口目录无可用边', '',
+    chips.push(alertChip('warn', '出口目录无可用边', 'egress',
       '目录已加载但没有任何可回退的出口边。来源 ' + (eg.catalog_source || '—') +
       ' · 拉取于 ' + (eg.catalog_fetched_at || '—') + ' · 版本 ' + (egVer || '—')));
   }
-  const cooling = list.filter(a => !a.disabled && a.cooling).length;
-  if (cooling > 0) chips.push(alertChip('mute', cooling + ' 个号冷却中', 'filter-cooling', '临时熔断，等窗口结束自动恢复'));
 
   bar.innerHTML = chips.join('');
   bar.hidden = chips.length === 0;
@@ -627,12 +648,60 @@ function updateQuickNote() {
   n.innerHTML = '筛选：' + esc(label) + ' <button class="xs" data-clear="1" title="清除快捷筛选">清除</button>';
 }
 
+// ── 出口目录详情（任务 F 的「可点击」落地）────────────────────────
+// alertBar 的出口 chip 不能是死按钮：点击展开这张只读状态表并滚动到位。
+// 正常时整块隐藏（任务书：正常时完全不显示）。
+let lastEgress = null, egressOpen = false;
+function egressProblem(eg) {
+  return !!eg && (eg.catalog_state === 'stale' || (eg.enabled && Number(eg.edges || 0) === 0));
+}
+function renderEgress(eg) {
+  const box = $('egressDetail');
+  if (!box) return;
+  lastEgress = eg || null;
+  if (!egressProblem(eg)) {
+    egressOpen = false;
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  const state = { ok: '正常', stale: '过期（stale）', missing: '从未拉到（missing）', disabled: '已关闭（disabled）' }[eg.catalog_state] || eg.catalog_state || '—';
+  const ver = eg.catalog_version || eg.graph_version || '';
+  box.innerHTML = '<div class="mini-detail-title">出口回退目录</div>' +
+    '<table><tbody>' +
+    '<tr><th>状态</th><td>' + esc(state) + '</td></tr>' +
+    '<tr><th>来源</th><td>' + esc(eg.catalog_source || '—') + '</td></tr>' +
+    '<tr><th>拉取时间</th><td>' + esc(eg.catalog_fetched_at || '—') + '</td></tr>' +
+    '<tr><th>版本</th><td>' + esc(ver || '—') + '</td></tr>' +
+    '<tr><th>可用边</th><td>' + esc(String(eg.edges == null ? '—' : eg.edges)) + '</td></tr>' +
+    '<tr><th>失败放行</th><td>' + (eg.catalog_fail_open ? '是（按旧目录兜底）' : '否') + '</td></tr>' +
+    '</tbody></table>' +
+    '<div class="mini-note">' + esc(eg.catalog_state === 'stale'
+      ? '快照已过期，但回退仍按旧目录工作；每一步都缺少「目标地区确实有该模型」的证据。'
+      : '目录已加载但没有可回退的出口边，跨区回退不会生效。') + '</div>';
+  box.hidden = !egressOpen;
+}
+
+function toggleEgress(forceOpen) {
+  const box = $('egressDetail');
+  if (!box || !lastEgress) return;
+  egressOpen = typeof forceOpen === 'boolean' ? forceOpen : !egressOpen;
+  box.hidden = !egressOpen;
+  if (!egressOpen) return;
+  box.classList.remove('flash');
+  void box.offsetWidth;          // 强制回流，连点两次也能重新闪
+  box.classList.add('flash');
+  setTimeout(() => box.classList.remove('flash'), 1300);
+  box.scrollIntoView({ block: 'nearest' });
+}
+
 function onAlertBarClick(ev) {
   const c = ev.target.closest('.alert-chip');
   if (!c) return;
   const act = c.dataset.act;
   if (!act) return;
   if (act === 'pressure') { if (typeof togglePressure === 'function') togglePressure(true); return; }
+  if (act === 'egress') { if (typeof toggleEgress === 'function') toggleEgress(true); return; }
   accQuickFilter = act === 'filter-disabled' ? 'disabled'
     : act === 'filter-checkin' ? 'checkin'
     : act === 'filter-cooling' ? 'cooling' : '';
@@ -781,6 +850,7 @@ async function loadOverview(quiet) {
     renderAlertBar(d);
     renderFairness(d.fairness);
     renderPressure(d.pressure);
+    renderEgress(d.egress);
     pipelineOn = !!d.pipeline_enabled;
     accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
     const gsel = $('accGroup');

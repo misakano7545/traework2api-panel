@@ -26,6 +26,7 @@ func TestKeyStorageHelpersRuntime(t *testing.T) {
 	driver := `
 const assert = require('assert');
 const LS_KEY = 'tw2a_key';
+const API_TIMEOUT_MS = 15000;   // api() 的依赖：测试内不会触发，但必须定义
 // 假存储：可正常读写，也可切换成「访问即抛」（浏览器禁用存储的形态）
 let throwOnAccess = false;
 const mk = () => ({

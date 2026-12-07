@@ -247,12 +247,15 @@ type accountRow struct {
 	// 混在一起会让所有读 Status 的地方都多背两个展示字段。
 	Remark string `json:"remark,omitempty"`
 	Group  string `json:"group,omitempty"`
-	// 方案 C 选号管线摘要（manual 表，管线关闭时全零 → omitempty 让旧接口形状不变）。
+	// 方案 C 选号管线摘要（manual 表）。
 	// manual_weight=配置的人工权重；window_count=60s 份额窗计数；
 	// under_service=(计数+1)/EMA（越小越欠服务）；ema=平滑权重。
-	// 这三个字段**不能 omitempty**：0 是有效且最该被看见的值（欠服务度 0 =
-	// 最该优先派活的号；window_count 0 = 本窗口没被选中）。旧标签会把 0 省略，
-	// 前端再判 != null 也拿不到，A4 的「0 显示成 0.000」就永远修不好。
+	// 契约（2026-12-08 起）：
+	//   - window_count / under_service / ema **不带 omitempty**：管线关闭时固定输出 0，
+	//     前端据此区分「字段存在但为 0」与「旧后端没有这个字段」。
+	//   - under_service 数学上恒 >0（(count+1)/EMA），0 只表示「EMA 未观测」，
+	//     前端在 ema<=0 时显示「—」而不是「0.000（越小越优先）」。
+	//   - manual_weight 仍 omitempty：未配置就不出现，避免把「没设过」渲染成 0。
 	ManualWeight float64 `json:"manual_weight,omitempty"`
 	WindowCount  int     `json:"window_count"`
 	UnderService float64 `json:"under_service"`
@@ -337,7 +340,8 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 	rows := make([]accountRow, len(list))
 	for i, st := range list {
 		rows[i] = accountRow{Status: st}
-		// 选号摘要只在管线开启时填充（关闭时 SelectionSnapshot 返回全零，字段被 omitempty 省掉）。
+		// 选号摘要：管线开启时填真实快照；关闭时 SelectionSnapshot 返回零值，
+		// 三字段按契约固定输出 0（不带 omitempty），manual_weight 因 omitempty 省略。
 		if sel := p.cfg.Pool.SelectionSnapshot(st.UID); sel.Manual != (pool.SelectionTableSnapshot{}) {
 			rows[i].ManualWeight = sel.Manual.Weight
 			rows[i].WindowCount = sel.Manual.WindowCount

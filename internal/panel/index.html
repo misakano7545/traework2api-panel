@@ -260,6 +260,13 @@ button.mini[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accen
 .mini-detail th { color: var(--ink-3); font-weight: 500; border-bottom: 1px solid var(--line); }
 .mini-detail td { font-variant-numeric: tabular-nums; }
 .mini-detail .empty { color: var(--ink-3); text-align: left; }
+.mini-detail-title { font-weight: 650; color: var(--ink-2); margin-bottom: 6px; }
+.mini-detail .mini-note { margin-top: 6px; color: var(--ink-3); font-size: 11.5px; line-height: 1.5; max-width: 520px; }
+.mini-detail.flash { animation: detail-flash 1.2s ease-out 1; }
+@keyframes detail-flash {
+  0% { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  100% { border-color: var(--line); box-shadow: none; }
+}
 
 /* ── 面板块 ───────────────────────────────────────────────────────── */
 .box { background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow); margin-bottom: 20px; overflow: hidden; }
@@ -778,6 +785,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <span class="mini-hint" id="pressureHint">点开看分模型明细</span>
       </div>
       <div class="mini-detail" id="pressureDetail" hidden></div>
+      <!-- 出口目录详情：正常时隐藏；alertBar 的出口 chip 点击后展开并滚动到这里。 -->
+      <div class="mini-detail" id="egressDetail" hidden></div>
       <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
            打开页面零上游请求。上游按失效时刻先后扣减（FEFO），所以「最近到期」
            那一行最该先看：它的余额会在那天作废。 -->

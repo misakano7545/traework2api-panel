@@ -148,7 +148,12 @@ func TestAccountWeightEndpoint(t *testing.T) {
 	})
 }
 
-// 管线关闭时 overview 不带 selection 摘要（字段 omitempty），旧接口形状不变。
+// 管线关闭时 overview 的选号摘要契约（2026-12-08 起）：
+//   - window_count / under_service / ema 不带 omitempty → **固定输出 0**（不是省略），
+//     前端据此区分「字段存在但为 0」与「旧后端没有这个字段」；
+//   - manual_weight 仍 omitempty → 未配置/管线关闭时省略；
+//   - pipeline_enabled 为 false。
+// 这条契约是前端 A4 显示逻辑的输入，改成省略会静默退化，所以测试钉死。
 func TestOverviewSelectionOmittedWhenPipelineOff(t *testing.T) {
 	pl := pool.New("")
 	pl.Add(&auth.Auth{UID: "u1", Nickname: "甲"})
@@ -158,7 +163,51 @@ func TestOverviewSelectionOmittedWhenPipelineOff(t *testing.T) {
 		t.Fatalf("code=%d", rec.Code)
 	}
 	body := rec.Body.String()
-	if strings.Contains(body, `"manual_weight"`) || strings.Contains(body, `"pipeline_enabled":true`) {
-		t.Fatalf("管线关闭时不该出现选号摘要: %s", body)
+	if strings.Contains(body, `"manual_weight"`) {
+		t.Fatalf("管线关闭时 manual_weight 应省略: %s", body)
+	}
+	if strings.Contains(body, `"pipeline_enabled":true`) {
+		t.Fatalf("管线关闭时 pipeline_enabled 不该为 true: %s", body)
+	}
+	// 三字段必须出现且为 0——这正是「字段存在但无数据」的载体。
+	for _, want := range []string{`"window_count":0`, `"under_service":0`, `"ema":0`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("管线关闭时缺 %s: %s", want, body)
+		}
+	}
+}
+
+// 管线开启但该号尚未被选过（EMA 未观测）：三字段仍输出 0，
+// 前端必须显示「—」而不是「0.000（越小越优先）」——因为 under_service 恒 >0。
+func TestOverviewSelectionZeroWhenUnobserved(t *testing.T) {
+	pl := pool.New("")
+	pl.Add(&auth.Auth{UID: "u1", Nickname: "甲"})
+	pl.SetSelectionPipeline(true)
+	p := New(Config{Pool: pl, AuthDir: t.TempDir(), APIKey: opsKey})
+	rec := doOps(t, p, http.MethodGet, "/panel/api/overview", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d", rec.Code)
+	}
+	var body struct {
+		Accounts []struct {
+			UID          string  `json:"uid"`
+			WindowCount  *int    `json:"window_count"`
+			UnderService *float64 `json:"under_service"`
+			EMA          *float64 `json:"ema"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Accounts) != 1 {
+		t.Fatalf("期望 1 个账号，got %d", len(body.Accounts))
+	}
+	a := body.Accounts[0]
+	// 用指针接：区分「字段缺失」与「字段为 0」，前者会让前端判 != null 失败。
+	if a.WindowCount == nil || a.UnderService == nil || a.EMA == nil {
+		t.Fatalf("三字段必须存在（不带 omitempty）: %+v", a)
+	}
+	if *a.WindowCount != 0 || *a.UnderService != 0 || *a.EMA != 0 {
+		t.Fatalf("未观测时三字段应为 0，got %+v", a)
 	}
 }
