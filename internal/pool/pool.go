@@ -91,6 +91,12 @@ type Status struct {
 	CheckinCooling bool      `json:"checkin_cooling,omitempty"`
 	CheckinUntil   time.Time `json:"checkin_until,omitempty"`
 	CheckinReason  string    `json:"checkin_reason,omitempty"`
+
+	// ModelCoolUntil 该号在**模型维度**上还冷却到什么时候（G12，2026-12-07）。
+	// 模型级 429 冷却此前只在池内部生效、面板完全看不见：运维看到「这个号有积分
+	// 但请求全落到别的号」，无从判断是冷却还是调度偏心。键是上游模型名。
+	// 只列未过期的项，避免长期堆积历史残留。
+	ModelCoolUntil map[string]time.Time `json:"model_cool_until,omitempty"`
 }
 
 type entry struct {
@@ -1295,6 +1301,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CheckinCooling: !e.coolUntil.IsZero() && now.Before(e.coolUntil),
 		CheckinUntil:   e.coolUntil,
 		CheckinReason:  e.coolReason,
+
+		ModelCoolUntil: liveModelCool(e.modelCool, now),
 	}
 }
 
@@ -1399,4 +1407,22 @@ func (p *Pool) saveLocked() {
 func validStateFile(b []byte) bool {
 	var sf stateFile
 	return json.Unmarshal(b, &sf) == nil
+}
+
+// liveModelCool 只返回尚未过期的模型冷却项（已过期的留在 map 里等清理，不必展示）。
+// 没有冷却时返回 nil，让 omitempty 生效——面板据此区分「没有冷却」与「冷却到某时」。
+func liveModelCool(m map[string]time.Time, now time.Time) map[string]time.Time {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(m))
+	for model, until := range m {
+		if now.Before(until) {
+			out[model] = until
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
