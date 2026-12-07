@@ -451,10 +451,13 @@ type Pool struct {
 	// 与 Σ entry.inFlight 的关系：被剔除的账号 detachLocked 时已从 total 结清，
 	// 但它手里还没释放的租约不会再减一次（detached 拦住），所以 total 不会减穿。
 	total int
-	// waiters 当前在队列里等号的请求数（有界排队的容量）。持 p.mu 改。
-	waiters int
+	// waitSeq 排队序号发号器：单调递增，0 保留给「没排队」（持 p.mu 自增）。
+	waitSeq uint64
+	// waitQ 当前等待者的序号队列，按到达顺序排列（严格 FIFO）。队列长度即
+	// Waiters()，也是 QueueCap 的容量口径。持 p.mu 改。
+	waitQ []uint64
 	// notifyCh 容量变化广播。Release/降限/增删号时关闭并换新（wakeLocked），
-	// 等待者从旧 channel 收到关闭后重新抢号。持 p.mu 操作；关闭即广播，不会丢唤醒。
+	// 等待者从旧 channel 收到关闭后重新检查队首资格。持 p.mu 操作；关闭即广播，不会丢唤醒。
 	notifyCh chan struct{}
 	// nowFn 可注入时钟（测试用；nil = time.Now）。只为「衰减窗」这类需要推进时间的
 	// 判据服务，生产路径不设置。读写都在持锁路径（测试在并发前设置）。
@@ -1048,8 +1051,10 @@ type AcquireResult struct {
 // ErrQueueTimeout → 429（号都在忙）；ctx 取消 → 返回 ctx.Err()，调用方静默收口。
 //
 // 有界排队（QueueCap > 0）：容量满时进队列等待，等到号/超时/取消/满队为止。
-// 排队期间**不持锁**（每轮唤醒后重新抢号），队列人数受 QueueCap 约束；
-// 请求取消即撤队（defer 里减 waiters），不会留下占位。
+// 队列严格 FIFO：入队时领一个单调序号，只有队首醒来后允许抢号；后来的等待者
+// 即使被广播唤醒也拿不到名额，必须等前面的走完。
+// 排队期间**不持锁**（每轮唤醒后重新检查队首资格并抢号），队列人数受 QueueCap
+// 约束；请求取消即按序号精确撤队，不会留下占位或误唤醒别人的名额。
 //
 // 租约必须在这次尝试结束后（含 panic）释放一次，见 ReleaseLease。
 func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireResult, error) {
@@ -1068,11 +1073,15 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		p.mu.Unlock()
 		return res, err
 	}
-	if p.waiters >= p.lim.QueueCap {
+	if len(p.waitQ) >= p.lim.QueueCap {
 		p.mu.Unlock()
 		return res, ErrQueueFull
 	}
-	p.waiters++
+	// 入队：序号单调递增，队列本身按到达顺序排列。只有队首允许在唤醒后抢号，
+	// 这是「严格 FIFO」的落点——后来的等待者即使先被调度也拿不到名额。
+	p.waitSeq++
+	seq := p.waitSeq
+	p.waitQ = append(p.waitQ, seq)
 	wait := p.lim.QueueWait
 	if wait <= 0 {
 		wait = defaultQueueWait
@@ -1081,8 +1090,9 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
-		if p.waiters > 0 {
-			p.waiters--
+		if p.dequeueWaiterLocked(seq) {
+			// 队头/中间的人撤队后队首可能换人：广播一次让新队首补位。
+			p.wakeLocked()
 		}
 		p.mu.Unlock()
 	}()
@@ -1104,6 +1114,13 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 			p.mu.Unlock()
 			return res, ErrCapacity
 		}
+		// 严格 FIFO：不是队首就不许抢号。广播只是「重新检查」的信号，
+		// 名额永远先给序号最小的等待者；不是队首的醒来后继续等。
+		if !p.queueHeadLocked(seq) {
+			ch = p.notifyLocked()
+			p.mu.Unlock()
+			continue
+		}
 		res, err = p.tryAcquireLocked(req)
 		if err == nil || !errors.Is(err, ErrCapacity) {
 			p.mu.Unlock()
@@ -1112,6 +1129,26 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		ch = p.notifyLocked()
 		p.mu.Unlock()
 	}
+}
+
+// queueHeadLocked 该序号是否是队首（严格 FIFO 的判据，持锁）。
+// 队列里找不到该序号（已撤队）一律视为非队首。
+func (p *Pool) queueHeadLocked(seq uint64) bool {
+	return len(p.waitQ) > 0 && p.waitQ[0] == seq
+}
+
+// dequeueWaiterLocked 按序号精确摘除自己（持锁），返回是否真的摘掉了。
+//
+// 为什么要按序号找而不是 pop 队首：超时/取消的可能是队列中间的等待者，
+// 误 pop 队首会把别人的名额顺序打乱（严格 FIFO 就退化成「谁先超时谁让位」）。
+func (p *Pool) dequeueWaiterLocked(seq uint64) bool {
+	for i, s := range p.waitQ {
+		if s == seq {
+			p.waitQ = append(p.waitQ[:i], p.waitQ[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // notifyLocked 取当前广播 channel（必要时初始化），供排队者等待（持锁）。
@@ -1249,7 +1286,7 @@ func (p *Pool) ModelInFlight(uid, model string) int {
 func (p *Pool) Waiters() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.waiters
+	return len(p.waitQ)
 }
 
 // TotalInFlight 当前全池在途租约数（面板/指标/测试用）。
