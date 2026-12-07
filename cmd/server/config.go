@@ -176,6 +176,13 @@ type Config struct {
 		//
 		// 发布门槛同上：键缺席 = 旧策略（降权固定时长、档位永不衰减），显式 true 才启用。
 		FailLadder bool `json:"fail_ladder"`
+		// SelectionPipeline 多级选号管线（方案 C，**缺省 false**）：
+		// 硬过滤 → 健康粘性 → 人工权重 → 临期 → 剩余额度 → 轮转，偏好层只在
+		// 通过硬闸的候选里做子集，不改变可用性判定；三张加权表（manual/expiry/
+		// remaining）各自 60 秒份额窗 + 平滑权重。
+		//
+		// 发布门槛同上：键缺席 = 完全沿用旧加权随机抽签，显式 true 才启用。
+		SelectionPipeline bool `json:"selection_pipeline"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -289,8 +296,8 @@ func Default() *Config {
 	c.Pool.DegradeThreshold = 5
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.DegradeCooldownMax = "2h"
-	// 延迟归因 / 退避阶梯缺省关（方案 B 发布门槛）：键缺席 = 旧行为，显式 true 才启用。
-	// 两个字段不在这里赋 true，靠 Go 零值 false 表达「未启用」。
+	// 延迟归因 / 退避阶梯 / 多级选号管线缺省关（发布门槛）：键缺席 = 旧行为，显式 true 才启用。
+	// 三个字段不在这里赋 true，靠 Go 零值 false 表达「未启用」。
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
 	c.Pool.ExpiringSoon = "168h"
