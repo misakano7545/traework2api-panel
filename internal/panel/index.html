@@ -205,6 +205,42 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 }
 .stale-banner[hidden] { display: none; }
 
+/* ── 需处理事项（alertBar）──────────────────────────────────────────
+   只在真有异常时出现；默认 hidden 不占位。每条是一个可点击的 chip，
+   颜色只表达「要不要我处理」：红=必须动手，黄=该看一眼，灰=仅提示。 */
+.alertbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+.alertbar[hidden] { display: none; }
+.alert-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: 8px; cursor: pointer;
+  font: 600 12.5px/1.35 var(--sans);
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2);
+  transition: border-color .12s, background .12s;
+}
+.alert-chip:hover { border-color: currentColor; }
+.alert-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.alert-chip.bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+.alert-chip.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
+.alert-chip.mute { color: var(--ink-3); }
+
+/* KPI 降为第二层：视觉上弱化一档（数值仍可读，不再抢首屏视线）。 */
+.stats.quiet .stat .v { font-size: 19px; font-weight: 600; }
+.stats.quiet .stat .k { font-size: 11px; }
+.stats.quiet .stat { padding: 9px 12px; }
+
+/* 第二层提示行：公平度等摘要小卡。 */
+.insight-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 14px; }
+.insight-row[hidden] { display: none; }
+.mini {
+  display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 7px 12px; border-radius: 8px; cursor: default;
+  border: 1px solid var(--line); background: var(--surface-2);
+  font: 500 12px/1.4 var(--sans); color: var(--ink-2);
+}
+.mini b { font-weight: 650; color: var(--ink-1); }
+.mini.warn { border-color: color-mix(in srgb, var(--warn) 32%, var(--line)); background: var(--warn-soft); color: var(--warn); }
+.mini.warn b { color: var(--warn); }
+
 /* ── 面板块 ───────────────────────────────────────────────────────── */
 .box { background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow); margin-bottom: 20px; overflow: hidden; }
 .box > header { display: flex; align-items: center; gap: 12px; padding: 12px 17px; border-bottom: 1px solid var(--line-soft); }
@@ -695,7 +731,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 账号池 -->
     <section class="view" id="view-accounts">
-      <div class="stats">
+      <!-- 需处理事项：只在真有异常时出现（默认隐藏，不占空白）。信息层级在 KPI 之上：
+           先回答「要不要我动手」，再给统计数字。每条可点击定位/筛选账号行。 -->
+      <div class="alertbar" id="alertBar" hidden></div>
+      <div class="stats quiet">
         <div class="stat"><div class="v" id="sTotal">-</div><div class="k">账号总数</div></div>
         <div class="stat good"><div class="v" id="sHealthy">-</div><div class="k">可用</div></div>
         <div class="stat warn"><div class="v" id="sCooling">-</div><div class="k">冷却中</div></div>
@@ -707,6 +746,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="stat warn"><div class="v" id="sCheckin">-</div><div class="k">签到冷却</div></div>
         <!-- 排程现状：下次签到/保活几点（时点在服务端配置里，改排程要重启）。 -->
         <div class="stat" title="排程现状（面板只读）"><div class="v" id="sSchedule">-</div><div class="k">下次签到</div></div>
+      </div>
+      <!-- 第二层提示：公平度摘要。纯前端读 overview.fairness，后端无字段时整块隐藏。 -->
+      <div class="insight-row" id="fairRow" hidden>
+        <div class="mini" id="fairCard" title=""></div>
       </div>
       <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
            打开页面零上游请求。上游按失效时刻先后扣减（FEFO），所以「最近到期」
@@ -734,6 +777,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <h3>账号池</h3>
           <span class="grow"></span>
           <span class="note" id="agHostNote" title="当前生效的 agent 基址与来源（自动发现 > 显式配置 > 内置常量）"></span>
+          <span class="note" id="accQuick" hidden></span>
           <span class="note" id="accNote"></span>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnCheckinState" title="只读查询各账号今天签了没（不领取、不吃额度）">签到状态</button>

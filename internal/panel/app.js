@@ -305,14 +305,32 @@ let accGroupFilter = '';
 let accGroups = [];
 // 最近一次 overview 的账号列表：资料弹窗按 uid 从这里取现值（不额外打接口）。
 let accCache = [];
+// alertBar 的快捷筛选（'' | checkin | disabled | cooling）：与分组筛选是 AND 关系。
+// 点同一 chip 再点一次取消，筛选状态不占 URL、刷新即清。
+let accQuickFilter = '';
+// 最近一次成功 overview 的原始账号列表：切快捷筛选时本地重绘，不再打一次接口。
+let accRaw = [];
+// 最近一次 overview 响应：alertBar 点击后本地点亮/重算，不重新拉接口。
+let lastOverview = null;
 
-// filterAccounts 只做分组筛选，不重排：列表顺序仍由服务端给（状态优先）。
+// filterAccounts 只做筛选，不重排：列表顺序仍由服务端给（状态优先）。
 function filterAccounts(list) {
-  if (!accGroupFilter) return list;
+  let out = list;
+  if (accQuickFilter === 'checkin') out = out.filter(a => !a.disabled && (a.checkin_cooling || a.pending_checkin || untilMs(a.checkin_pending_until)));
+  else if (accQuickFilter === 'disabled') out = out.filter(a => a.disabled);
+  else if (accQuickFilter === 'cooling') out = out.filter(a => !a.disabled && a.cooling);
+  if (!accGroupFilter) return out;
   const keep = accGroupFilter === '__ungrouped__'
     ? a => !a.group
     : a => a.group === accGroupFilter;
-  return list.filter(keep);
+  return out.filter(keep);
+}
+
+// untilMs 把一个 RFC3339 时刻转成「仍在未来」的毫秒时间戳；空/过期一律 0。
+function untilMs(t) {
+  if (!t) return 0;
+  const ms = new Date(t).getTime();
+  return ms > Date.now() ? ms : 0;
 }
 
 // 选号管线是否开启（overview.pipeline_enabled）：关闭时人工权重配了也不参与选号，
@@ -515,6 +533,111 @@ function markStale(src, err) {
   syncStaleBanner();
 }
 
+// ── 需处理事项（alertBar，任务 B）────────────────────────────────
+// 只回答「我现在要不要动手」：全部正常时整条隐藏（不占空白）。顺序即优先级：
+// 无可用账号 > 已禁用 > 签到待处理 > 排队 > 出口目录过期 > 冷却提示。
+// 每条 chip 可点击：前三条跳到账号表并套上对应快捷筛选，其余只做定位提示。
+function alertChip(cls, text, act, title) {
+  return '<span class="alert-chip ' + cls + '"' +
+    (act ? ' data-act="' + act + '"' : '') +
+    (title ? ' title="' + esc(title) + '"' : '') + '>' +
+    '<i class="dot"></i>' + esc(text) + '</span>';
+}
+
+function renderAlertBar(d) {
+  const bar = $('alertBar');
+  if (!bar) return;
+  const list = d.accounts || [];
+  const total = Number(d.total || 0);
+  const healthy = Number(d.healthy || 0);
+  const chips = [];
+
+  if (total > 0 && healthy === 0) {
+    chips.push(alertChip('bad', '无可用账号', 'all-disabled', '全部账号都在冷却或已禁用，网关已无法接单'));
+  }
+  const disabled = list.filter(a => a.disabled).length;
+  if (disabled > 0) chips.push(alertChip('bad', disabled + ' 个号已禁用', 'filter-disabled', '这些号完全下线：不接对话、不签到、不保活'));
+  // 签到待处理：签到冷却中（未禁用）、claim 已回执等复核，或任一冷却窗未到点。
+  const checkinPending = list.filter(a => !a.disabled &&
+    (a.checkin_cooling || untilMs(a.pending_checkin) || untilMs(a.checkin_pending_until) ||
+      untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until))).length;
+  if (checkinPending > 0) chips.push(alertChip('warn', checkinPending + ' 个号签到待处理', 'filter-checkin', '签到冷却或等待复核翻转；不影响对话选号'));
+  const pr = d.pressure || null;
+  if (pr && Number(pr.queue_len || 0) > 0) {
+    chips.push(alertChip('warn', '排队 ' + pr.queue_len + (pr.queue_cap ? ' / ' + pr.queue_cap : '') + ' 人',
+      'pressure', '有请求在等号：容量已打满，看压力明细判断要不要加号'));
+  }
+  const eg = d.egress || null;
+  if (eg && eg.catalog_state === 'stale') {
+    chips.push(alertChip('warn', '出口目录过期', 'egress',
+      '出口回退目录快照已过期' + (eg.catalog_fetched_at ? '（拉取于 ' + eg.catalog_fetched_at + '）' : '') +
+      (eg.catalog_source ? ' · 来源 ' + eg.catalog_source : '') + '。仍按旧目录兜底。'));
+  } else if (eg && eg.enabled && Number(eg.edges || 0) === 0) {
+    chips.push(alertChip('warn', '出口目录无可用边', 'egress',
+      '目录已加载但没有任何可回退的出口边' + (eg.catalog_source ? ' · 来源 ' + eg.catalog_source : '')));
+  }
+  const cooling = list.filter(a => !a.disabled && a.cooling).length;
+  if (cooling > 0) chips.push(alertChip('mute', cooling + ' 个号冷却中', 'filter-cooling', '临时熔断，等窗口结束自动恢复'));
+
+  bar.innerHTML = chips.join('');
+  bar.hidden = chips.length === 0;
+}
+
+// 快捷筛选是隐式状态：不提示的话，被滤掉的账号看起来像「数据丢了」。
+// 在账号池标题栏留一枚可清除的提示。
+function updateQuickNote() {
+  const n = $('accQuick');
+  if (!n) return;
+  const label = { checkin: '签到待处理', disabled: '已禁用', cooling: '冷却中' }[accQuickFilter] || '';
+  if (!label) { n.hidden = true; n.innerHTML = ''; return; }
+  n.hidden = false;
+  n.innerHTML = '筛选：' + esc(label) + ' <button class="xs" data-clear="1" title="清除快捷筛选">清除</button>';
+}
+
+function onAlertBarClick(ev) {
+  const c = ev.target.closest('.alert-chip');
+  if (!c) return;
+  const act = c.dataset.act;
+  if (!act) return;
+  if (act === 'pressure') { if (typeof togglePressure === 'function') togglePressure(true); return; }
+  if (act === 'egress') { const m = $('egressMini'); if (m) m.scrollIntoView({ block: 'nearest' }); return; }
+  accQuickFilter = act === 'filter-disabled' ? 'disabled'
+    : act === 'filter-checkin' ? 'checkin'
+    : act === 'filter-cooling' ? 'cooling' : '';
+  if (act === 'all-disabled') accQuickFilter = 'disabled';
+  updateQuickNote();
+  renderAccounts(accRaw);
+}
+
+function clearQuickFilter() {
+  if (!accQuickFilter) return;
+  accQuickFilter = '';
+  updateQuickNote();
+  renderAccounts(accRaw);
+}
+
+// ── 公平度摘要（任务 C）───────────────────────────────────────────
+// overview.fairness = {accounts,total,gini,peak_ratio,top_share,...}。全部本地计算，
+// 零上游请求。阈值：Gini>0.5 或 Top1>30% 说明流量明显压在少数号上 → 标黄。
+function renderFairness(f) {
+  const row = $('fairRow'), card = $('fairCard');
+  if (!row || !card) return;
+  if (!f || f.accounts == null || !Number(f.total || 0)) { row.hidden = true; return; }
+  const gini = Number(f.gini || 0), peak = Number(f.peak_ratio || 0);
+  // 后端 TopShare 是 0~1 的份额（b.Max/sum），阈值 30% 要换成百分数再比。
+  const topPct = Number(f.top_share || 0) * 100;
+  const bad = gini > 0.5 || topPct > 30;
+  card.className = 'mini' + (bad ? ' warn' : '');
+  card.innerHTML = '<span>Gini <b>' + gini.toFixed(2) + '</b></span>' +
+    '<span>峰均 <b>' + peak.toFixed(2) + 'x</b></span>' +
+    '<span>Top1 <b>' + topPct.toFixed(1) + '%</b></span>' +
+    (bad ? '<span>· 分布偏斜</span>' : '');
+  card.title = 'Gini 越小越均匀（0=完全平均）；峰均比=最忙号是平均的几倍；Top1=最忙号吃的份额。'
+    + ' 当前基于 ' + f.accounts + ' 个号、共 ' + f.total + ' 次请求。'
+    + ' Gini>0.5 或 Top1>30% 时标黄。';
+  row.hidden = false;
+}
+
 async function loadOverview(quiet) {
   if (quiet && ovBusy) return;           // 轮询去重：上一次还没回来就不再压一条
   const seq = ++ovSeq;
@@ -572,6 +695,10 @@ async function loadOverview(quiet) {
     // 资料缓存与分组下拉：分组名只来自账号行（服务端按 UID 的 profiles.json 汇总），
     // 这里按字典序去重，末尾固定补「未分组」。
     accCache = list;
+    accRaw = list;
+    lastOverview = d;
+    renderAlertBar(d);
+    renderFairness(d.fairness);
     pipelineOn = !!d.pipeline_enabled;
     accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
     const gsel = $('accGroup');
@@ -2147,6 +2274,13 @@ function checkinMsg(rs, accounts) {
   const accGroupSel = $('accGroup');
   if (accGroupSel) {
     accGroupSel.onchange = () => { accGroupFilter = accGroupSel.value; loadOverview(true); };
+  // 需处理事项 chips：点击定位/筛选账号表（不重新拉接口，本地点亮）。
+  const ab = $('alertBar');
+  if (ab) ab.addEventListener('click', onAlertBarClick);
+  const aq = $('accQuick');
+  if (aq) aq.addEventListener('click', ev => {
+    if (ev.target.closest('[data-clear]')) clearQuickFilter();
+  });
   }
   // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
   const profVeil = $('profVeil');
