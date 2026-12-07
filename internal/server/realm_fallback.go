@@ -62,6 +62,14 @@ type FallbackPolicy struct {
 	// TotalBudget 进入第一个回退出口前的总时限；<= 0 表示不限（仍受 MaxHops 约束）。
 	// 语义是「不再**开始**新的出口」，不是硬砍正在跑的流。
 	TotalBudget time.Duration
+	// CatalogFailOpen 目录 fail-open（2026-12-07）：目录拉取失败/过期时，仍按 edges
+	// 里写明的目标出口继续回退，但每一步都没有「目标地区确实有这个模型」的证据。
+	// 缺省 false = fail-closed（无证据不回退，与旧行为逐字节一致）。开启时必须打
+	// WARN 并在 overview 里标 catalog_state=stale，让运维看得见。
+	//
+	// 它不绕过两条硬规则：显式出口永不回退、已出帧不跨区（后者在 handler 的
+	// done 分支，与策略无关）。也不在没有 edges 时凭空造目标。
+	CatalogFailOpen bool
 }
 
 const (
@@ -251,7 +259,10 @@ func (g *FallbackGraph) Steps(cat *RealmCatalog, startRealm, startModel string, 
 	if explicit || g == nil || g.Empty() || !pol.Enabled {
 		return nil
 	}
-	if cat.Expired(now, pol.CatalogTTL) {
+	// 目录过期/从未拉到：缺省 fail-closed（没有证据就不回退）。CatalogFailOpen 时
+	// 继续走，但每个候选都只用 edges/mappings 里写明的名字，不再问目录要证据。
+	stale := cat.Expired(now, pol.CatalogTTL)
+	if stale && !pol.CatalogFailOpen {
 		return nil
 	}
 	startRealm = strings.ToLower(strings.TrimSpace(startRealm))
@@ -297,6 +308,11 @@ func (g *FallbackGraph) Steps(cat *RealmCatalog, startRealm, startModel string, 
 				targetModel, via = m.model, true
 			}
 			canon, ok := cat.Canonical(next, targetModel)
+			if stale {
+				// fail-open：没有目录证据，只认配置里写明的目标（mapping 换名仍是
+				// 配置的一部分）。名字为空说明边/映射写坏了——跳过，不凭空造。
+				canon, ok = strings.TrimSpace(targetModel), strings.TrimSpace(targetModel) != ""
+			}
 			if !ok {
 				// 无证据（目标目录没有这个模型 / 目录根本没覆盖该区）→ 跳过这条边。
 				continue
@@ -432,6 +448,70 @@ func (s fallbackSnapshot) Steps(startRealm, startModel string, explicit bool, no
 // Enabled 该快照是否会真的产生回退（空图/关闭/无图都返回 false）。
 func (s fallbackSnapshot) Enabled() bool {
 	return s.Policy.Enabled && s.Graph != nil && !s.Graph.Empty()
+}
+
+// CatalogState 目录证据的当前状态（日志/面板摘要用）：
+//
+//	disabled —— 回退关闭或图是空的（此时目录状态没有意义）；
+//	missing  —— 开着但从未成功拉过表（快照为 nil）；
+//	stale    —— 快照过期（超过 CatalogTTL）；
+//	ok       —— 有新鲜的目录证据。
+func (s fallbackSnapshot) CatalogState(now time.Time) string {
+	if !s.Enabled() {
+		return "disabled"
+	}
+	if s.Catalog == nil || s.Catalog.FetchedAt().IsZero() {
+		return "missing"
+	}
+	if s.Catalog.Expired(now, s.Policy.CatalogTTL) {
+		return "stale"
+	}
+	return "ok"
+}
+
+// CatalogFailOpen 当前快照是否在目录不可用时仍允许回退。
+func (s fallbackSnapshot) CatalogFailOpen() bool { return s.Policy.CatalogFailOpen }
+
+// EdgeCount 图里配置的去重边数（面板摘要用）。
+func (g *FallbackGraph) EdgeCount() int {
+	if g == nil {
+		return 0
+	}
+	n := 0
+	for _, tos := range g.edges {
+		n += len(tos)
+	}
+	return n
+}
+
+// EgressSummary 出口回退的只读摘要（面板 overview 的 egress 字段）。
+//
+// catalog_state 是这里最关键的运维信号：ok = 有新鲜目录证据；stale = 快照过期；
+// missing = 从未拉到过；disabled = 回退关闭/空图。stale/missing 且 fail_open=true
+// 时回退仍在工作，但每一步都没有「目标地区确实有这个模型」的证据。
+func (h *Handler) EgressSummary() map[string]any {
+	now := time.Now()
+	s := h.fallbackSnapshot()
+	out := map[string]any{
+		"enabled":           s.Enabled(),
+		"catalog_state":     s.CatalogState(now),
+		"catalog_fail_open": s.CatalogFailOpen(),
+	}
+	if s.Graph != nil {
+		out["graph_version"] = s.Graph.Version()
+		out["edges"] = s.Graph.EdgeCount()
+	}
+	if ttl := s.Policy.CatalogTTL; ttl > 0 {
+		out["catalog_ttl_sec"] = int(ttl.Seconds())
+	}
+	if c := s.Catalog; c != nil {
+		out["catalog_version"] = c.Version()
+		out["catalog_source"] = c.Source()
+		if f := c.FetchedAt(); !f.IsZero() {
+			out["catalog_fetched_at"] = f.Format(time.RFC3339)
+		}
+	}
+	return out
 }
 
 // sessionKeyForExit 把会话粘性键按出口分域。

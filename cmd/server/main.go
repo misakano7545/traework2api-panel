@@ -43,6 +43,8 @@ func fallbackPolicy(c *Config) server.FallbackPolicy {
 		MaxHops:     c.Egress.MaxHops,
 		MaxSteps:    c.Egress.MaxSteps,
 		TotalBudget: c.EgressTotalBudget,
+		// 目录 fail-open 是热项：面板保存后下一次重建策略就生效。
+		CatalogFailOpen: c.Egress.CatalogFailOpen,
 	}
 }
 
@@ -312,6 +314,8 @@ func main() {
 		Usage:      rec,
 		RequestLog: rlog,
 		ConfigPath: *cfgPath,
+		// 出口回退摘要：每次 overview 现算（目录快照/图都是原子的，不持锁）。
+		Egress: h.EgressSummary,
 		LoadConfig: func() (any, error) {
 			cfgMu.Lock()
 			defer cfgMu.Unlock()

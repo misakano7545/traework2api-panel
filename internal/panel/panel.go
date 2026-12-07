@@ -51,6 +51,8 @@ type Config struct {
 	ConfigPath string
 	LoadConfig func() (any, error)
 	SaveConfig func(raw []byte) ([]string, error)
+	// Egress 可选，出口回退状态摘要（overview 的 egress 字段）。nil = 不展示。
+	Egress func() map[string]any
 }
 
 // Panel 挂在 /panel/ 下，pattern 使用完整路径。
@@ -355,6 +357,10 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 	// 排程现状（下次签到/保活几点）：面板首屏就能看到，不必翻日志猜。
 	if p.cfg.Scheduler != nil {
 		body["schedule"] = p.cfg.Scheduler.Status()
+	}
+	// 出口回退摘要（egress）：目录证据是否新鲜、fail-open 是否开着。
+	if p.cfg.Egress != nil {
+		body["egress"] = p.cfg.Egress()
 	}
 	for k, v := range extra {
 		body[k] = v

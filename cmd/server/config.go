@@ -203,13 +203,17 @@ type Config struct {
 	//
 	// 热生效（SaveConfig 里重建整份图，整份替换指针），无需重启。
 	Egress struct {
-		Enabled     bool                     `json:"enabled"`
-		CatalogTTL  string                   `json:"catalog_ttl"`  // "1h"；目录证据有效期
-		MaxHops     int                      `json:"max_hops"`     // 2；最多跨几个区
-		MaxSteps    int                      `json:"max_steps"`    // 2；单请求最多几个候选出口
-		TotalBudget string                   `json:"total_budget"` // "8s"；只在开始新出口前判
-		Edges       []server.FallbackEdge    `json:"edges"`
-		Mappings    []server.FallbackMapping `json:"mappings"`
+		Enabled     bool   `json:"enabled"`
+		CatalogTTL  string `json:"catalog_ttl"`  // "1h"；目录证据有效期
+		MaxHops     int    `json:"max_hops"`     // 2；最多跨几个区
+		MaxSteps    int    `json:"max_steps"`    // 2；单请求最多几个候选出口
+		TotalBudget string `json:"total_budget"` // "8s"；只在开始新出口前判
+		// CatalogFailOpen 目录不可用（拉取失败/过期）时仍按 edges 回退。
+		// 缺省 false = fail-closed（无证据不回退，旧行为）。开启时打 WARN 并在
+		// overview 的 egress 摘要里标 catalog_state=stale。
+		CatalogFailOpen bool                     `json:"catalog_fail_open"`
+		Edges           []server.FallbackEdge    `json:"edges"`
+		Mappings        []server.FallbackMapping `json:"mappings"`
 	} `json:"egress"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。

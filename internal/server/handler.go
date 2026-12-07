@@ -1018,8 +1018,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	fallbackAt := time.Now()
 	var hops []FallbackStep
 	if pending.Enabled() && !prefixed && !explicitByHeader {
+		catalogState := pending.CatalogState(fallbackAt)
 		hops = pending.Steps(realm, configName, false, fallbackAt)
 		if len(hops) > 0 {
+			// fail-open 真的生效了（目录不可用但仍有回退）：必须打 WARN，否则运维
+			// 只会看到「回退在工作」，不知道每一步都是没有目录证据的盲跳。
+			if catalogState == "stale" || catalogState == "missing" {
+				log.Printf("WARN egress fallback: 目录证据不可用（%s），catalog_fail_open=true，"+
+					"按 edges 继续回退 %s:%s 备选出口 %d 个（目标模型未经目录验证）",
+					catalogState, realm, configName, len(hops))
+			}
 			log.Printf("[fallback] %s:%s 备选出口 %d 个（图v%d 目录v%d）",
 				realm, configName, len(hops), pending.Graph.Version(), pending.Catalog.Version())
 		}
