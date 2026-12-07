@@ -493,3 +493,316 @@ func TestQueuePerModelHeadDoesNotBlockOtherModel(t *testing.T) {
 	}
 	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
 }
+
+// TestQueuePerModelGlobalGateWaitsAllLanes —— 不变量：分道只拆「模型」这一维，
+// 不绕过全池闸。global_max_in_flight 满时所有车道一起等；释放后每个名额只能
+// 给对应车道的队首，不会因为分道而超发。
+func TestQueuePerModelGlobalGateWaitsAllLanes(t *testing.T) {
+	p := queuePool(t)
+	p.SetQueuePerModel(true)
+	p.ApplyLimits(Limits{GlobalMaxInFlight: 1, QueueCap: 8, QueueWait: 10 * time.Second})
+
+	held := mustAcquireSticky(t, p, "u1", "m1") // 占满唯一全池名额
+	got := make(chan leaseResult, 2)
+	for _, m := range []string{"m1", "m2"} {
+		go func(m string) {
+			res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: m})
+			got <- leaseResult{res.Lease, err}
+		}(m)
+	}
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 2 })
+
+	// 全池闸满：两个车道都不许出号。
+	select {
+	case r := <-got:
+		t.Fatalf("全池闸满时不该发租约: %+v", r)
+	case <-time.After(150 * time.Millisecond):
+	}
+	// 释放唯一名额：只放行一个队首，另一个必须继续等（不超发）。
+	p.ReleaseLease(held)
+	var first *Lease
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatalf("全池名额释放后队首应拿到，got %v", r.err)
+		}
+		first = r.lease
+	case <-time.After(3 * time.Second):
+		t.Fatal("全池名额释放后没有车道队首被唤醒")
+	}
+	if n := p.TotalInFlight(); n != 1 {
+		t.Fatalf("全池上限 1，释放一个名额后应恰好 1 个在途，got %d", n)
+	}
+	select {
+	case r := <-got:
+		t.Fatalf("全池上限 1，却发出了第二个租约: %+v", r)
+	case <-time.After(120 * time.Millisecond):
+	}
+	// 再释放：另一个车道的队首补位。
+	p.ReleaseLease(first)
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatalf("第二个车道队首应拿到名额，got %v", r.err)
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("第二个车道队首没拿到释放出来的名额（丢唤醒）")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
+}
+
+// TestQueuePerModelEarlyExitsLeaveNoLeak —— 不变量：分道模式下四条早退路径
+// （ctx 取消 / 排队超时 / 排队被热关 / Remove 清号）都必须把自己从**自己车道**
+// 精确撤掉：不误摘别人、不留下幽灵等待者（Waiters 归零）、StickyDropped 如实带回。
+func TestQueuePerModelEarlyExitsLeaveNoLeak(t *testing.T) {
+	limits := func(qc int, wait time.Duration) Limits {
+		return Limits{ModelMaxInFlight: 1, QueueCap: qc, QueueWait: wait}
+	}
+
+	t.Run("cancel", func(t *testing.T) {
+		p := queuePool(t)
+		p.SetQueuePerModel(true)
+		p.ApplyLimits(limits(8, 10*time.Second))
+		held := mustAcquireSticky(t, p, "u1", "m1")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		head := make(chan leaseResult, 1)
+		go func() {
+			res, err := p.AcquireLease(ctx, AcquireRequest{Model: "m1"})
+			head <- leaseResult{res.Lease, err}
+		}()
+		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+
+		tail := make(chan leaseResult, 1)
+		go func() {
+			res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+			tail <- leaseResult{res.Lease, err}
+		}()
+		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 2 })
+
+		cancel()
+		select {
+		case r := <-head:
+			if !errors.Is(r.err, context.Canceled) {
+				t.Fatalf("取消应回 context.Canceled，got %v", r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("取消后等待者没退出")
+		}
+		// 只摘掉自己：同车道后面的那个人必须还在，并且接替成队首。
+		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+		p.ReleaseLease(held)
+		select {
+		case r := <-tail:
+			if r.err != nil {
+				t.Fatalf("队首取消后，后一个人应补位，got %v", r.err)
+			}
+			p.ReleaseLease(r.lease)
+		case <-time.After(3 * time.Second):
+			t.Fatal("队首取消后，后一个人没拿到名额")
+		}
+		waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		p := queuePool(t)
+		p.SetQueuePerModel(true)
+		p.ApplyLimits(limits(8, 120*time.Millisecond))
+		held := mustAcquireSticky(t, p, "u1", "m1")
+
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		if !errors.Is(err, ErrQueueTimeout) {
+			t.Fatalf("等满 QueueWait 应回 ErrQueueTimeout，got %v", err)
+		}
+		if res.StickyDropped {
+			t.Fatal("无粘性请求不该带 StickyDropped")
+		}
+		if n := p.Waiters(); n != 0 {
+			t.Fatalf("超时后等待者必须摘干净，got %d", n)
+		}
+		p.ReleaseLease(held)
+		waitFor(t, 3*time.Second, func() bool { return p.TotalInFlight() == 0 })
+	})
+
+	t.Run("hot-off", func(t *testing.T) {
+		p := queuePool(t)
+		p.SetQueuePerModel(true)
+		p.ApplyLimits(limits(8, 10*time.Second))
+		held := mustAcquireSticky(t, p, "u1", "m1")
+
+		ch := make(chan leaseResult, 1)
+		go func() {
+			res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+			ch <- leaseResult{res.Lease, err}
+		}()
+		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+
+		// 热关排队：等待者必须立刻收到 ErrCapacity，而不是干等满 QueueWait。
+		p.ApplyLimits(limits(0, 10*time.Second))
+		select {
+		case r := <-ch:
+			if !errors.Is(r.err, ErrCapacity) {
+				t.Fatalf("热关排队应回 ErrCapacity，got %v", r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("热关排队后等待者没退出")
+		}
+		if n := p.Waiters(); n != 0 {
+			t.Fatalf("热关后等待者必须摘干净，got %d", n)
+		}
+		p.ReleaseLease(held)
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		p := queuePool(t)
+		p.SetQueuePerModel(true)
+		p.ApplyLimits(limits(8, 10*time.Second))
+		held := mustAcquireSticky(t, p, "u1", "m1")
+
+		ch := make(chan leaseResult, 1)
+		go func() {
+			res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+			ch <- leaseResult{res.Lease, err}
+		}()
+		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+
+		// 删号：清号腾出容量并唤醒等待者；池里已经没有号了 → ErrNoHealthy。
+		if _, ok := p.Remove("u1"); !ok {
+			t.Fatal("Remove u1 应成功")
+		}
+		select {
+		case r := <-ch:
+			if r.err == nil {
+				t.Fatal("池空时不该发租约")
+			}
+			if !errors.Is(r.err, ErrNoHealthy) {
+				t.Fatalf("删掉唯一账号后应回 ErrNoHealthy，got %v", r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Remove 后等待者没被唤醒（幽灵等待者）")
+		}
+		if n := p.Waiters(); n != 0 {
+			t.Fatalf("Remove 后等待者必须摘干净，got %d", n)
+		}
+		p.ReleaseLease(held) // 已 detach，幂等 no-op
+		if n := p.TotalInFlight(); n != 0 {
+			t.Fatalf("Remove 结清后全池在途应为 0，got %d", n)
+		}
+	})
+}
+
+// TestQueuePerModelHotFlipKeepsWaiters —— 不变量：热切换开关不丢在队的等待者，
+// 也不打乱同一车道内的先后（seq 单调 = 到达顺序）。
+// 丢了会表现为「等待者卡到 QueueWait 超时」，这正是迁移逻辑要防的。
+func TestQueuePerModelHotFlipKeepsWaiters(t *testing.T) {
+	p := queuePool(t)
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 10 * time.Second})
+	held := mustAcquireSticky(t, p, "u1", "m1")
+
+	chA := make(chan leaseResult, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		chA <- leaseResult{res.Lease, err}
+	}()
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+	chB := make(chan leaseResult, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		chB <- leaseResult{res.Lease, err}
+	}()
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 2 })
+
+	// 开→关→开，横跳两次：在队的人一次都不许丢。
+	p.SetQueuePerModel(true)
+	if n := p.Waiters(); n != 2 {
+		t.Fatalf("热开分道丢等待者: got %d, want 2", n)
+	}
+	p.SetQueuePerModel(false)
+	if n := p.Waiters(); n != 2 {
+		t.Fatalf("热关分道丢等待者: got %d, want 2", n)
+	}
+	p.SetQueuePerModel(true)
+	if n := p.Waiters(); n != 2 {
+		t.Fatalf("二次热开丢等待者: got %d, want 2", n)
+	}
+
+	// 同车道严格 FIFO：先到的 A 先拿，B 继续等。
+	p.ReleaseLease(held)
+	select {
+	case r := <-chA:
+		if r.err != nil {
+			t.Fatalf("A 应拿到租约，got %v", r.err)
+		}
+		select {
+		case r2 := <-chB:
+			t.Fatalf("A 还没释放，B 不该拿到租约: %+v", r2)
+		case <-time.After(120 * time.Millisecond):
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("热切换后 A 没拿到租约（迁移把等待者弄丢了）")
+	}
+	select {
+	case r := <-chB:
+		if r.err != nil {
+			t.Fatalf("A 释放后 B 应拿到租约，got %v", r.err)
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("A 释放后 B 没拿到租约（车道内 FIFO 断了）")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
+}
+
+// TestQueuePerModelNoJumpAheadInSameLane —— 不变量：分道后快路径的准入条件变成
+// 「**自己这条车道**为空」，所以同一模型已有等待者时，新来的同模型请求必须排到
+// 队尾，不能靠「抢先拿到锁」把名额从队首手里抢走（否则分道会把严格 FIFO 退化成
+// 抢锁竞速，队首被持续流量插队到超时饿死）。
+func TestQueuePerModelNoJumpAheadInSameLane(t *testing.T) {
+	p := queuePool(t)
+	p.SetQueuePerModel(true)
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 10 * time.Second})
+
+	held := mustAcquireSticky(t, p, "u1", "m1")
+	chA := make(chan leaseResult, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		chA <- leaseResult{res.Lease, err}
+	}()
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+
+	chB := make(chan leaseResult, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		chB <- leaseResult{res.Lease, err}
+	}()
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 2 })
+
+	// 名额腾出：必须给先到的 A，B 只能继续等。
+	p.ReleaseLease(held)
+	select {
+	case r := <-chA:
+		if r.err != nil {
+			t.Fatalf("队首 A 应拿到租约，got %v", r.err)
+		}
+		select {
+		case r2 := <-chB:
+			t.Fatalf("A 还没释放，B 不该插队拿到租约: %+v", r2)
+		case <-time.After(120 * time.Millisecond):
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("队首 A 没拿到腾出的名额（被插队或丢唤醒）")
+	}
+	select {
+	case r := <-chB:
+		if r.err != nil {
+			t.Fatalf("A 释放后 B 应拿到租约，got %v", r.err)
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("A 释放后 B 没拿到租约")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
+}

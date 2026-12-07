@@ -164,6 +164,17 @@ type Config struct {
 		QueueCap int `json:"queue_cap"`
 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
 		QueueWait string `json:"queue_wait"`
+		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
+		//
+		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
+		// 把别的模型一起堵住（head-of-line blocking）。
+		// true  = 每个模型一条自己的 FIFO 车道；某模型满额只堵自己，别的模型
+		// 有空闲名额就立刻放行。全池闸（global_max_in_flight）满时所有车道
+		// 一起等；queue_cap 仍是**所有车道合计**的人数上限。
+		//
+		// 发布门槛同其它 bool 开关：键缺席 = 旧行为，显式 true 才启用；热项，
+		// 走 SetQueuePerModel 两态设置（不进 ApplyLimits，零值≠不改）。
+		QueuePerModel bool `json:"queue_per_model"`
 		// DeferredBlame 延迟归因（方案 B，**缺省 false**）：5xx/其余 4xx 先记进请求
 		// 账本，只有「同一出口同一模型换号后完整成功」才一次性罚号；换号耗尽/取消/
 		// 单号池只丢弃归因（留日志明细）。

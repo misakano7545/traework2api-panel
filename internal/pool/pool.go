@@ -459,7 +459,18 @@ type Pool struct {
 	waitSeq uint64
 	// waitQ 当前等待者的序号队列，按到达顺序排列（严格 FIFO）。队列长度即
 	// Waiters()，也是 QueueCap 的容量口径。持 p.mu 改。
+	//
+	// 只在「不分道」模式（queuePerModel=false）下使用；分道模式改用
+	// waitQByModel。两种模式都维护 waitModel（seq → 模型），这样热切换时
+	// 能按到达顺序无损重建，不需要让在队的等待者重新入队。
 	waitQ []uint64
+	// waitQByModel 分道模式的等待者：每个上游模型一条自己的 FIFO 车道
+	// （key = 上游模型名，空串是「无模型维度」那条）。持 p.mu 改。
+	waitQByModel map[string][]uint64
+	// waitModel 等待者序号 → 所属车道的模型名。两种模式都维护（分道模式
+	// 靠它判断「我是不是自己车道的队首」，不分道模式靠它做热切换迁移）。
+	// 持 p.mu 改。
+	waitModel map[uint64]string
 	// queuePerModel 有界排队是否按上游模型分道（pool.queue_per_model，缺省 false）。
 	//
 	// false = 历史语义：全局单队列严格 FIFO（waitQ），行为逐字节不变。
@@ -660,9 +671,38 @@ func (p *Pool) SetDeferredBlame(on bool) {
 // true  = 每个上游模型一条自己的 FIFO 车道：某模型的队首因账号×模型闸满额而
 // 等待时，只堵自己的车道；别的模型有空闲名额就必须立刻放行（全池闸满时
 // 所有车道一起等）。
+//
+// 热切换必须迁移在队的等待者：不能让他们「凭空消失」——某个 goroutine 已经
+// 把自己塞进旧结构在等广播，若结构被换掉而它不在新结构里，它就永远不是队首，
+// 只能等满 QueueWait 超时。迁移按 seq 升序重建（seq 单调 = 到达顺序），
+// 所以每条车道内部的先后不变，跨车道本来就没有全序。
 func (p *Pool) SetQueuePerModel(on bool) {
 	p.mu.Lock()
+	if p.queuePerModel == on {
+		p.mu.Unlock()
+		return
+	}
+	if on {
+		// 全局队列 → 各模型车道。waitQ 已按到达顺序排列，逐条 append 即可。
+		p.waitQByModel = make(map[string][]uint64, len(p.waitQ))
+		for _, seq := range p.waitQ {
+			model := p.waitModel[seq]
+			p.waitQByModel[model] = append(p.waitQByModel[model], seq)
+		}
+		p.waitQ = nil
+	} else {
+		// 各车道 → 全局队列：按 seq 升序合并 = 按到达顺序合并。
+		merged := make([]uint64, 0, p.waitersLocked())
+		for _, q := range p.waitQByModel {
+			merged = append(merged, q...)
+		}
+		sort.Slice(merged, func(i, j int) bool { return merged[i] < merged[j] })
+		p.waitQ = merged
+		p.waitQByModel = nil
+	}
 	p.queuePerModel = on
+	// 门控口径变了（谁能当队首换了），让在队的所有人重新判一次资格。
+	p.wakeLocked()
 	p.mu.Unlock()
 }
 
@@ -1181,7 +1221,9 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	// 但早退路径（队满/排队超时/ctx 取消/排队被热关）同样要把 StickyDropped
 	// 如实带回——handler 靠它解绑会话，丢了会让粘性会话一直粘在不可用号上重试。
 	dropped := p.stickyDroppedLocked(req, p.now())
-	if len(p.waitQ) == 0 {
+	// 快路径的队列条件按**车道**判：不分道 = 全局队列为空；分道 = 本模型的
+	// 车道为空。分道时别的模型有人在等不该挡住我（那正是要修的 HOL blocking）。
+	if p.laneIdleLocked(req.Model) {
 		res, err = p.tryAcquireLocked(req)
 		dropped = res.StickyDropped
 		if err == nil || !errors.Is(err, ErrCapacity) {
@@ -1189,13 +1231,15 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 			return res, err
 		}
 	}
-	// 到这里有两种情况：队列非空（必须排队），或队列空但容量满。
+	// 到这里有两种情况：自己车道非空（必须排队），或车道空但容量满。
 	// 只有「有健康号但容量满」才排队；没开排队 → 直接 429。
 	if p.lim.QueueCap <= 0 {
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrCapacity
 	}
-	if len(p.waitQ) >= p.lim.QueueCap {
+	// QueueCap 是**总人数**口径（所有车道合计），不按车道分别限额：它是保护
+	// 进程内存/上游压力的总闸，不是公平性工具。
+	if p.waitersLocked() >= p.lim.QueueCap {
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
 	}
@@ -1203,7 +1247,7 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	// 这是「严格 FIFO」的落点——后来的等待者即使先被调度也拿不到名额。
 	p.waitSeq++
 	seq := p.waitSeq
-	p.waitQ = append(p.waitQ, seq)
+	p.enqueueWaiterLocked(seq, req.Model)
 	wait := p.lim.QueueWait
 	if wait <= 0 {
 		wait = defaultQueueWait
@@ -1267,10 +1311,56 @@ func (p *Pool) stickyOnFailLocked(req AcquireRequest) AcquireResult {
 	return AcquireResult{StickyDropped: p.stickyDroppedLocked(req, p.now())}
 }
 
-// queueHeadLocked 该序号是否是队首（严格 FIFO 的判据，持锁）。
+// queueHeadLocked 该序号是否是**自己车道**的队首（严格 FIFO 的判据，持锁）。
 // 队列里找不到该序号（已撤队）一律视为非队首。
+//
+// 不分道时「自己的车道」就是唯一的全局队列；分道时只与同模型的等待者比先后，
+// 这样模型 A 的队首卡在账号×模型闸上时不会拖住模型 B（head-of-line blocking）。
 func (p *Pool) queueHeadLocked(seq uint64) bool {
-	return len(p.waitQ) > 0 && p.waitQ[0] == seq
+	if !p.queuePerModel {
+		return len(p.waitQ) > 0 && p.waitQ[0] == seq
+	}
+	q := p.waitQByModel[p.waitModel[seq]]
+	return len(q) > 0 && q[0] == seq
+}
+
+// laneIdleLocked 该模型此刻是否没有任何等待者（持锁）。
+//
+// 快路径的准入条件：只有「自己这条车道没人排队」时，新请求才允许直接抢号。
+// 别的模型有人排队不影响它——那正是分道要放行的流量。
+func (p *Pool) laneIdleLocked(model string) bool {
+	if !p.queuePerModel {
+		return len(p.waitQ) == 0
+	}
+	return len(p.waitQByModel[model]) == 0
+}
+
+// enqueueWaiterLocked 把等待者塞进对应的队列（持锁）。
+func (p *Pool) enqueueWaiterLocked(seq uint64, model string) {
+	if p.waitModel == nil {
+		p.waitModel = make(map[uint64]string)
+	}
+	p.waitModel[seq] = model
+	if !p.queuePerModel {
+		p.waitQ = append(p.waitQ, seq)
+		return
+	}
+	if p.waitQByModel == nil {
+		p.waitQByModel = make(map[string][]uint64)
+	}
+	p.waitQByModel[model] = append(p.waitQByModel[model], seq)
+}
+
+// waitersLocked 在队等待者总数（持锁）。QueueCap 与 Waiters() 都用它。
+func (p *Pool) waitersLocked() int {
+	if !p.queuePerModel {
+		return len(p.waitQ)
+	}
+	n := 0
+	for _, q := range p.waitQByModel {
+		n += len(q)
+	}
+	return n
 }
 
 // dequeueWaiterLocked 按序号精确摘除自己（持锁），返回是否真的摘掉了。
@@ -1278,9 +1368,29 @@ func (p *Pool) queueHeadLocked(seq uint64) bool {
 // 为什么要按序号找而不是 pop 队首：超时/取消的可能是队列中间的等待者，
 // 误 pop 队首会把别人的名额顺序打乱（严格 FIFO 就退化成「谁先超时谁让位」）。
 func (p *Pool) dequeueWaiterLocked(seq uint64) bool {
-	for i, s := range p.waitQ {
+	model, known := p.waitModel[seq]
+	if !known {
+		return false // 已经摘过（defer 与热切换迁移不重复摘）
+	}
+	delete(p.waitModel, seq)
+	if !p.queuePerModel {
+		for i, s := range p.waitQ {
+			if s == seq {
+				p.waitQ = append(p.waitQ[:i], p.waitQ[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	q := p.waitQByModel[model]
+	for i, s := range q {
 		if s == seq {
-			p.waitQ = append(p.waitQ[:i], p.waitQ[i+1:]...)
+			q = append(q[:i], q[i+1:]...)
+			if len(q) == 0 {
+				delete(p.waitQByModel, model) // 空车道直接删，免得 map 无界增长
+			} else {
+				p.waitQByModel[model] = q
+			}
 			return true
 		}
 	}
@@ -1445,7 +1555,7 @@ func (p *Pool) ModelInFlight(uid, model string) int {
 func (p *Pool) Waiters() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return len(p.waitQ)
+	return p.waitersLocked()
 }
 
 // TotalInFlight 当前全池在途租约数（面板/指标/测试用）。

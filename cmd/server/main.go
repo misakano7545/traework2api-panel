@@ -180,6 +180,7 @@ func main() {
 	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
 	p.SetFailLadder(cfg.Pool.FailLadder)
 	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline)         // 方案 C 选号管线（缺省关）
+	p.SetQueuePerModel(cfg.Pool.QueuePerModel)                 // 有界排队按模型分道（缺省关）
 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
 	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
 	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
@@ -349,6 +350,7 @@ func main() {
 			p.SetDeferredBlame(next.Pool.DeferredBlame)
 			p.SetFailLadder(next.Pool.FailLadder)
 			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
+			p.SetQueuePerModel(next.Pool.QueuePerModel)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
 			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。

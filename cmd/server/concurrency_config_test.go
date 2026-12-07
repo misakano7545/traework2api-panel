@@ -129,3 +129,39 @@ func TestLimitsZeroMeansDisabledInPool(t *testing.T) {
 		t.Fatalf("关闭排队后不该有等待者: %d", p.Waiters())
 	}
 }
+
+// TestQueuePerModelConfig —— 不变量：pool.queue_per_model 是「键缺席 = 旧行为」
+// 的两态热开关，不进 RestartFields，也不经 ApplyLimits（零值≠不改）。
+func TestQueuePerModelConfig(t *testing.T) {
+	c, err := Load(writePoolConfig(t, `{"queue_cap":4,"queue_wait":"1s"}`))
+	if err != nil {
+		t.Fatalf("缺键应能加载: %v", err)
+	}
+	if c.Pool.QueuePerModel {
+		t.Fatal("缺键时 queue_per_model 必须为 false（旧行为）")
+	}
+
+	c2, err := Load(writePoolConfig(t, `{"queue_cap":4,"queue_wait":"1s","queue_per_model":true}`))
+	if err != nil {
+		t.Fatalf("显式 true 应被接受: %v", err)
+	}
+	if !c2.Pool.QueuePerModel {
+		t.Fatal("显式 true 应解析成 true")
+	}
+
+	// 热项：改了不要求重启（走 SetQueuePerModel，不在 RestartFields）。
+	bound := Default()
+	if err := bound.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	next := Default()
+	next.Pool.QueuePerModel = true
+	if err := next.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range RestartFields(bound, next) {
+		if f == "pool.queue_per_model" {
+			t.Fatal("pool.queue_per_model 被当成重启项了（要求可热改）")
+		}
+	}
+}

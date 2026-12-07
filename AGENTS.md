@@ -3,8 +3,10 @@
 不跟上游 `1.x`。发版是打时间标签并推送，工作流看到 `v*` 才创建 Release。
 
 > 改 `internal/pool` 排队相关代码前先读 README「有界排队（`pool.queue_cap` /
-> `pool.queue_wait`）」小节：**全局单队列严格 FIFO**，队列非空时新请求一律排队
-> （可能牺牲空闲模型的容量），`queue_cap` 的触发条件是「队列人数」而不是全池在途数。
+> `pool.queue_wait` / `pool.queue_per_model`）」小节：默认**全局单队列严格 FIFO**，
+> 队列非空时新请求一律排队（可能牺牲空闲模型的容量）；`queue_per_model=true` 时
+> 改为**每模型一条车道**（各自 FIFO，消除 head-of-line blocking，容量闸不放松）。
+> `queue_cap` 的触发条件始终是「队列人数」而不是全池在途数。
 
 版本号是上海时间，形如 `v2026.9.26.711`：
 
