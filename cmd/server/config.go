@@ -27,6 +27,7 @@ import (
 
 	"traework2api/internal/keyquota"
 	"traework2api/internal/prompt"
+	"traework2api/internal/server"
 )
 
 // Config 顶层配置。
@@ -190,6 +191,24 @@ type Config struct {
 		CheckinDeviceRotation bool `json:"checkin_device_rotation"`
 	} `json:"pool"`
 
+	// Egress 出口回退有向图（方案 E，2026-12-07）。
+	//
+	// **缺省关闭**：enabled 缺席/false 或 edges 为空 = 完全旧行为（单出口轮转，
+	// 失败就回 503）。开启后只在「本区真的耗尽」时按 edges 的 order 换区，
+	// 且每个目标都必须有目录证据（目标地区模型表里确实有这个模型）。
+	// 前缀/Header/query 显式指定出口的请求永不回退。
+	//
+	// 热生效（SaveConfig 里重建整份图，整份替换指针），无需重启。
+	Egress struct {
+		Enabled     bool                    `json:"enabled"`
+		CatalogTTL  string                  `json:"catalog_ttl"`  // "1h"；目录证据有效期
+		MaxHops     int                     `json:"max_hops"`     // 2；最多跨几个区
+		MaxSteps    int                     `json:"max_steps"`    // 2；单请求最多几个候选出口
+		TotalBudget string                  `json:"total_budget"` // "8s"；只在开始新出口前判
+		Edges       []server.FallbackEdge   `json:"edges"`
+		Mappings    []server.FallbackMapping `json:"mappings"`
+	} `json:"egress"`
+
 	// StreamRecovery 流式失败恢复（2026-12-06）。
 	//
 	// 背景：真流式一旦写出第一个 chat.completion.chunk，客户端就已经把它当成
@@ -265,6 +284,9 @@ type Config struct {
 	SessionIdleTTL time.Duration `json:"-"`
 	BalanceRefreshInt   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
 	ExpiringSoonDur     time.Duration `json:"-"` // 0 = 禁用
+	// EgressCatalogTTL / EgressTotalBudget egress 两个时长字段的解析结果。
+	EgressCatalogTTL  time.Duration `json:"-"`
+	EgressTotalBudget time.Duration `json:"-"`
 }
 
 // Default 返回默认配置。
@@ -306,6 +328,12 @@ func Default() *Config {
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
 	c.Pool.ExpiringSoon = "168h"
+	// 出口回退（方案 E）缺省关：enabled 不在这里赋 true；只写策略缺省值，
+	// 免得开启后还要再补一堆时长/跳数字段。edges 为空同样是关闭。
+	c.Egress.CatalogTTL = "1h"
+	c.Egress.MaxHops = 2
+	c.Egress.MaxSteps = 2
+	c.Egress.TotalBudget = "8s"
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -589,6 +617,39 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("pool.queue_wait must be >= 0")
 		}
 		c.QueueWaitDur = d
+	}
+
+	// 出口回退（方案 E）：缺省关闭；空图 = 关闭。非法边/映射 fail fast——写错地区名的
+	// 边如果被悄悄丢掉，运维会以为回退开着，其实永远不生效，比启动报错危险得多。
+	if c.Egress.CatalogTTL == "" {
+		c.Egress.CatalogTTL = "1h"
+	}
+	if c.EgressCatalogTTL, err = time.ParseDuration(c.Egress.CatalogTTL); err != nil {
+		return fmt.Errorf("egress.catalog_ttl: %w", err)
+	}
+	if c.EgressCatalogTTL <= 0 {
+		return fmt.Errorf("egress.catalog_ttl must be > 0")
+	}
+	if c.Egress.MaxHops < 0 || c.Egress.MaxSteps < 0 {
+		return fmt.Errorf("egress.max_hops/max_steps must be >= 0")
+	}
+	if c.Egress.MaxHops == 0 {
+		c.Egress.MaxHops = 2
+	}
+	if c.Egress.MaxSteps == 0 {
+		c.Egress.MaxSteps = 2
+	}
+	if c.Egress.TotalBudget == "" {
+		c.Egress.TotalBudget = "8s"
+	}
+	if c.EgressTotalBudget, err = time.ParseDuration(c.Egress.TotalBudget); err != nil {
+		return fmt.Errorf("egress.total_budget: %w", err)
+	}
+	if c.EgressTotalBudget < 0 {
+		return fmt.Errorf("egress.total_budget must be >= 0")
+	}
+	if _, err := server.NewFallbackGraph(c.Egress.Edges, c.Egress.Mappings); err != nil {
+		return fmt.Errorf("egress: %w", err)
 	}
 
 	// 显式 0/负数直接报错（面板填 0 就该得到"必须 > 0"，而不是被静默改成 120）；

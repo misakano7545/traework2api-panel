@@ -34,6 +34,29 @@ import (
 // 本地构建/源码跑显示 dev；发版由 CI 用 -X main.appVersion=<tag 版本> 注入。
 var appVersion = "dev"
 
+// fallbackPolicy 把配置翻成 server 侧的回退策略（唯一转换点：启动与热改走同一个函数）。
+// 缺省值在这里兜一层，避免「热改时字段为空」把 MaxHops 变成 0 而静默关掉回退。
+func fallbackPolicy(c *Config) server.FallbackPolicy {
+	return server.FallbackPolicy{
+		Enabled:     c.Egress.Enabled,
+		CatalogTTL:  c.EgressCatalogTTL,
+		MaxHops:     c.Egress.MaxHops,
+		MaxSteps:    c.Egress.MaxSteps,
+		TotalBudget: c.EgressTotalBudget,
+	}
+}
+
+// applyEgress 编译并安装回退图。配置非法返回错误（启动路径 fail fast，
+// 热改路径在落盘前就报错）。
+func applyEgress(h *server.Handler, c *Config) error {
+	g, err := server.NewFallbackGraph(c.Egress.Edges, c.Egress.Mappings)
+	if err != nil {
+		return err
+	}
+	h.SetFallback(fallbackPolicy(c), g)
+	return nil
+}
+
 // limitsOf 把配置翻成池参数（唯一转换点：启动与热改走同一个函数，不会两处漂移）。
 func limitsOf(c *Config) pool.Limits {
 	return pool.Limits{
@@ -243,6 +266,18 @@ func main() {
 		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
 		QuotaTotal:        cfg.KeyQuotaTotalDaily,
 	})
+	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
+	// 缺省（enabled=false / edges 为空）完全关闭，行为与旧版逐位一致。
+	if err := applyEgress(h, cfg); err != nil {
+		log.Fatalf("egress: %v", err)
+	}
+	if cfg.Egress.Enabled && len(cfg.Egress.Edges) > 0 {
+		log.Printf("[egress] 出口回退已启用：%d 条边 / %d 条映射（catalog_ttl=%v max_hops=%d max_steps=%d budget=%v）",
+			len(cfg.Egress.Edges), len(cfg.Egress.Mappings),
+			cfg.EgressCatalogTTL, cfg.Egress.MaxHops, cfg.Egress.MaxSteps, cfg.EgressTotalBudget)
+	} else {
+		log.Printf("[egress] 出口回退关闭（默认；单出口轮转，失败回 503）")
+	}
 	// 账号资料（备注名/分组）：独立文件，与凭证/池状态互不干扰。
 	// 落点跟 state_file 同目录：改 state_file 就是改整个数据目录。
 	prof := profile.New(filepath.Join(filepath.Dir(cfg.StateFile), "profiles.json"))
@@ -290,6 +325,12 @@ func main() {
 			if path == "" {
 				path = "config.json"
 			}
+			// 图先在内存里编译成功再落盘：否则文件已改、运行态没改，
+			// 面板显示的和实际跑的对不上（egress 是热项，不靠重启兜底）。
+			graph, err := server.NewFallbackGraph(next.Egress.Edges, next.Egress.Mappings)
+			if err != nil {
+				return nil, fmt.Errorf("egress: %w", err)
+			}
 			if err := SaveFile(path, next); err != nil {
 				return nil, err
 			}
@@ -302,6 +343,7 @@ func main() {
 			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
+			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
 				PromptMode:   next.Prompt.Mode,

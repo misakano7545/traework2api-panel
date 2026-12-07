@@ -16,6 +16,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/upstream"
 )
 
 // FallbackEdge 一条出口回退边：from 地区耗尽时允许尝试 to 地区。
@@ -430,4 +432,38 @@ func (s fallbackSnapshot) Steps(startRealm, startModel string, explicit bool, no
 // Enabled 该快照是否会真的产生回退（空图/关闭/无图都返回 false）。
 func (s fallbackSnapshot) Enabled() bool {
 	return s.Policy.Enabled && s.Graph != nil && !s.Graph.Empty()
+}
+
+// sessionKeyForExit 把会话粘性键按出口分域。
+//
+// 为什么需要：会话粘性键（conversation_id / prompt_cache_key 派生）原本直连
+// 「一个 uid」。跨区回退时如果沿用同一个键，原地区的绑定会被拿去匹配目标地区的
+// 账号池（Realm 过滤后必然 StickyDropped → 解绑），而且回退成功后会把目标地区的
+// 账号绑到原键上，下一次回原地区又得解绑一次——两个出口来回打架。按地区分域后，
+// 每个出口各有一份绑定，互不影响；原出口的键保持原样（零行为变化）。
+func sessionKeyForExit(base, realm string) string {
+	if base == "" {
+		return ""
+	}
+	return base + "\x00exit:" + realm
+}
+
+// isRequestLevelError 是否「请求本身的问题」（参数错 / 模型不存在 / 通道拒绝），
+// 这类错误换号或换区都只会被同一份请求再拒一次，必须停在原地如实回给客户端。
+//
+// 与 chatCompletions 里那两处判断同口径，只是提前到「换区决策」之前：
+// HTTP 级看 upstream.Error.Kind；流内错误看 SOLOStreamError.Kind()（它不走 HTTP 状态）。
+func isRequestLevelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
+		return true
+	}
+	var se *upstream.SOLOStreamError
+	if errors.As(err, &se) && se.Kind() == upstream.ErrNone {
+		return true
+	}
+	return false
 }

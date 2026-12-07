@@ -903,6 +903,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 地区前缀（[realm:]model）在这里剥掉：后面 mapModel / 出站 body / 台账都用裸名。
 	realm, bareModel := resolveModel(peek.Model)
+	// 显式出口（方案 E）：Header / query 与模型前缀同级——客户端明确指定了走哪个区，
+	// 这个请求就**永不回退**（前缀在下面判定，两者任一出现都算否决）。
+	// 值合法时同时改路由；值非法时只否决回退、不改路由（客户端表态了，就别猜）。
+	explicitRealm, explicitByHeader := explicitRealmFromRequest(r)
 	// 请求记录 = 最终地区 + 客户端要的名字（-max 后缀下面会被剥掉，先留一份）。realm 要等
 	// 两次兜底才定死，所以闭包复写：mapModel 报 400 提前返回时也要带上名字。
 	shownModel := bareModel
@@ -913,8 +917,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	prefixed := bareModel != peek.Model
 	if !prefixed {
-		// 裸名：按模型表里该名字的归属地区兜底（表里没有 = 国内版，老客户端零回归）。
-		if r := h.modelRealm(strings.TrimSpace(bareModel)); r != "" {
+		if explicitRealm != "" {
+			// Header/query 指定的出口优先于目录归属猜测：客户端比目录更知道
+			// 自己要哪个区（例如用国内号调只有国际版才有的别名）。
+			realm = explicitRealm
+		} else if r := h.modelRealm(strings.TrimSpace(bareModel)); r != "" {
+			// 裸名：按模型表里该名字的归属地区兜底（表里没有 = 国内版，老客户端零回归）。
 			realm = r
 		}
 	}
@@ -944,8 +952,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 裸名经别名落到别的地区（如 Gemini-3.1-Pro-Preview → gemini-3.1-pro）：地区以模型为准，
-	// 否则会拿国内号去接国际模型。带前缀的请求_prefix 权威，不动。
-	if !prefixed {
+	// 否则会拿国内号去接国际模型。带前缀/显式 Header 的请求由客户端定地区，不动。
+	if !prefixed && !explicitByHeader {
 		if r := h.modelRealm(configName); r != "" {
 			realm = r
 		}
@@ -957,11 +965,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 12 小时。实测（2026-10-21，单国际号）4 个免费模型连打 4/4 全 200，再打一次
 	// gpt-6.1-sol 就把整个号冷却到次日，剩下 34 个能用的国际模型一起 503。
 	// 计划是按模型给的，罚却是按号罚的，这里把它挡在发请求之前。
-	// 例外：走国际版槽位旁路的模型（gpt-6-sol / gpt-6-luna）。目录里的 identity_list 只描述
-	// 「直调这个模型名」那条路，槽位里挂的是 openai/gpt-5.6-sol|luna，Free 号实测能出正文。
-	// 闸门按目录判会把这条路一起挡掉（本地实测：升级前 200/2.9s，升级后 403）。
-	_, slotRouted := upstream.IntlSlotRoute(configName)
-	if h.modelPaidOnly(realm, configName) && !h.realmHasPaidAccount(realm) && !(slotRouted && realm == auth.RealmIntl) {
+	// 判据与回退候选过滤共用 modelBlockedByPlan（同一条件只写一遍）。
+	if h.modelBlockedByPlan(realm, configName) {
 		log.Printf("拒绝订阅专享模型 %s：%s 地区没有订阅档账号（Free 号调它必 1005，不罚号）", configName, realm)
 		writeOpenAIError(w, http.StatusForbidden, "model_requires_subscription",
 			"model "+configName+" requires a paid Trae subscription; every account in this realm is a Free plan")
@@ -975,33 +980,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	setTraceModel()
 	peek.Model = configName
 
-	body = setModelInBody(body, configName, h.modelPickOnly(realm, configName))
-	// 会话归因：把（派生或显式）会话键写进上游 conversation_id，让上游 prompt 缓存
-	// 按同一桶命中。客户端已带则一律不动（它比我们猜得准）。
-	body = session.InjectSessionID(body, sessKey)
-	body = h.applyPrompt(body)
-	// 国际版：没开档位的模型走租户槽位（config_name=槽位 + model=具体模型）。
-	if route, ok := upstream.IntlSlotRoute(configName); ok && realm == auth.RealmIntl {
-		body = setSlotInBody(body, route)
-	}
-	// 出站通道跟着模型走：网页端那批（gemini-3.1-pro / minimax-m2.7 / kimi-k2.5 …）在
-	// solo_coder 通道，发在 Work 通道会被判 4001。
-	if fn := h.modelFunction(realm, configName); fn != "" {
-		body = setFunctionInBody(body, fn)
-	}
+	// 出站报文一律从**入站原始 body** 构造：换区时会用同一份 origBody 重建，
+	// 不在上一轮出站结果上叠加（槽位/通道/function 都是地区相关的）。
+	// 显式拷贝一份：即使某个改写函数复用了底层数组，也不会污染重建源。
+	origBody := append([]byte(nil), body...)
+	body, maxApplied := h.buildOutboundBody(origBody, outboundSpec{realm: realm, configName: configName, maxOn: maxOn}, sessKey)
 	// Max 上下文：两种开法等价——模型名后缀 __max（客户端原生写法，mapModel 会把后缀
 	// 剥掉，所以判定必须在剥之前用 bareModel）或请求体 max_context:true。
 	//
 	// 没有更大窗口的模型**如实忽略**并留日志，不报错也不硬发：上游表里 solo_work_lite
 	// 面有 12 个条目带 __max 名却与 dev 同窗口，发了等于没发，报错又会让客户端白挂。
 	if maxOn {
-		if v := h.modelMaxVariant(realm, configName); v != "" {
-			body = setModelNameInBody(body, v)
-			// Max 只在部分面上被声明（chat_v3 20/20 更大；solo_work_lite 0/12）。
-			// 面上换到哪儿由 max_function 配，默认 chat_v3。function 不是可调用性约束
-			// （本仓 2026-10-04 实测 4 模型 × 4 轴 16/16 全 200），只影响窗口声明。
-			body = setFunctionInBody(body, h.maxFunction())
-			log.Printf("[max] uid入站模型=%s 出站 model=%s function=%s", configName, v, h.maxFunction())
+		if maxApplied {
+			log.Printf("[max] uid入站模型=%s 出站 model=%s function=%s", configName, h.modelMaxVariant(realm, configName), h.maxFunction())
 		} else {
 			log.Printf("WARN: [max] %s 没有更大的 Max 窗口（上游表无 __max 或与 dev 同窗口），本请求按默认档发出", configName)
 		}
@@ -1020,59 +1011,129 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		bl = &blameLedger{}
 	}
 	defer h.discardBlames(bl, traceFrom(r))
-	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
-		// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
-		acct, release, acqErr := h.acquireAccount(r.Context(), tried, sessKey, realm, configName)
-		if acqErr != nil {
-			// 客户端已经走了：不写响应（写了也没人收），直接收口。
-			// 排队中取消是最常见的一条，绝不能把它记成「容量不足」去 429。
-			if errors.Is(acqErr, context.Canceled) || errors.Is(acqErr, context.DeadlineExceeded) {
-				return
+	// 出口序列（方案 E）：第一跳永远是入站地区；后面的跳必须有图 + 目录证据 +
+	// 客户端未显式指定出口。空图/开关关闭/显式出口时 hops 为空 —— 下面就是原来的
+	// 单区轮转，行为逐位不变。
+	pending := h.fallbackSnapshot()
+	fallbackAt := time.Now()
+	var hops []FallbackStep
+	if pending.Enabled() && !prefixed && !explicitByHeader {
+		hops = pending.Steps(realm, configName, false, fallbackAt)
+		if len(hops) > 0 {
+			log.Printf("[fallback] %s:%s 备选出口 %d 个（图v%d 目录v%d）",
+				realm, configName, len(hops), pending.Graph.Version(), pending.Catalog.Version())
+		}
+	}
+
+	type egressTarget struct{ realm, model string }
+	targets := make([]egressTarget, 0, 1+len(hops))
+	targets = append(targets, egressTarget{realm: realm, model: configName})
+	for _, st := range hops {
+		targets = append(targets, egressTarget{realm: st.Realm, model: st.Model})
+	}
+
+	for hi, tgt := range targets {
+		hopBody := body
+		hopPeek := peek
+		hopSess := sessKey
+		if hi > 0 {
+			// 总时限只挡「开始新的出口」，不硬砍正在跑的流。
+			if pending.Policy.TotalBudget > 0 && time.Since(fallbackAt) > pending.Policy.TotalBudget {
+				log.Printf("[fallback] 总时限 %v 用尽，停止后续出口", pending.Policy.TotalBudget)
+				break
 			}
-			if errors.Is(acqErr, pool.ErrNoHealthy) {
-				break // 没有可用号：结尾回 503（旧语义）
+			// 目标地区「订阅专享 + 无槽位旁路」必回 1005：跳过，别把另一个号也罚一遍。
+			// 这里只读内存目录，不查 pay_status（回退路径不联网）。
+			if h.fallbackBlockedByPlan(tgt.realm, tgt.model) {
+				log.Printf("[fallback] 跳过 %s:%s（目录标记订阅专享，且无槽位旁路）", tgt.realm, tgt.model)
+				continue
 			}
-			// 容量满（429）：没试到任何号，换号轮转也没意义，直接收口。
-			capacityErr = acqErr
-			break
+			// 换区必须从**原始请求**重建报文（不能用上一跳改写过的 body），
+			// 粘性键按出口分域：原地区的会话绑定不会被带到新地区。
+			hopSess = sessionKeyForExit(sessKey, tgt.realm)
+			hopBody, _ = h.buildOutboundBody(origBody,
+				outboundSpec{realm: tgt.realm, configName: tgt.model, maxOn: maxOn}, hopSess)
+			hopPeek.Model = tgt.model
+			if tr := traceFrom(r); tr != nil {
+				tr.Model = tgt.realm + ":" + shownModel
+			}
+			log.Printf("[fallback] 换区 %s:%s → %s:%s（第 %d 跳，目录v%d 图v%d）",
+				realm, configName, tgt.realm, tgt.model, hi, pending.Catalog.Version(), pending.Graph.Version())
 		}
-		if acct == nil {
-			break
-		}
-		tried[acct.UID] = true
-		if tr := traceFrom(r); tr != nil && tr.Account == "" {
-			tr.Account = accountLabel(acct.UID, acct.Nickname)
-		}
-		// defer 而不是顺序调用：attempt 内任何 panic（上游客户端、续写器）都会跳过顺序
-		// 调用，把这一号的在途名额永久漏掉；闭包让每个号各 defer 一次。
-		var done bool
-		var err error
-		func() {
-			defer release()
-			done, err = h.attempt(w, acct, body, peek, sessKey, traceFrom(r), shownModel, bl)
-		}()
-		if done {
-			return
-		}
-		if err != nil {
-			// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
-			// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
-			var ue *upstream.Error
-			if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
-				// 参数类错误只回原话，出站报文形状要留一行：上游说「param is invalid」
-				// 时，没有形状就只能猜是哪个字段（2026-11-04 astrbot 4001 实测）。
-				t := traceFrom(r)
-				tid := ""
-				if t != nil {
-					tid = t.ID
+		capacityErr = nil
+		noHealthy := false
+		var hopErr error
+		for i := 0; i < h.cfg.MaxRotate; i++ {
+			// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
+			// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
+			acct, release, acqErr := h.acquireAccount(r.Context(), tried, hopSess, tgt.realm, tgt.model)
+			if acqErr != nil {
+				// 客户端已经走了：不写响应（写了也没人收），直接收口。
+				// 排队中取消是最常见的一条，绝不能把它记成「容量不足」去 429。
+				if errors.Is(acqErr, context.Canceled) || errors.Is(acqErr, context.DeadlineExceeded) {
+					return
 				}
-				log.Printf("WARN: 上游请求级错误 rid=%s model=%s status=%d err=%s body=%s",
-					tid, shownModel, ue.Status, ue.Msg, bodyShape(body))
-				writeOpenAIError(w, ue.Status, "upstream_rejected", ue.Msg)
+				if errors.Is(acqErr, pool.ErrNoHealthy) {
+					noHealthy = true
+					break // 本区没有可用号 → 可以换区；没有下一跳就结尾回 503
+				}
+				// 容量满（429）：号都在忙，不是「本区没有」。没试到任何号，
+				// 换号轮转也没意义，且换区只会把另一个地区的并发额度一起打满。
+				capacityErr = acqErr
+				break
+			}
+			if acct == nil {
+				break
+			}
+			tried[acct.UID] = true
+			if tr := traceFrom(r); tr != nil && tr.Account == "" {
+				tr.Account = accountLabel(acct.UID, acct.Nickname)
+			}
+			// defer 而不是顺序调用：attempt 内任何 panic（上游客户端、续写器）都会跳过顺序
+			// 调用，把这一号的在途名额永久漏掉；闭包让每个号各 defer 一次。
+			var done bool
+			var err error
+			func() {
+				defer release()
+				done, err = h.attempt(w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl)
+			}()
+			if done {
+				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
+				// 无论成败都不能再换区——客户端已经看到一部分回答了。
 				return
 			}
-			lastErr = err
+			if err != nil {
+				// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
+				// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
+				var ue *upstream.Error
+				if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
+					// 参数类错误只回原话，出站报文形状要留一行：上游说「param is invalid」
+					// 时，没有形状就只能猜是哪个字段（2026-11-04 astrbot 4001 实测）。
+					t := traceFrom(r)
+					tid := ""
+					if t != nil {
+						tid = t.ID
+					}
+					log.Printf("WARN: 上游请求级错误 rid=%s model=%s status=%d err=%s body=%s",
+						tid, shownModel, ue.Status, ue.Msg, bodyShape(hopBody))
+					writeOpenAIError(w, ue.Status, "upstream_rejected", ue.Msg)
+					return
+				}
+				hopErr = err
+				lastErr = err
+			}
+		}
+		if hi+1 >= len(targets) {
+			break
+		}
+		// 换区只看「本区是否真的耗尽」：一个号都没拿到（ErrNoHealthy），或拿到号但全失败。
+		// 容量满不算耗尽；请求级错误（参数/模型不存在）换区也会被同一份请求再拒一次，
+		// 更不能跨区——这两种情况都停在原地区。
+		if capacityErr != nil || isRequestLevelError(hopErr) {
+			break
+		}
+		if !noHealthy && hopErr == nil {
+			break
 		}
 	}
 	// 上游明确说是「这个模型/通道不行」（4001 参数、4011 通道限流…，Kind()==ErrNone）时，

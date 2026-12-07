@@ -48,6 +48,15 @@
     "ttl": "30m",
     "gc_interval": "5m"
   },
+  "egress": {
+    "enabled": false,
+    "catalog_ttl": "1h",
+    "max_hops": 2,
+    "max_steps": 2,
+    "total_budget": "8s",
+    "edges": [],
+    "mappings": []
+  },
   "prompt": {
     "mode": "passthrough",
     "file": ""
