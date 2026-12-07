@@ -496,3 +496,28 @@ func TestCooldownPlanConcurrentWithApplyLimits(t *testing.T) {
 		t.Fatalf("硬冷却没落上: %+v ok=%v", st, ok)
 	}
 }
+
+// AcquireIfHealthyModel 是**会话粘性专用入口**，不走 pickLocked。
+// 它必须自己检查日上限，否则粘住的会话会无限命中同一个号，
+// 日上限形同虚设（2026-12-07 实测：上限 600 的池子出现 2485 次/天的号）。
+func TestAcquireIfHealthyModelRespectsDailyCap(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.ApplyLimits(Limits{DailyReqCap: 2, ExpiringSoon: 168 * time.Hour})
+
+	for i := 0; i < 2; i++ {
+		a, ok := p.AcquireIfHealthyModel("u1", "m")
+		if !ok || a == nil {
+			t.Fatalf("第 %d 次应能取到号", i+1)
+		}
+		p.Release("u1")
+	}
+	// 第 3 次：日计数已到 2，必须拒绝
+	if a, ok := p.AcquireIfHealthyModel("u1", "m"); ok || a != nil {
+		t.Fatalf("日上限已到，不该再放出账号（拿到 %v）", a)
+	}
+	// 反例：pickLocked 这条路本来就挡（对照组，防止上面是因为别的原因才失败）
+	if a := p.Pick(); a != nil {
+		t.Fatalf("选号路径也不该给出已到日上限的号")
+	}
+}

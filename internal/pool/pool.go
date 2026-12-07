@@ -528,6 +528,12 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
 		return nil, false
 	}
+	// 单号日上限同样要挡：这条是**会话粘性**专用入口，不走 pickLocked。
+	// 少这一条，粘住的会话会无限次命中同一个号，日上限对它形同虚设
+	// （2026-12-07 实测：上限 600 的池子里出现 2485 次/天的号，就是走的这条）。
+	if e.dailyCapped(now, p.lim.DailyReqCap) {
+		return nil, false
+	}
 	e.inFlight++
 	p.markPickedLocked(e)
 	return e.a, true
