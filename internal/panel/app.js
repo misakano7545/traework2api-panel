@@ -316,7 +316,9 @@ let lastOverview = null;
 // filterAccounts 只做筛选，不重排：列表顺序仍由服务端给（状态优先）。
 function filterAccounts(list) {
   let out = list;
-  if (accQuickFilter === 'checkin') out = out.filter(a => !a.disabled && (a.checkin_cooling || a.pending_checkin || untilMs(a.checkin_pending_until)));
+  if (accQuickFilter === 'checkin') out = out.filter(a => !a.disabled &&
+    (a.checkin_cooling || untilMs(a.pending_checkin) || untilMs(a.checkin_pending_until) ||
+      untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until)));
   else if (accQuickFilter === 'disabled') out = out.filter(a => a.disabled);
   else if (accQuickFilter === 'cooling') out = out.filter(a => !a.disabled && a.cooling);
   if (!accGroupFilter) return out;
@@ -326,11 +328,23 @@ function filterAccounts(list) {
   return out.filter(keep);
 }
 
-// untilMs 把一个 RFC3339 时刻转成「仍在未来」的毫秒时间戳；空/过期一律 0。
+// untilMs 返回「距离目标时刻还有多少毫秒」；空/过期一律 0。
+// 注意返回的是**剩余量**而不是绝对时间戳：调用方拿它直接除 60000 就是分钟数。
 function untilMs(t) {
   if (!t) return 0;
-  const ms = new Date(t).getTime();
-  return ms > Date.now() ? ms : 0;
+  const ms = new Date(t).getTime() - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
+// untilText 把剩余时间写成「3h12m / 47m / 2m」。只用于确实存在的未来时刻；
+// 字段缺失/已到点返回空串（调用方据此不显示，绝不造假）。
+function untilText(t) {
+  const ms = untilMs(t);
+  if (!ms) return '';
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins < 60) return mins + 'm';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h + 'h' + (m ? String(m).padStart(2, '0') + 'm' : '');
 }
 
 // 选号管线是否开启（overview.pipeline_enabled）：关闭时人工权重配了也不参与选号，
@@ -370,8 +384,20 @@ function renderAccounts(raw) {
     else st.push(tag('ok', '可用'));
     if (a.paused && !a.disabled) st.push(tag('mute', '签到照常'));
     // 签到域冷却与网关冷却分开显示：签到接口拥塞不影响对话选号，反之亦然。
+    // 双冷却（2026-12-07）后有三个精确到点的字段：overview 有哪个就显示哪个的
+    // 倒计时（剩余 3h12m）；没有字段的旧后端只保留原 tag，不编造时间。
+    const claimLeft = untilText(a.checkin_claim_until);
+    const statusLeft = untilText(a.checkin_status_until);
+    const pendingLeft = untilText(a.checkin_pending_until) || untilText(a.pending_checkin);
     if (!a.disabled && a.checkin_cooling) {
-      st.push(tag('warn', '签到冷却', a.checkin_reason || '签到失败，已暂停自动签到'));
+      st.push(tag('warn', '签到冷却' + (claimLeft ? ' · 剩余 ' + claimLeft : ''),
+        a.checkin_reason || '签到失败，已暂停自动签到'));
+    }
+    if (!a.disabled && pendingLeft) {
+      st.push(tag('warn', '待复核 · 剩余 ' + pendingLeft, '签到已回执，等 status 复核翻转'));
+    }
+    if (!a.disabled && statusLeft) {
+      st.push(tag('mute', '复核冷却 · 剩余 ' + statusLeft, 'status 域冷却，claim 不受影响'));
     }
     // 今日签到状态：只读查询过一次才显示（按需拉取，不点就没标记，也没额外上游请求）。
     const cs = checkinState[String(a.uid)];
@@ -564,17 +590,24 @@ function renderAlertBar(d) {
   if (checkinPending > 0) chips.push(alertChip('warn', checkinPending + ' 个号签到待处理', 'filter-checkin', '签到冷却或等待复核翻转；不影响对话选号'));
   const pr = d.pressure || null;
   if (pr && Number(pr.queue_len || 0) > 0) {
-    chips.push(alertChip('warn', '排队 ' + pr.queue_len + (pr.queue_cap ? ' / ' + pr.queue_cap : '') + ' 人',
-      'pressure', '有请求在等号：容量已打满，看压力明细判断要不要加号'));
+    const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
+    const full = qc > 0 && ql >= qc;
+    chips.push(alertChip('warn', '排队 ' + ql + ' 人' + (full ? ' / 队列满' : ''),
+      'pressure', '有请求在等号：容量已打满' + (qc > 0 ? '（队列上限 ' + qc + '）' : '') +
+      '，看压力明细判断要不要加号'));
   }
   const eg = d.egress || null;
+  // 只在真有问题时提示；「拉取时间 + 来源 + 版本」放 tooltip，正文不占地方。
+  const egVer = eg ? (eg.catalog_version || eg.graph_version || '') : '';
   if (eg && eg.catalog_state === 'stale') {
-    chips.push(alertChip('warn', '出口目录过期', 'egress',
-      '出口回退目录快照已过期' + (eg.catalog_fetched_at ? '（拉取于 ' + eg.catalog_fetched_at + '）' : '') +
-      (eg.catalog_source ? ' · 来源 ' + eg.catalog_source : '') + '。仍按旧目录兜底。'));
+    chips.push(alertChip('warn', '出口目录过期', '',
+      '出口回退目录快照已过期。来源 ' + (eg.catalog_source || '—') +
+      ' · 拉取于 ' + (eg.catalog_fetched_at || '—') +
+      ' · 版本 ' + (egVer || '—') + '。仍按旧目录兜底。'));
   } else if (eg && eg.enabled && Number(eg.edges || 0) === 0) {
-    chips.push(alertChip('warn', '出口目录无可用边', 'egress',
-      '目录已加载但没有任何可回退的出口边' + (eg.catalog_source ? ' · 来源 ' + eg.catalog_source : '')));
+    chips.push(alertChip('warn', '出口目录无可用边', '',
+      '目录已加载但没有任何可回退的出口边。来源 ' + (eg.catalog_source || '—') +
+      ' · 拉取于 ' + (eg.catalog_fetched_at || '—') + ' · 版本 ' + (egVer || '—')));
   }
   const cooling = list.filter(a => !a.disabled && a.cooling).length;
   if (cooling > 0) chips.push(alertChip('mute', cooling + ' 个号冷却中', 'filter-cooling', '临时熔断，等窗口结束自动恢复'));
@@ -600,7 +633,6 @@ function onAlertBarClick(ev) {
   const act = c.dataset.act;
   if (!act) return;
   if (act === 'pressure') { if (typeof togglePressure === 'function') togglePressure(true); return; }
-  if (act === 'egress') { const m = $('egressMini'); if (m) m.scrollIntoView({ block: 'nearest' }); return; }
   accQuickFilter = act === 'filter-disabled' ? 'disabled'
     : act === 'filter-checkin' ? 'checkin'
     : act === 'filter-cooling' ? 'cooling' : '';
@@ -628,9 +660,8 @@ function renderFairness(f) {
   const topPct = Number(f.top_share || 0) * 100;
   const bad = gini > 0.5 || topPct > 30;
   card.className = 'mini' + (bad ? ' warn' : '');
-  card.innerHTML = '<span>Gini <b>' + gini.toFixed(2) + '</b></span>' +
-    '<span>峰均 <b>' + peak.toFixed(2) + 'x</b></span>' +
-    '<span>Top1 <b>' + topPct.toFixed(1) + '%</b></span>' +
+  card.innerHTML = 'Gini <b>' + gini.toFixed(2) + '</b> · 峰均 <b>' + peak.toFixed(2) + 'x</b>' +
+    ' · Top1 <b>' + topPct.toFixed(1) + '%</b>' +
     (bad ? '<span>· 分布偏斜</span>' : '');
   card.title = 'Gini 越小越均匀（0=完全平均）；峰均比=最忙号是平均的几倍；Top1=最忙号吃的份额。'
     + ' 当前基于 ' + f.accounts + ' 个号、共 ' + f.total + ' 次请求。'
@@ -650,6 +681,10 @@ function renderPressure(pr) {
     row.hidden = true;
     btn.hidden = true;
     det.hidden = true;
+    // 后端字段消失时把展开态一起复位：否则下次出现会「自动弹开」，
+    // 用户没点过却多出一块明细。
+    pressureOpen = false;
+    btn.setAttribute('aria-expanded', 'false');
     return;
   }
   row.hidden = false;
@@ -1166,7 +1201,7 @@ function renderRequestTable() {
     tb.innerHTML = '<tr><td colspan="11" class="empty">' +
       '<div class="big" style="color:var(--bad)">读取失败：' + esc(reqError) + '</div>' +
       '<button class="xs" id="btnReqRetry">重试</button></td></tr>';
-    const rb = $('btnReqRetry');
+    const rb = tb.querySelector('#btnReqRetry');
     if (rb) rb.onclick = loadLogs;
     $('reqCount').textContent = '读取失败';
     $('reqCount').className = 'note src-off';

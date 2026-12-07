@@ -218,6 +218,9 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
   transition: border-color .12s, background .12s;
 }
 .alert-chip:hover { border-color: currentColor; }
+/* 没有 data-act 的 chip 只承载 tooltip（如出口目录），不做成可点的样子。 */
+.alert-chip:not([data-act]) { cursor: default; }
+.alert-chip:not([data-act]):hover { border-color: var(--line); }
 .alert-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .alert-chip.bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
 .alert-chip.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
