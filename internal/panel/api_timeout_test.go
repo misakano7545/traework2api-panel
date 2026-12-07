@@ -28,6 +28,29 @@ func apiFuncText(t *testing.T) string {
 	return src[i : i+j+3]
 }
 
+// timeoutBlock 抠出「API_TIMEOUT_MS 常量 + longRunBudgetMs + apiTimeoutFor」整段，
+// 并把快端点预算替换成测试用的毫秒值（app.js 里是 15000）。
+// 所有 node 驱动的 api() 用例都需要这段，否则 api() 里的 apiTimeoutFor 未定义。
+func timeoutBlock(t *testing.T, fastBudget string) string {
+	t.Helper()
+	raw, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	start := strings.Index(src, "const API_TIMEOUT_MS")
+	fi := strings.Index(src, "function apiTimeoutFor(")
+	if start < 0 || fi < 0 {
+		t.Fatal("app.js 里找不到超时分级的常量/函数")
+	}
+	j := strings.Index(src[fi:], "\n}\n")
+	if j < 0 {
+		t.Fatal("apiTimeoutFor 的收尾大括号没找到")
+	}
+	block := src[start : fi+j+3]
+	return strings.Replace(block, "const API_TIMEOUT_MS = 15000;", "const API_TIMEOUT_MS = "+fastBudget+";", 1)
+}
+
 // runAPIDriver 在 node 里跑一段以 api() 为主体的断言脚本。
 // prelude 里通常先替换 fetch，再调用 api()。
 func runAPIDriver(t *testing.T, prelude, body string) {
@@ -38,19 +61,95 @@ func runAPIDriver(t *testing.T, prelude, body string) {
 	}
 	driver := `
 const assert = require('assert');
-const API_TIMEOUT_MS = 40;          // 测试缩时；app.js 里是 15000
+let accRaw = [];
 const storedKey = () => '';
 const openKey = () => {};
 const abortErr = () => new DOMException('aborted', 'AbortError');
-` + prelude + "\n" + apiFuncText(t) + "\n" + body
+` + timeoutBlock(t, "40") + "\n" + prelude + "\n" + apiFuncText(t) + "\n" + body
 	out, err := exec.Command(node, "-e", driver).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node 断言失败: %v\n%s", err, out)
 	}
 }
 
-// TestAPIRequestTimeout 钉住 P1 的根因：没有超时，一个永不 settle 的 fetch
-// 会把 ovBusy/usBusy 永久占住，轮询静默停摆且不报错。
+// TestAPITimeoutTiers 钉住「超时分级」：快端点仍 15s 自愈，长跑批量端点按池大小
+// 给足预算。用缩时注入验证机制本身，不真的等两分钟。
+func TestAPITimeoutTiers(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("无 node，跳过超时分級断言")
+	}
+	block := timeoutBlock(t, "40")
+	driver := `
+const assert = require('assert');
+let accRaw = [];
+` + block + `
+const abortErr = () => new DOMException('aborted', 'AbortError');
+// —— 口径断言：只有 4 条长跑 POST 放宽，其余（含带 query 的 GET）保持快预算 ——
+assert.strictEqual(apiTimeoutFor('overview'), 40);
+assert.strictEqual(apiTimeoutFor('checkin'), 120000);
+assert.strictEqual(apiTimeoutFor('balance'), 120000);
+assert.strictEqual(apiTimeoutFor('keepalive'), 120000);
+assert.strictEqual(apiTimeoutFor('accounts/rotate-device-all'), 120000);
+assert.strictEqual(apiTimeoutFor('checkin?x=1'), 120000);
+assert.strictEqual(apiTimeoutFor('usage?hours=72'), 40);
+accRaw = new Array(18).fill({});
+assert.strictEqual(apiTimeoutFor('checkin'), 138000, '18 号应给 30s+18*6s');
+accRaw = new Array(1000).fill({});
+assert.strictEqual(apiTimeoutFor('balance'), 1800000, '上限 30min');
+console.log('budget ok');
+`
+	out, err := exec.Command(node, "-e", driver).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node 预算断言失败: %v\n%s", err, out)
+	}
+
+	// —— 行为断言：长端点跨过快预算仍不被中止；快端点照常 40ms 超时 ——
+	body := `
+(async () => {
+  // 1) 快端点：40ms 内必须超时。
+  let fastErr = null;
+  try { await api('overview'); } catch (e) { fastErr = e; }
+  assert.ok(fastErr && /超时/.test(fastErr.message), '快端点必须超时: ' + (fastErr && fastErr.message));
+
+  // 2) 长跑端点：120ms 时仍在途（远超快预算），250ms 才超时。
+  let longErr = null, settled = false;
+  const p = api('checkin', { method: 'POST', body: '{}' }).catch(e => { longErr = e; });
+  await new Promise(r => setTimeout(r, 120));
+  assert.strictEqual(longErr, null, '长跑端点不该在快预算内被中止');
+  await p;
+  assert.ok(longErr && /超时/.test(longErr.message), '长跑端点最终也应有超时兜底');
+  assert.ok(/1 秒/.test(longErr.message), '超时文案应报告实际预算: ' + longErr.message);
+
+  // 3) 长跑端点正常返回：不被任何计时器误伤。
+  fetch = async () => ({ status: 200, ok: true, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+  const d = await api('checkin', { method: 'POST', body: '{}' });
+  assert.strictEqual(d.ok, true);
+  console.log('behavior ok, calls=' + calls);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	// 复用 api() 本体 + 上面的 block（含预算函数）。
+	full := `
+const assert = require('assert');
+let accRaw = [];
+const storedKey = () => '';
+const openKey = () => {};
+` + block + `
+` + apiFuncText(t) + `
+// 快预算 40ms 由上面的 block 定义；长跑预算缩到 250ms，避免等两分钟。
+longRunBudgetMs = () => 250;
+let calls = 0;
+fetch = (url, opts) => new Promise((resolve, reject) => {
+  calls++;
+  opts.signal.addEventListener('abort', () => reject(abortErr()));
+});
+const abortErr = () => new DOMException('aborted', 'AbortError');
+` + body
+	out, err = exec.Command(node, "-e", full).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node 行为断言失败: %v\n%s", err, out)
+	}
+}
 func TestAPIRequestTimeout(t *testing.T) {
 	prelude := `
 let calls = 0;

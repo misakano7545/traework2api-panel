@@ -72,6 +72,31 @@ addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 // 15s > 轮询间隔(5s)，但小于「运维以为卡死」的阈值；超时按错误抛出，
 // 由 loadOverview/loadUsage 的 catch 走 markStale，横幅能覆盖「挂起」而不是只覆盖 HTTP 5xx。
 const API_TIMEOUT_MS = 15000;
+
+// ── 超时分级（长跑批量端点）──────────────────────────────────────
+// checkin / balance / keepalive / rotate-device-all 在服务端都是**同步串行循环**
+// （签到每号 3s gap + 0~3s jitter，18 个号就是 51~102s）。统一 15s 会让面板在
+// 服务端仍在正常干活时报「失败」：用户再点一次还会被 checkinRunLock 挡回，
+// 看起来像「点了没反应」。所以这几条按池大小估预算，其余端点（含全部轮询 GET）
+// 保持 15s——A1 的挂起自愈不受影响。
+const LONG_RUN_PATHS = ['checkin', 'balance', 'keepalive', 'accounts/rotate-device-all'];
+const LONG_RUN_PER_ACCOUNT_MS = 6000;   // 每号上限：3s gap + 3s jitter
+const LONG_RUN_BASE_MS = 30000;         // 网络/上游慢响应的余量
+const LONG_RUN_MIN_MS = 120000;         // 空池也要留够一次真实批量
+const LONG_RUN_MAX_MS = 30 * 60000;
+
+// longRunBudgetMs 按账号数估长跑预算；账号数未知（还没拉到 overview）按 0 算，
+// 落到 MIN，宁可多等也不要假失败。
+function longRunBudgetMs(n) {
+  const per = Math.max(0, Number(n) || 0) * LONG_RUN_PER_ACCOUNT_MS;
+  return Math.min(LONG_RUN_MAX_MS, Math.max(LONG_RUN_MIN_MS, LONG_RUN_BASE_MS + per));
+}
+
+// apiTimeoutFor 单点决定本次请求的超时。快端点恒为 API_TIMEOUT_MS。
+function apiTimeoutFor(path) {
+  const p = String(path || '').split('?')[0];
+  return LONG_RUN_PATHS.indexOf(p) >= 0 ? longRunBudgetMs(accRaw.length) : API_TIMEOUT_MS;
+}
 // 响应形状闸（独立于 api() 的传输层修法）：后端/代理给出 200 但内容不是
 // 我们认识的形状时，调用方必须按失败处理，不能把「读不到」当成「就是空的」。
 // 单独成函数是为了能被 node 单测直接钉住，以后换传输层也不会失守。
@@ -85,9 +110,11 @@ async function api(path, opts = {}) {
   if (opts.body) h['Content-Type'] = 'application/json';
   // 计时器覆盖「等响应头 + 读 body」全程：只包 fetch 的话，响应头到了但 body
   // 停在半路仍会挂死，finally 里清掉计时器就再也无人中止。
+  // 预算按端点分级：长跑批量给足，快端点仍 15s（A1 的挂起自愈不受影响）。
+  const budget = apiTimeoutFor(path);
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
-  const timeoutErr = () => new Error('请求超时（' + Math.round(API_TIMEOUT_MS / 1000) + ' 秒无响应）');
+  const timer = setTimeout(() => ctrl.abort(), budget);
+  const timeoutErr = () => new Error('请求超时（' + Math.max(1, Math.round(budget / 1000)) + ' 秒无响应）');
   try {
     let r;
     try {
@@ -2417,34 +2444,62 @@ function checkinMsg(rs, accounts) {
   return msg;
 }
 
+// 长跑批量操作：进入即禁用按钮并每秒更新「签到中… 12s」。
+// 用户看不到进度条时至少能看到“在动”，也不会再点第二次（disabled 后点击不触发；
+// 即使触发了，下面还会返回 null 兜底）。返回 {value, elapsed} 供 toast 摘要。
+async function withBusy(btn, label, fn) {
+  if (btn && btn.disabled) return null;      // 防重复点击的第一道闸
+  const orig = btn ? btn.textContent : '';
+  const t0 = Date.now();
+  let timer = null;
+  if (btn) {
+    btn.disabled = true;
+    const tick = () => { btn.textContent = label + '… ' + Math.round((Date.now() - t0) / 1000) + 's'; };
+    tick();
+    timer = setInterval(tick, 1000);
+  }
+  try {
+    return { value: await fn(), elapsed: Date.now() - t0 };
+  } finally {
+    if (timer) clearInterval(timer);
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 1000)) + 's）'; }
+
   $('btnCheckinAll').onclick = async () => {
     try {
-      const d = await api('checkin', { method: 'POST', body: '{}' });
-      toast(checkinMsg(d.checkin || [], d.accounts || []), 'ok');
+      const r = await withBusy($('btnCheckinAll'), '签到中', () => api('checkin', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      toast(checkinMsg(r.value.checkin || [], r.value.accounts || []) + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnBalanceAll').onclick = async () => {
     try {
-      const d = await api('balance', { method: 'POST', body: '{}' });
-      if (d.failed) toast('刷新完成，' + d.failed + ' 个账号失败', 'err');
-      else toast('积分已刷新', 'ok');
+      const r = await withBusy($('btnBalanceAll'), '刷新积分', () => api('balance', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      if (r.value.failed) toast('刷新完成，' + r.value.failed + ' 个账号失败' + elapsedNote(r.elapsed), 'err');
+      else toast('积分已刷新' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnKeepalive').onclick = async () => {
     try {
-      await api('keepalive', { method: 'POST', body: '{}' });
-      toast('token 已刷新（保活）', 'ok');
+      const r = await withBusy($('btnKeepalive'), '保活中', () => api('keepalive', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      toast('token 已刷新（保活）' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnRotateDeviceAll').onclick = async () => {
     if (!confirm('给全部账号换一套设备指纹？签到/积分身份会变成全新的（服务端按设备重新计数）。')) return;
     try {
-      const d = await api('accounts/rotate-device-all', { method: 'POST', body: '{}' });
-      if (d.rotated_failed) toast('已换指纹，' + d.rotated_failed + ' 个失败（看运行日志）', 'err');
-      else toast('已全部换指纹', 'ok');
+      const r = await withBusy($('btnRotateDeviceAll'), '换指纹中', () => api('accounts/rotate-device-all', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      if (r.value.rotated_failed) toast('已换指纹，' + r.value.rotated_failed + ' 个失败（看运行日志）' + elapsedNote(r.elapsed), 'err');
+      else toast('已全部换指纹' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
