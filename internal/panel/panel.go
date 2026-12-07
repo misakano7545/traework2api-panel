@@ -865,6 +865,13 @@ func parseWeightPatch(raw []byte) (float64, error) {
 			return 0, fmt.Errorf("不认识的字段 %q（只认 weight）", k)
 		}
 	}
+	// json.Number 的坑：Unmarshal 到 json.Number **也接受 JSON 字符串**（"5" 会被
+	// 原样塞进 Number 再 Float64 成功），于是「非法值 400」的口径被绕过。先按 token
+	// 形状判：必须以数字或负号开头、且不是字符串/布尔/null。
+	tok := bytes.TrimSpace(rawW)
+	if len(tok) == 0 || (tok[0] != '-' && (tok[0] < '0' || tok[0] > '9')) {
+		return 0, fmt.Errorf("weight 必须是 JSON 数字（不接受字符串 %s）", tok)
+	}
 	var num json.Number
 	if err := json.Unmarshal(rawW, &num); err != nil {
 		return 0, fmt.Errorf("weight 必须是数字")

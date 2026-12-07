@@ -319,7 +319,24 @@ function filterAccounts(list) {
 // 所以整块控件都不渲染，避免「配了却没生效」的误解。
 let pipelineOn = false;
 
+// 正在编辑的权重输入框（方案 C 的人工权重）。
+//
+// 为什么需要：账号表每 5s 由轮询整体重渲染 tbody，输入框会被移除——浏览器在移除
+// 聚焦元素时会派发 change，于是「想输 30、刚敲了 3」会在 5s 后被当成 weight=3
+// 静默落库，而且焦点一起丢。这里把「用户正在编辑」这件事显式记下来：
+//   - 有编辑中的输入时，本轮 overview 只更新数据、不重渲染这张表（输入框与焦点保留）；
+//   - 轮询/重建引起的 change 一律不提交（只有用户自己 blur/Enter 才算数）。
+let wgtEditing = null;   // { uid: string }；非 nil = 本轮轮询跳过 tbody 重绘
+
+// wgtIsEditing 当前是否有权重输入正在被编辑（轮询据此跳过重渲染）。
+function wgtIsEditing() { return !!wgtEditing; }
+
 function renderAccounts(raw) {
+  // 用户正在编辑人工权重：**本轮不重建 tbody**。重建会把输入框从 DOM 里摘掉——
+  // 浏览器对「被移除的聚焦控件」会补发 change，半截值（想输 30 时的 3）就会被当成
+  // 最终值提交，焦点也一起丢。轮询 5s 一次，所以这不是小概率。
+  // 跳过渲染只影响这一张表；顶部统计/到期卡仍按最新数据更新，下一轮（失焦后）再对齐。
+  if (wgtIsEditing()) return;
   const list = filterAccounts(raw);
   const tb = $('accBody');
   if (!list.length) {
@@ -2092,11 +2109,37 @@ function checkinMsg(rs, accounts) {
     } catch (e) { toast(e.message, 'err'); }
     finally { b.disabled = false; loadOverview(true); }
   };
+  // 人工权重的编辑状态：focusin/focusout 记「谁在编辑」。轮询重建据此跳过整表重绘，
+  // 既保住输入框和焦点，也从源头避免「移除控件 → 补发 change → 半截值落库」。
+  $('accBody').addEventListener('focusin', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    wgtEditing = { uid: inp.dataset.u };
+  });
+  $('accBody').addEventListener('focusout', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // change 在 focusout 之前派发（同一轮 blur），这里只是清标记；真正的提交/忽略
+    // 由 change 处理器里的 isConnected 判据决定。
+    wgtEditing = null;
+  });
+  // 回车 = 显式提交，与失焦走同一条路径（change 事件）。
+  $('accBody').addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter') return;
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    ev.preventDefault();
+    inp.blur();
+  });
   // 人工权重的「失焦保存」：委托在 tbody 上（行是每轮 overview 重建的，绑到行上会丢）。
   // 只有值真的变了才发请求，避免每点一次表格就刷一轮 POST。
   $('accBody').addEventListener('change', async ev => {
     const inp = ev.target.closest('input.wgt-inp');
     if (!inp) return;
+    // 轮询/重建把输入框摘掉时，浏览器可能对已移除的控件补发 change——那不是用户
+    // 失焦，绝不能拿半截值落库。只接受仍在 DOM 里的输入框的 change（= 用户自己
+    // blur/Enter 造成的）。
+    if (!inp.isConnected) return;
     const u = inp.dataset.u;
     const raw = (inp.value || '').trim();
     const v = raw === '' ? 0 : Number(raw);

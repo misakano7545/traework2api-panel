@@ -51,6 +51,11 @@ func TestAccountWeightEndpoint(t *testing.T) {
 		for _, body := range []string{
 			`{"weight":-1}`, `{"weight":"abc"}`, `{"weight":{}}`, `{}`, `[]`,
 			`{"weight":1e999}`, // 溢出成 +Inf
+			// JSON 字符串数字：json.Number 会把它当数字收下（"5" → 5），
+			// 与「只收 JSON number」的口径不符，必须 400。
+			`{"weight":"5"}`, `{"weight":"2.5"}`, `{"weight":" 5"}`,
+			// 布尔 / null 也不是数字，不能靠零值静默通过。
+			`{"weight":true}`, `{"weight":false}`, `{"weight":null}`,
 		} {
 			rec := doOps(t, p, http.MethodPost, "/panel/api/accounts/u1/weight", body)
 			if rec.Code != http.StatusBadRequest {
