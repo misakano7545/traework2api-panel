@@ -638,6 +638,52 @@ function renderFairness(f) {
   row.hidden = false;
 }
 
+// ── 并发压力（任务 D）────────────────────────────────────────────
+// overview.pressure = {global_in_flight,global_max,queue_len,queue_cap,models:[...]}。
+// 老后端没有这个字段 → 整块隐藏，不占位。明细放展开区，默认收起。
+let pressureOpen = false;
+
+function renderPressure(pr) {
+  const row = $('pressureRow'), btn = $('pressureCard'), det = $('pressureDetail');
+  if (!row || !btn || !det) return;
+  if (!pr) {
+    row.hidden = true;
+    btn.hidden = true;
+    det.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  btn.hidden = false;
+  const gf = Number(pr.global_in_flight || 0), gm = Number(pr.global_max || 0);
+  const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
+  btn.innerHTML = '在途 <b>' + gf + '</b>/' + (gm > 0 ? gm : '不限') +
+    ' · 排队 <b>' + ql + '</b>' + (qc > 0 ? '/' + qc : '');
+  // 只有真的有请求在等才标黄：在途接近上限是正常吞吐，排队才是「已经慢了」。
+  btn.classList.toggle('warn', ql > 0);
+  btn.title = '全池在途 ' + gf + ' / 上限 ' + (gm > 0 ? gm : '不限') +
+    '；排队 ' + ql + ' / 上限 ' + (qc > 0 ? qc : '关闭') + '。点击展开分模型明细。';
+
+  const models = Array.isArray(pr.models) ? pr.models : [];
+  const body = models.length
+    ? models.map(m => '<tr><td>' + esc(m.model || '—') + '</td>' +
+      '<td>' + Number(m.in_flight || 0) + '</td>' +
+      '<td>' + (Number(m.max || 0) > 0 ? Number(m.max) : '不限') + '</td>' +
+      '<td>' + Number(m.waiting || 0) + '</td></tr>').join('')
+    : '<tr><td colspan="4" class="empty">当前没有在途或排队的模型</td></tr>';
+  det.innerHTML = '<table><thead><tr><th>模型</th><th>在途（全池）</th>' +
+    '<th>单号上限</th><th>等待</th></tr></thead><tbody>' + body + '</tbody></table>';
+  det.hidden = !pressureOpen;
+}
+
+function togglePressure(forceOpen) {
+  const det = $('pressureDetail'), btn = $('pressureCard');
+  if (!det || !btn) return;
+  pressureOpen = typeof forceOpen === 'boolean' ? forceOpen : !pressureOpen;
+  det.hidden = !pressureOpen;
+  btn.setAttribute('aria-expanded', String(pressureOpen));
+  if (pressureOpen) det.scrollIntoView({ block: 'nearest' });
+}
+
 async function loadOverview(quiet) {
   if (quiet && ovBusy) return;           // 轮询去重：上一次还没回来就不再压一条
   const seq = ++ovSeq;
@@ -699,6 +745,7 @@ async function loadOverview(quiet) {
     lastOverview = d;
     renderAlertBar(d);
     renderFairness(d.fairness);
+    renderPressure(d.pressure);
     pipelineOn = !!d.pipeline_enabled;
     accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
     const gsel = $('accGroup');
@@ -2281,6 +2328,8 @@ function checkinMsg(rs, accounts) {
   if (aq) aq.addEventListener('click', ev => {
     if (ev.target.closest('[data-clear]')) clearQuickFilter();
   });
+  const pc = $('pressureCard');
+  if (pc) pc.addEventListener('click', () => togglePressure());
   }
   // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
   const profVeil = $('profVeil');

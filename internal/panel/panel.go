@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -249,13 +250,72 @@ type accountRow struct {
 	// 方案 C 选号管线摘要（manual 表，管线关闭时全零 → omitempty 让旧接口形状不变）。
 	// manual_weight=配置的人工权重；window_count=60s 份额窗计数；
 	// under_service=(计数+1)/EMA（越小越欠服务）；ema=平滑权重。
+	// 这三个字段**不能 omitempty**：0 是有效且最该被看见的值（欠服务度 0 =
+	// 最该优先派活的号；window_count 0 = 本窗口没被选中）。旧标签会把 0 省略，
+	// 前端再判 != null 也拿不到，A4 的「0 显示成 0.000」就永远修不好。
 	ManualWeight float64 `json:"manual_weight,omitempty"`
-	WindowCount  int     `json:"window_count,omitempty"`
-	UnderService float64 `json:"under_service,omitempty"`
-	EMA          float64 `json:"ema,omitempty"`
+	WindowCount  int     `json:"window_count"`
+	UnderService float64 `json:"under_service"`
+	EMA          float64 `json:"ema"`
 }
 
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) { p.writeOverview(w, nil) }
+
+// pressureRow 分模型的并发压力（只读快照）。
+type pressureRow struct {
+	Model    string `json:"model"`
+	InFlight int    `json:"in_flight"`
+	Max      int    `json:"max"`
+	Waiting  int    `json:"waiting"`
+}
+
+// pressure 组装 overview.pressure。
+//
+// 三个数字回答的是「现在能不能接单、要不要加号」：全池在途 vs 全池上限、
+// 排队人数 vs 队列上限；models 给出「哪个模型压住了」。全部读池已有的只读
+// 方法（TotalInFlight/InFlightByModel/WaitersByModel），不新增任何池状态；
+// 上限每次现取 Limits()，面板热改后下一轮轮询即反映。
+//
+// models 只列有在途或有等待的模型，按在途降序，最多 8 项——面板是给人看的，
+// 把几十个 0/0 的模型铺上去只会淹没真正有压力的那两三个。
+func (p *Panel) pressure() map[string]any {
+	lim := p.cfg.Pool.Limits()
+	inFlight := p.cfg.Pool.InFlightByModel()
+	waiting := p.cfg.Pool.WaitersByModel()
+
+	rows := make([]pressureRow, 0, len(inFlight)+len(waiting))
+	seen := make(map[string]bool, len(inFlight)+len(waiting))
+	for m, n := range inFlight {
+		if n <= 0 && waiting[m] <= 0 {
+			continue
+		}
+		seen[m] = true
+		rows = append(rows, pressureRow{Model: m, InFlight: n, Max: lim.ModelMaxInFlight, Waiting: waiting[m]})
+	}
+	for m, w := range waiting {
+		if seen[m] || w <= 0 {
+			continue
+		}
+		rows = append(rows, pressureRow{Model: m, InFlight: inFlight[m], Max: lim.ModelMaxInFlight, Waiting: w})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].InFlight != rows[j].InFlight {
+			return rows[i].InFlight > rows[j].InFlight
+		}
+		return rows[i].Waiting > rows[j].Waiting
+	})
+	if len(rows) > 8 {
+		rows = rows[:8]
+	}
+
+	return map[string]any{
+		"global_in_flight": p.cfg.Pool.TotalInFlight(),
+		"global_max":       lim.GlobalMaxInFlight,
+		"queue_len":        p.cfg.Pool.Waiters(),
+		"queue_cap":        lim.QueueCap,
+		"models":           rows,
+	}
+}
 
 // writeOverview 面板首屏 JSON。extra 让动作类端点（签到）把「本次发生了什么」搭车带回：
 // 前端一次请求就拿到账号状态 + 结果，不必再猜本次拿了多少分。
@@ -350,6 +410,10 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 		// 选号管线是否开启：前端据此决定要不要显示「人工权重」输入框
 		// （管线关闭时权重配了也不参与选号，显示会误导）。
 		"pipeline_enabled": p.cfg.Pool.Limits().SelectionPipeline,
+		// 并发压力（D）：全池在途/上限、排队人数/上限、分模型明细。全部读池的
+		// 只读快照方法，不新增池状态；global_max/queue_cap 每次现取 Limits，
+		// 面板热改后下一轮轮询立即反映（不用重启）。
+		"pressure": p.pressure(),
 	}
 	for k, v := range hostInfo {
 		body[k] = v

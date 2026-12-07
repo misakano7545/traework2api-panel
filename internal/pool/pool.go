@@ -1565,6 +1565,36 @@ func (p *Pool) TotalInFlight() int {
 	return p.total
 }
 
+// InFlightByModel 全池按上游模型聚合的在途数（面板压力条用）。
+// 只读快照：遍历各账号已有的 modelInFlight，不新增任何池状态。
+// 没有模型维度的占用（显式取号/健康检查）落不到这里，符合「按模型看并发」的口径。
+func (p *Pool) InFlightByModel() map[string]int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make(map[string]int, len(p.byUID))
+	for _, e := range p.byUID {
+		for model, n := range e.modelInFlight {
+			if n > 0 {
+				out[model] += n
+			}
+		}
+	}
+	return out
+}
+
+// WaitersByModel 按模型聚合的排队人数（面板压力条用）。
+// 两种排队模式都维护 waitModel（seq → 目标模型），所以不分道时也能拆出
+// 「谁在等」；dequeue 会同步删除，不会读到已撤队的幽灵等待者。
+func (p *Pool) WaitersByModel() map[string]int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make(map[string]int, len(p.waitModel))
+	for _, model := range p.waitModel {
+		out[model]++
+	}
+	return out
+}
+
 // ReleaseLease 释放一次租约（幂等）。租约引用的账号被剔除后仍是安全的 no-op：
 // 它的在途计数已在 detachLocked 时从 p.total 结清，不会再减穿全局计数。
 func (p *Pool) ReleaseLease(l *Lease) {
