@@ -54,6 +54,8 @@ func limitsOf(c *Config) pool.Limits {
 		// 并发闸（0 = 关闭，负值在 normalize 已拦）。
 		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
+		QueueCap:          c.Pool.QueueCap,
+		QueueWait:         c.QueueWaitDur,
 	}
 }
 

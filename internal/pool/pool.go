@@ -204,6 +204,13 @@ type Limits struct {
 	// 同时打同一个模型三次就容易吃限流。这一档拦住「同号同模型并发」，又不会因为
 	// 一个模型忙而把该号在别的模型上也锁死（那是账号级 MaxInFlight 的事）。
 	ModelMaxInFlight int
+	// QueueCap 有界排队的人数上限（0 = 关闭排队，默认）。
+	//
+	// 只有「有健康号但容量满」才排队：「一个健康号都没有」立刻 503，排队等不来号。
+	// 排到 QueueCap 仍满 → ErrQueueFull（429）；等过 QueueWait → ErrQueueTimeout（429）。
+	QueueCap int
+	// QueueWait 单次排队最长等待。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
+	QueueWait time.Duration
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -334,6 +341,11 @@ type Pool struct {
 	// 与 Σ entry.inFlight 的关系：被剔除的账号 detachLocked 时已从 total 结清，
 	// 但它手里还没释放的租约不会再减一次（detached 拦住），所以 total 不会减穿。
 	total int
+	// waiters 当前在队列里等号的请求数（有界排队的容量）。持 p.mu 改。
+	waiters int
+	// notifyCh 容量变化广播。Release/降限/增删号时关闭并换新（wakeLocked），
+	// 等待者从旧 channel 收到关闭后重新抢号。持 p.mu 操作；关闭即广播，不会丢唤醒。
+	notifyCh chan struct{}
 }
 
 // SetRandInt64N 注入抽签随机源：返回 0 即「权重最高者中签」（改造前的取最大语义），
@@ -431,7 +443,15 @@ func (p *Pool) ApplyLimits(l Limits) {
 	if l.ModelMaxInFlight >= 0 {
 		cur.ModelMaxInFlight = l.ModelMaxInFlight
 	}
+	if l.QueueCap >= 0 {
+		cur.QueueCap = l.QueueCap
+	}
+	if l.QueueWait >= 0 {
+		cur.QueueWait = l.QueueWait
+	}
 	p.lim = cur
+	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
+	p.wakeLocked()
 }
 
 // Limits 当前池参数快照（面板/日志用）。
@@ -447,9 +467,12 @@ func (p *Pool) Add(a *auth.Auth) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[a.UID]; ok {
 		e.a = a // 保留 credits/cooling 状态
+		p.wakeLocked()
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a}
+	// 新号 = 新容量 → 唤醒排队者（否则排队的人要等到超时才走，白等一轮）。
+	p.wakeLocked()
 }
 
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
@@ -471,6 +494,8 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 			delete(p.byUID, uid)
 		}
 	}
+	// 增删号改变了可用容量 → 唤醒排队者。
+	p.wakeLocked()
 }
 
 // detachLocked 账号被移出池时结清它的在途计数（持锁）。
@@ -707,6 +732,15 @@ var ErrNoHealthy = errors.New("pool: no healthy account")
 // 账号×模型上限）。调用方按 429 + Retry-After 处理。
 var ErrCapacity = errors.New("pool: capacity saturated")
 
+// ErrQueueFull 排队人数已达 QueueCap。调用方按 429 + Retry-After 处理。
+var ErrQueueFull = errors.New("pool: queue full")
+
+// ErrQueueTimeout 排队等到 QueueWait 上限仍是满的。调用方按 429 + Retry-After 处理。
+var ErrQueueTimeout = errors.New("pool: queue wait timeout")
+
+// defaultQueueWait 开了排队但没配 QueueWait 时的默认等待上限。
+const defaultQueueWait = 10 * time.Second
+
 // Lease 一次在途名额的租约：必须由 ReleaseLease 释放，内部 sync.Once 幂等。
 //
 // 为什么引用原 *entry 而不是 uid：账号可能在本请求跑完前被 SyncToDir 剔除
@@ -744,15 +778,92 @@ type AcquireResult struct {
 
 // AcquireLease 取一个账号并占用在途名额（对话路径唯一入口）。
 //
-// 错误语义：ErrNoHealthy → 503（没有可用号）；ErrCapacity → 429（号都在忙）。
+// 错误语义：ErrNoHealthy → 503（没有可用号）；ErrCapacity / ErrQueueFull /
+// ErrQueueTimeout → 429（号都在忙）；ctx 取消 → 返回 ctx.Err()，调用方静默收口。
+//
+// 有界排队（QueueCap > 0）：容量满时进队列等待，等到号/超时/取消/满队为止。
+// 排队期间**不持锁**（每轮唤醒后重新抢号），队列人数受 QueueCap 约束；
+// 请求取消即撤队（defer 里减 waiters），不会留下占位。
+//
 // 租约必须在这次尝试结束后（含 panic）释放一次，见 ReleaseLease。
 func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 第一轮：能立刻拿到就不排队（绝大多数请求走这条，零额外开销）。
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.tryAcquireLocked(req)
+	res, err := p.tryAcquireLocked(req)
+	if err == nil || !errors.Is(err, ErrCapacity) {
+		p.mu.Unlock()
+		return res, err
+	}
+	// 只有「有健康号但容量满」才排队；没开排队 → 直接 429。
+	if p.lim.QueueCap <= 0 {
+		p.mu.Unlock()
+		return res, err
+	}
+	if p.waiters >= p.lim.QueueCap {
+		p.mu.Unlock()
+		return res, ErrQueueFull
+	}
+	p.waiters++
+	wait := p.lim.QueueWait
+	if wait <= 0 {
+		wait = defaultQueueWait
+	}
+	ch := p.notifyLocked()
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if p.waiters > 0 {
+			p.waiters--
+		}
+		p.mu.Unlock()
+	}()
+
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			// 调用方取消：撤队（waiters 由 defer 减掉），把 ctx 错误交给上层静默处理。
+			return res, ctx.Err()
+		case <-deadline.C:
+			return res, ErrQueueTimeout
+		case <-ch:
+		}
+		p.mu.Lock()
+		// 排队期间可能被热改成「关排队」：如实回容量满，不再无限等。
+		if p.lim.QueueCap <= 0 {
+			p.mu.Unlock()
+			return res, ErrCapacity
+		}
+		res, err = p.tryAcquireLocked(req)
+		if err == nil || !errors.Is(err, ErrCapacity) {
+			p.mu.Unlock()
+			return res, err
+		}
+		ch = p.notifyLocked()
+		p.mu.Unlock()
+	}
+}
+
+// notifyLocked 取当前广播 channel（必要时初始化），供排队者等待（持锁）。
+// 必须在持锁状态下取 channel 再解锁等待，否则「判满 → 等」之间会丢掉唤醒。
+func (p *Pool) notifyLocked() chan struct{} {
+	if p.notifyCh == nil {
+		p.notifyCh = make(chan struct{})
+	}
+	return p.notifyCh
+}
+
+// wakeLocked 广播一次「容量可能变了」：关掉当前通知 channel 并换新的（持锁）。
+// 关闭即唤醒所有在旧 channel 上等待的人，它们醒来后重新抢号，抢不到再等新 channel。
+func (p *Pool) wakeLocked() {
+	if p.notifyCh != nil {
+		close(p.notifyCh)
+	}
+	p.notifyCh = make(chan struct{})
 }
 
 // tryAcquireLocked 单次取号（持锁）：粘性命中优先，否则按权重挑。
@@ -786,7 +897,7 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 // newGatesOnLocked 是否启用了本次新增的容量闸（全池/账号×模型/排队）。
 // 只有新闸开启时，「容量满」才映射成 429；否则沿用旧的 503 语义。
 func (p *Pool) newGatesOnLocked() bool {
-	return p.lim.GlobalMaxInFlight > 0 || p.lim.ModelMaxInFlight > 0
+	return p.lim.GlobalMaxInFlight > 0 || p.lim.ModelMaxInFlight > 0 || p.lim.QueueCap > 0
 }
 
 // canTakeLocked 该账号此刻能否被占用（粘性路径的完整闸门）。
@@ -860,6 +971,13 @@ func (p *Pool) ModelInFlight(uid, model string) int {
 	return 0
 }
 
+// Waiters 当前在队列里等号的请求数（面板/指标/测试用）。
+func (p *Pool) Waiters() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.waiters
+}
+
 // TotalInFlight 当前全池在途租约数（面板/指标/测试用）。
 func (p *Pool) TotalInFlight() int {
 	p.mu.RLock()
@@ -877,13 +995,15 @@ func (p *Pool) ReleaseLease(l *Lease) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.releaseEntryLocked(l.e, l.model)
+		// 腾出名额 → 唤醒排队者重新抢号（没人排队时 close 一次空 channel 也无害）。
+		p.wakeLocked()
 	})
 }
 
 // releaseEntryLocked 释放一个在途名额（持锁）。detached 的 entry 已被结清，直接跳过。
 //
-// model 为空时退到 e.lastModel 兜底——只有老的 Release(uid) 会走到这里（它拿不到
-// 模型名）；生产路径 ReleaseLease 始终显式带模型。
+// model 为空只可能来自老的 Release(uid)（它拿不到模型名），按 modelOrder FIFO
+// 认领一个；生产路径 ReleaseLease 始终显式带模型。
 func (p *Pool) releaseEntryLocked(e *entry, model string) {
 	if e == nil || e.detached {
 		return

@@ -1005,6 +1005,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
 		acct, release, acqErr := h.acquireAccount(r.Context(), tried, sessKey, realm, configName)
 		if acqErr != nil {
+			// 客户端已经走了：不写响应（写了也没人收），直接收口。
+			// 排队中取消是最常见的一条，绝不能把它记成「容量不足」去 429。
+			if errors.Is(acqErr, context.Canceled) || errors.Is(acqErr, context.DeadlineExceeded) {
+				return
+			}
 			if errors.Is(acqErr, pool.ErrNoHealthy) {
 				break // 没有可用号：结尾回 503（旧语义）
 			}
@@ -1072,9 +1077,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if capacityErr != nil && lastErr == nil {
-		// 健康号都在忙：429 + Retry-After，让客户端按退避重试（而不是以为号都挂了）。
+		// 健康号都在忙 / 排队满 / 排队超时：429 + Retry-After，让客户端按退避重试
+		// （而不是以为号都挂了）。错误码分开，便于客户端与面板区分「该等」与「该退避」。
+		code := "capacity_exceeded"
+		switch {
+		case errors.Is(capacityErr, pool.ErrQueueFull):
+			code = "queue_full"
+		case errors.Is(capacityErr, pool.ErrQueueTimeout):
+			code = "queue_timeout"
+		}
 		w.Header().Set("Retry-After", "1")
-		writeOpenAIError(w, http.StatusTooManyRequests, "capacity_exceeded",
+		writeOpenAIError(w, http.StatusTooManyRequests, code,
 			"upstream capacity saturated (all healthy accounts busy): "+capacityErr.Error())
 		return
 	}

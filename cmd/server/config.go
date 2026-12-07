@@ -158,6 +158,11 @@ type Config struct {
 		// 容易吃限流。这一档只拦「同号同模型并发」，不会因为一个模型忙就把该号
 		// 在别的模型上也锁死（那是 max_in_flight 的事）。
 		ModelMaxInFlight int `json:"model_max_in_flight"`
+		// QueueCap 有界排队人数上限。0 = 不排队（默认，行为同旧版：满了直接 429）。
+		// > 0 时容量满先进队列等号；队列也满 → 429；等超过 QueueWait → 429。
+		QueueCap int `json:"queue_cap"`
+		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
+		QueueWait string `json:"queue_wait"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -225,6 +230,7 @@ type Config struct {
 	SoftRateDur         time.Duration `json:"-"`
 	SoftRateMaxDur      time.Duration `json:"-"`
 	BreakerCooldownDur  time.Duration `json:"-"`
+	QueueWaitDur        time.Duration `json:"-"` // pool.queue_wait 解析结果
 	BreakerCooldownMaxD time.Duration `json:"-"`
 	DegradeCooldownDur  time.Duration `json:"-"`
 	DegradeCooldownMaxD time.Duration `json:"-"`
@@ -540,6 +546,19 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.ModelMaxInFlight < 0 {
 		return fmt.Errorf("pool.model_max_in_flight must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.QueueCap < 0 {
+		return fmt.Errorf("pool.queue_cap must be >= 0 (0 = disabled)")
+	}
+	if strings.TrimSpace(c.Pool.QueueWait) != "" {
+		d, err := time.ParseDuration(c.Pool.QueueWait)
+		if err != nil {
+			return fmt.Errorf("pool.queue_wait: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("pool.queue_wait must be >= 0")
+		}
+		c.QueueWaitDur = d
 	}
 
 	// 显式 0/负数直接报错（面板填 0 就该得到"必须 > 0"，而不是被静默改成 120）；
