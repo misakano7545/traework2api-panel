@@ -1140,16 +1140,33 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// 第一轮：能立刻拿到就不排队（绝大多数请求走这条，零额外开销）。
+	// 快路径只在**队列为空**时可用：队列里已经有人等号，新请求一律排到队尾，
+	// 哪怕此刻正好有名额空着。
+	//
+	// 为什么：名额释放时 ReleaseLease 只做广播，队首要先被调度、再抢到 p.mu 才能取号；
+	// 而新到的请求可能在同一瞬间拿到锁。若快路径不看队列，它就会插到队首前面——
+	// 在 GOMAXPROCS(1) 或高竞争下队首几乎必输，持续流量下队首会被反复插队直到
+	// QueueWait 超时（饥饿）。名额的归属必须由「谁在队首」决定，而不是「谁先抢到锁」。
 	p.mu.Lock()
-	res, err := p.tryAcquireLocked(req)
-	if err == nil || !errors.Is(err, ErrCapacity) {
-		p.mu.Unlock()
-		return res, err
+	var res AcquireResult
+	var err error
+	tried := false
+	if len(p.waitQ) == 0 {
+		tried = true
+		res, err = p.tryAcquireLocked(req)
+		if err == nil || !errors.Is(err, ErrCapacity) {
+			p.mu.Unlock()
+			return res, err
+		}
 	}
+	// 到这里有两种情况：队列非空（必须排队），或队列空但容量满。
 	// 只有「有健康号但容量满」才排队；没开排队 → 直接 429。
+	// 注意把 res 原样带回：粘性命中失败时 StickyDropped 要传给调用方（解绑会话）。
 	if p.lim.QueueCap <= 0 {
 		p.mu.Unlock()
+		if !tried {
+			return res, ErrCapacity
+		}
 		return res, err
 	}
 	if len(p.waitQ) >= p.lim.QueueCap {

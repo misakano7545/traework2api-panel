@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -309,4 +310,115 @@ func TestQueueConcurrentNoDoubleGrant(t *testing.T) {
 	if n := p.Waiters(); n != 0 {
 		t.Fatalf("结束后队列应清空，got %d", n)
 	}
+}
+
+// TestQueueReleaseInstantArrivalCannotJump —— 名额释放的瞬间到达的新请求不得插队。
+//
+// 旧实现的插队窗口：第一轮快路径不看 waitQ，ReleaseLease 广播后队首还没被调度，
+// 新请求在同一时刻直接 tryAcquire 就能把名额拿走（GOMAXPROCS(1) 下几乎必现）。
+// 修复后新请求必须排到队尾，队首先拿到名额；新请求在自己的 deadline 上退出。
+func TestQueueReleaseInstantArrivalCannotJump(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+
+	p := queuePool(t)
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 10 * time.Second})
+
+	held, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+	if err != nil {
+		t.Fatalf("占位失败: %v", err)
+	}
+	headGot := make(chan *Lease, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		if err != nil {
+			headGot <- nil
+			return
+		}
+		headGot <- res.Lease
+	}()
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 1 })
+
+	// 释放后不在任何地方让出 CPU，立刻发起新请求（正是复核给出的复现路径）：
+	// 旧实现会在这里直接成功；修复后它只能排队，直到自己的 ctx deadline。
+	p.ReleaseLease(held.Lease)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	late, err := p.AcquireLease(ctx, AcquireRequest{Model: "m1"})
+	if err == nil {
+		p.ReleaseLease(late.Lease)
+		t.Fatalf("释放瞬间到达的新请求越过了队首（插队成功）")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("新请求应排队到 ctx 超时，got %v", err)
+	}
+
+	// 队首必须拿到并持有名额（没有被插队抢走）。
+	select {
+	case l := <-headGot:
+		if l == nil {
+			t.Fatal("队首没拿到名额")
+		}
+		if n := p.TotalInFlight(); n != 1 {
+			t.Fatalf("队首拿到后应有且仅有 1 个在途，got %d", n)
+		}
+		p.ReleaseLease(l)
+	case <-time.After(3 * time.Second):
+		t.Fatal("队首没拿到名额（被插队饿死）")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.TotalInFlight() == 0 && p.Waiters() == 0 })
+}
+
+// TestQueueHeadQueueWaitTimeoutLetsNextTakeOver —— 队首按 QueueWait 超时撤队后，
+// 下一个等待者立刻补位并能在名额释放时拿到号（不是只有 ctx 取消才腾位）。
+func TestQueueHeadQueueWaitTimeoutLetsNextTakeOver(t *testing.T) {
+	p := queuePool(t)
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 150 * time.Millisecond})
+
+	held, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+	if err != nil {
+		t.Fatalf("占位失败: %v", err)
+	}
+	headErr := make(chan error, 1)
+	go func() {
+		_, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		headErr <- err
+	}()
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 1 })
+
+	// 第二个等待者入队时读到更长的 QueueWait（只在入队时取一次）。
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 5 * time.Second})
+	next := make(chan *Lease, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		if err != nil {
+			next <- nil
+			return
+		}
+		next <- res.Lease
+	}()
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 2 })
+
+	select {
+	case err := <-headErr:
+		if !errors.Is(err, ErrQueueTimeout) {
+			t.Fatalf("队首应以 ErrQueueTimeout 退出，got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("队首没有按 QueueWait 超时")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 1 })
+
+	// 队首腾出的位置由下一个人补上：名额一释放就必须能拿到。
+	p.ReleaseLease(held.Lease)
+	select {
+	case l := <-next:
+		if l == nil {
+			t.Fatal("队首超时后下一个没补位")
+		}
+		p.ReleaseLease(l)
+	case <-time.After(3 * time.Second):
+		t.Fatal("队首超时后下一个没补位（饥饿）")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.TotalInFlight() == 0 && p.Waiters() == 0 })
 }
