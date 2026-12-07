@@ -1,0 +1,253 @@
+package pool
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"traework2api/internal/safefile"
+)
+
+// 新增状态的独立、版本化 sidecar（2026-12-07）。
+//
+// 背景：B（三族退避阶梯）与 D（签到 claim/status 双冷却、设备轮换限频）引入了
+// 一批**只属于新策略**的持久化字段。如果继续写进 state.json，回滚到旧二进制时
+// 旧版会用自己认识的结构体整份重写 state.json —— 新字段全部丢失，再升回来
+// 只能从零累积（退避档位/待确认的签到记忆都没了）。
+//
+// 所以这些字段搬到与 state.json 同目录的独立文件：
+//
+//	state.json        → state.sidecar.json
+//
+// 语义：
+//   - 旧二进制只读写 state.json，完全不知道 sidecar 存在 → sidecar 原样保留。
+//   - 新二进制启动时先读 state.json（兼容旧版/旧文件的全部字段），再用 sidecar
+//     覆盖其中的新字段。state.json 是底稿，sidecar 是新字段的唯一权威。
+//   - sidecar 存在但 state.json 里没有某个账号（state.json 被旧版重写/损坏回退）
+//     时，条目先缓存在 pendingSidecar，等 Add/SyncToDir 拿到 auth 后再合并。
+//   - 写盘顺序：先原子写 sidecar，成功后才写不含新字段的 state.json。任一步失败
+//     都不会留下「state.json 已丢新字段、sidecar 还是旧值」的组合。
+//   - 版本不认识（未来版本）→ fail-closed：不合并、不覆盖、不改名，日志报清楚，
+//     新字段退回写 state.json，保住当前进程的数据；未来版本的文件留给未来二进制。
+//   - 主文件损坏/半截 → 尝试 <path>.bak；两边都不可用才把坏文件改名
+//     <path>.corrupt-<时间> 留证，然后从空 sidecar 重新开始（safefile 同口径）。
+//
+// 版本演进：v1 是当前结构。只做**增量字段**时保持 v1（omitempty + 旧二进制/旧版
+// sidecar 读不到就按零值）；删字段/改语义必须升版本，让旧二进制走上面的
+// fail-closed 路径而不是误读。
+const StateSidecarVersion = 1
+
+// stateSidecarFile sidecar 顶层结构。version 必须显式存在；accounts 按 uid 索引。
+type stateSidecarFile struct {
+	Version  int                            `json:"version"`
+	Accounts map[string]stateSidecarAccount `json:"accounts"`
+}
+
+// stateSidecarAccount 单个账号的新增状态。字段名沿用原 state.json 的 JSON 键，
+// 便于从旧文件迁移，也方便运维直接比对。
+type stateSidecarAccount struct {
+	FailLadders map[string]*failLadder `json:"fail_ladders,omitempty"`
+
+	ClaimUntil    time.Time `json:"checkin_claim_until,omitempty"`
+	ClaimReason   string    `json:"checkin_claim_reason,omitempty"`
+	StatusUntil   time.Time `json:"checkin_status_until,omitempty"`
+	PendingUntil  time.Time `json:"checkin_pending_until,omitempty"`
+	PendingReason string    `json:"checkin_pending_reason,omitempty"`
+
+	RotateDay       string    `json:"checkin_rotate_day,omitempty"`
+	RotateCount     int       `json:"checkin_rotate_count,omitempty"`
+	LastRotate      time.Time `json:"checkin_last_rotate,omitempty"`
+	RotateHaltUntil time.Time `json:"checkin_rotate_halt_until,omitempty"`
+}
+
+// isEmpty 该账号是否完全没有新增状态。全空时不写条目——开关关闭的账号不会
+// 因为 sidecar 机制凭空多出文件内容。
+func (a stateSidecarAccount) isEmpty() bool {
+	return len(a.FailLadders) == 0 &&
+		a.ClaimUntil.IsZero() && a.ClaimReason == "" &&
+		a.StatusUntil.IsZero() &&
+		a.PendingUntil.IsZero() && a.PendingReason == "" &&
+		a.RotateDay == "" && a.RotateCount == 0 &&
+		a.LastRotate.IsZero() && a.RotateHaltUntil.IsZero()
+}
+
+// SidecarPath 由 state_file 派生 sidecar 路径：同目录，主名相同，后缀
+// ".sidecar.json"。例：./data/state.json → ./data/state.sidecar.json。
+// 空路径返回空（New("") 的内存池不落盘）。
+func SidecarPath(stateFile string) string {
+	if stateFile == "" {
+		return ""
+	}
+	dir, base := filepath.Split(stateFile)
+	if ext := filepath.Ext(base); ext != "" {
+		base = strings.TrimSuffix(base, ext)
+	}
+	return filepath.Join(dir, base+".sidecar.json")
+}
+
+// stateSidecarStatus sidecar 读取结果分类。
+type stateSidecarStatus int
+
+const (
+	sidecarAbsent       stateSidecarStatus = iota // 文件不存在（首次启动/从未启用新策略）
+	sidecarOK                                     // 版本与结构都可读
+	sidecarWrongVersion                           // 合法 JSON，但版本不是本二进制认识的
+	sidecarUnreadable                             // 主文件坏且没有可用 .bak
+)
+
+// stateSidecarLoad readStateSidecar 的结果。
+type stateSidecarLoad struct {
+	Status   stateSidecarStatus
+	Version  int
+	Accounts map[string]stateSidecarAccount
+	Path     string
+	Detail   string
+	// Present 文件是否仍然存在（absent=false；坏文件已改名归档=false）。
+	Present bool
+	// Writable 本进程是否可以安全地覆盖该文件。unknown version / 坏文件改名失败
+	// 时为 false —— fail-closed，宁可本次不落盘也不破坏可能更有价值的文件。
+	Writable bool
+	// Archived 坏文件被改名到的路径（可观测/取证用）。
+	Archived string
+}
+
+// readStateSidecar 读取并分类 sidecar。任何失败都不返回 error 给主状态加载：
+// 调用方按 Status/Writable 决定是否合并、是否继续写 sidecar。
+func readStateSidecar(path string) stateSidecarLoad {
+	res := stateSidecarLoad{Path: path, Accounts: map[string]stateSidecarAccount{}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		res.Status = sidecarAbsent
+		res.Writable = true
+		return res
+	}
+	if err != nil {
+		res.Status = sidecarUnreadable
+		res.Detail = err.Error()
+		return res // 读不了就绝不覆盖
+	}
+	res.Present = true
+
+	sf, decErr := decodeStateSidecar(raw)
+	if decErr == nil {
+		res.Version = sf.Version
+		if sf.Version != StateSidecarVersion {
+			res.Status = sidecarWrongVersion
+			res.Detail = fmt.Sprintf("version=%d（本二进制支持 %d）", sf.Version, StateSidecarVersion)
+			return res // fail-closed：不合并、不覆盖、不改名
+		}
+		res.Status = sidecarOK
+		res.Accounts = sf.Accounts
+		res.Writable = true
+		return res
+	}
+
+	// 主文件不可用：先试上一代好副本。bak 也可能是未来版本——那同样不能覆盖。
+	bakPath := safefile.Bak(path)
+	if bakRaw, bakErr := os.ReadFile(bakPath); bakErr == nil {
+		if bakSF, bakDecErr := decodeStateSidecar(bakRaw); bakDecErr == nil {
+			res.Version = bakSF.Version
+			if bakSF.Version != StateSidecarVersion {
+				res.Status = sidecarWrongVersion
+				res.Detail = fmt.Sprintf("主文件不可用；备份 version=%d（本二进制支持 %d）", bakSF.Version, StateSidecarVersion)
+				return res
+			}
+			log.Printf("WARN: [pool] sidecar %s 不可用（%s），已回退到 %s", path, describeSidecarRaw(raw, decErr), bakPath)
+			res.Status = sidecarOK
+			res.Accounts = bakSF.Accounts
+			res.Detail = "from .bak"
+			res.Writable = true
+			return res
+		}
+	}
+
+	archived, archErr := archiveBrokenSidecar(path)
+	res.Status = sidecarUnreadable
+	res.Detail = describeSidecarRaw(raw, decErr) + "；无可用 .bak"
+	if archErr != nil {
+		res.Detail += "；坏文件改名失败: " + archErr.Error()
+		return res // 改名失败：保留原文件，禁止覆盖
+	}
+	res.Archived = archived
+	res.Present = false // 坏文件已经挪走，下一轮可以从空 sidecar 开始
+	res.Writable = true
+	return res
+}
+
+// decodeStateSidecar 解析成当前结构。JSON 本身合法但字段类型不对也算解析失败。
+func decodeStateSidecar(raw []byte) (stateSidecarFile, error) {
+	var sf stateSidecarFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return sf, err
+	}
+	if sf.Accounts == nil {
+		sf.Accounts = map[string]stateSidecarAccount{}
+	}
+	return sf, nil
+}
+
+// describeSidecarRaw 给日志一句话说清楚坏在哪。
+func describeSidecarRaw(raw []byte, decErr error) string {
+	switch {
+	case len(bytes.TrimSpace(raw)) == 0:
+		return "是空文件"
+	case !json.Valid(raw):
+		return "不是合法 JSON"
+	default:
+		return "结构不合法: " + decErr.Error()
+	}
+}
+
+// archiveBrokenSidecar 把坏 sidecar 改名成 .corrupt-<时间>（不删除，留取证）。
+// 同一秒内多次损坏时追加序号，不覆盖上一份证据。
+func archiveBrokenSidecar(path string) (string, error) {
+	stamp := time.Now().Format("20060102-150405")
+	var lastErr error
+	for i := 0; i < 100; i++ {
+		dst := path + ".corrupt-" + stamp
+		if i > 0 {
+			dst += fmt.Sprintf("-%d", i)
+		}
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		if err := os.Rename(path, dst); err != nil {
+			lastErr = err
+			continue
+		}
+		return dst, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("同名 .corrupt 文件过多")
+	}
+	return "", lastErr
+}
+
+// writeStateSidecar 原子写 sidecar（临时文件 fsync 后 rename，上一代留 .bak）。
+// 调用方必须保证 path 非空且当前 sidecar 可写。
+func writeStateSidecar(path string, accounts map[string]stateSidecarAccount) error {
+	if path == "" {
+		return errors.New("sidecar path 为空")
+	}
+	if accounts == nil {
+		accounts = map[string]stateSidecarAccount{}
+	}
+	raw, err := json.MarshalIndent(stateSidecarFile{
+		Version:  StateSidecarVersion,
+		Accounts: accounts,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	return safefile.WriteKeep(path, raw, 0o600)
+}
