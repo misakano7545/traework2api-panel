@@ -111,6 +111,11 @@ type Handler struct {
 
 	// billSem 回查并发名额（复审 P1#5）。nil = 不启用回查。
 	billSem chan struct{}
+
+	// realmCat 出口目录快照（方案 E 第 1 层）。每次 fetchDynamicModels 成功时
+	// 冻结一版不可变快照；跨区回退只能拿它当「目标地区有这个模型」的证据。
+	// 与 dynamicModelsCache 不同：那是可变在线索引，这是请求内固定版本的只读副本。
+	realmCat realmCatalogHolder
 }
 
 // NewHandler 构建 handler。
@@ -654,6 +659,10 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.fetched = time.Now()
 	dynamicModelsCache.lastFail = time.Time{}
 	dynamicModelsCache.Unlock()
+	// 目录证据（方案 E）：同一份结果冻结成不可变快照，供跨区回退判定使用。
+	// 必须放在上面释放 dynamicModelsCache 之后——快照构造只读 merged，不需要那把锁；
+	// 反过来在锁内做（并可能被下游读到）就会给「目录锁 → 取池锁」留出路径。
+	h.installRealmCatalog(merged)
 	return merged
 }
 
