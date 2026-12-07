@@ -177,10 +177,10 @@ func main() {
 	p.ApplyLimits(limitsOf(cfg))
 	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
 	p.SetFailLadder(cfg.Pool.FailLadder)
-	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline) // 方案 C 选号管线（缺省关）
+	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline)         // 方案 C 选号管线（缺省关）
 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
 	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
-	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)
@@ -246,28 +246,29 @@ func main() {
 		CheckinEnabled:         cfg.Schedule.CheckinEnabled,
 		KeepaliveEnabled:       cfg.Schedule.KeepaliveEnabled,
 		BalanceRefreshInterval: cfg.BalanceRefreshInt,
+		CheckinPendingWindow:   cfg.CheckinPendingWindowDur,
 	})
 
 	h := server.NewHandler(server.Config{
-		Pool:              p,
-		Upstream:          up,
-		APIKey:            cfg.APIKey,
-		DefaultModel:      cfg.DefaultModel,
-		PromptMode:        cfg.Prompt.Mode,
-		PromptText:        cfg.PromptText,
-		MaxFunction:       cfg.Upstream.MaxFunction,
-		Session:           sess,
-		Usage:             rec,
-		RequestLog:        rlog,
-		RequestClientInfo: cfg.Logging.RequestClientInfo,
-		Keys:              cfg.Keys,
-		KeyQuota:          kq,
-		Billing:           billc,
-		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
-		StreamMode:            cfg.StreamRecovery.Mode,
+		Pool:                    p,
+		Upstream:                up,
+		APIKey:                  cfg.APIKey,
+		DefaultModel:            cfg.DefaultModel,
+		PromptMode:              cfg.Prompt.Mode,
+		PromptText:              cfg.PromptText,
+		MaxFunction:             cfg.Upstream.MaxFunction,
+		Session:                 sess,
+		Usage:                   rec,
+		RequestLog:              rlog,
+		RequestClientInfo:       cfg.Logging.RequestClientInfo,
+		Keys:                    cfg.Keys,
+		KeyQuota:                kq,
+		Billing:                 billc,
+		BillingMaxConcurrency:   cfg.Billing.MaxConcurrency,
+		StreamMode:              cfg.StreamRecovery.Mode,
 		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
 		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
-		QuotaTotal:        cfg.KeyQuotaTotalDaily,
+		QuotaTotal:              cfg.KeyQuotaTotalDaily,
 	})
 	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
 	// 缺省（enabled=false / edges 为空）完全关闭，行为与旧版逐位一致。
@@ -346,6 +347,8 @@ func main() {
 			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
+			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
+			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,

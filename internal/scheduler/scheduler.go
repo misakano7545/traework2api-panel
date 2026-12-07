@@ -37,6 +37,10 @@ type Config struct {
 
 	// BalanceRefreshInterval > 0 时按它周期刷余额（0 = 不启动）。
 	BalanceRefreshInterval time.Duration
+
+	// CheckinPendingWindow 签到 pending 窗口：0 = 旧行为（到本地次日 00:00）；
+	// >0 = now + 该时长。热项：SetCheckinPendingWindow 可在运行中改，不要求重启。
+	CheckinPendingWindow time.Duration
 }
 
 // 面板签到可辨识的账号状态。
@@ -101,6 +105,31 @@ func (s *Scheduler) beginClaim() func() {
 		s.lastClaimAt = time.Now()
 		s.claimMu.Unlock()
 	}
+}
+
+// SetCheckinPendingWindow 热改签到 pending 窗口（0 = 旧行为：本地次日 00:00）。
+// 面板 SaveConfig 调用；旧值已经写进 state 的 until 不受影响，只改之后新进的 pending。
+func (s *Scheduler) SetCheckinPendingWindow(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.mu.Lock()
+	s.cfg.CheckinPendingWindow = d
+	s.mu.Unlock()
+}
+
+// pendingUntil 本次 pending 的到期时刻。
+//
+// 0（缺省）= pool.NextLocalMidnight，逐字节保持旧行为；>0 = now + 窗口。
+// 窗口是热项，读的时候拿锁（s.cfg 其余字段仍在 New 时定下）。
+func (s *Scheduler) pendingUntil(now time.Time) time.Time {
+	s.mu.RLock()
+	d := s.cfg.CheckinPendingWindow
+	s.mu.RUnlock()
+	if d > 0 {
+		return now.Add(d)
+	}
+	return pool.NextLocalMidnight(now)
 }
 
 // New 构建。
@@ -686,12 +715,13 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 			case !verified:
 				if gate.Dual {
 					// 复核未翻转：进入 pending，到期前只查状态、不重复 claim。
-					s.cfg.Pool.MarkCheckinPending(uid, pool.NextLocalMidnight(now),
+					until := s.pendingUntil(now)
+					s.cfg.Pool.MarkCheckinPending(uid, until,
 						"复核未通过：上游仍报未签到")
 					res.Status = "pending"
 					res.Reason = "已提交领取，等待上游状态翻转（到期前只查状态，不重复领取）"
 					log.Printf("checkin verify %s: still false → pending until %s", uid,
-						pool.NextLocalMidnight(now).Format(time.RFC3339))
+						until.Format(time.RFC3339))
 				} else {
 					checkinErr = &upstream.BusinessError{Message: "签到复核未通过：上游仍报未签到"}
 					log.Printf("checkin verify %s: status still checked_in=false", uid)

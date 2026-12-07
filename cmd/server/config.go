@@ -32,8 +32,8 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	Listen    string `json:"listen"`     // ":7864"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权（仅本机用）；单一来源就是这一项
+	Listen string `json:"listen"`  // ":7864"
+	APIKey string `json:"api_key"` // 空 = 不鉴权（仅本机用）；单一来源就是这一项
 	// Keys 多密钥（2026-12-04）：非空时**优先于** APIKey。每项带名字与每日请求上限，
 	// 用于给不同下游（magpie / dsh / 人自己）分开发 key 并各自限额。
 	// 名字是配额记账的键，改名字等于换一个额度桶。
@@ -63,9 +63,9 @@ type Config struct {
 	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，
 	// 则两把的日上限分别是 3000 / 5000 次。
 	// 0 = 未配置：百分比无法解析，按「不限」处理并在启动日志告警。
-	KeyQuotaTotalDaily int64 `json:"key_quota_total_daily"`
-	AuthDir   string `json:"auth_dir"`   // "./auths"
-	StateFile string `json:"state_file"` // "./data/state.json"
+	KeyQuotaTotalDaily int64  `json:"key_quota_total_daily"`
+	AuthDir            string `json:"auth_dir"`   // "./auths"
+	StateFile          string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
 	DefaultModel string `json:"default_model"` // "glm-5.2"
 
@@ -187,8 +187,11 @@ type Config struct {
 		// ── 签到双冷却 / 设备轮换（方案 D，2026-12-07）──────────────
 		// 两个开关都**缺省 false**（配置缺席 = 沿用旧行为，显式 true 才生效），
 		// 都是热项：走 Set* 两态设置（不进 ApplyLimits，零值≠不改），不在 RestartFields。
-		CheckinDualCooldown   bool `json:"checkin_dual_cooldown"`
-		CheckinDeviceRotation bool `json:"checkin_device_rotation"`
+		// CheckinPendingWindow pending 窗口的时长串（如 "12h"/"1d"）。空 = 旧行为：
+		// pending 到本地次日 00:00；非空 = now + 该时长。热生效，见 SetCheckinPendingWindow。
+		CheckinPendingWindow  string `json:"checkin_pending_window"`
+		CheckinDualCooldown   bool   `json:"checkin_dual_cooldown"`
+		CheckinDeviceRotation bool   `json:"checkin_device_rotation"`
 	} `json:"pool"`
 
 	// Egress 出口回退有向图（方案 E，2026-12-07）。
@@ -200,12 +203,12 @@ type Config struct {
 	//
 	// 热生效（SaveConfig 里重建整份图，整份替换指针），无需重启。
 	Egress struct {
-		Enabled     bool                    `json:"enabled"`
-		CatalogTTL  string                  `json:"catalog_ttl"`  // "1h"；目录证据有效期
-		MaxHops     int                     `json:"max_hops"`     // 2；最多跨几个区
-		MaxSteps    int                     `json:"max_steps"`    // 2；单请求最多几个候选出口
-		TotalBudget string                  `json:"total_budget"` // "8s"；只在开始新出口前判
-		Edges       []server.FallbackEdge   `json:"edges"`
+		Enabled     bool                     `json:"enabled"`
+		CatalogTTL  string                   `json:"catalog_ttl"`  // "1h"；目录证据有效期
+		MaxHops     int                      `json:"max_hops"`     // 2；最多跨几个区
+		MaxSteps    int                      `json:"max_steps"`    // 2；单请求最多几个候选出口
+		TotalBudget string                   `json:"total_budget"` // "8s"；只在开始新出口前判
+		Edges       []server.FallbackEdge    `json:"edges"`
 		Mappings    []server.FallbackMapping `json:"mappings"`
 	} `json:"egress"`
 
@@ -281,9 +284,11 @@ type Config struct {
 	SessionTTL          time.Duration `json:"-"`
 	SessionGCInterval   time.Duration `json:"-"`
 	// SessionIdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
-	SessionIdleTTL time.Duration `json:"-"`
-	BalanceRefreshInt   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	ExpiringSoonDur     time.Duration `json:"-"` // 0 = 禁用
+	SessionIdleTTL    time.Duration `json:"-"`
+	BalanceRefreshInt time.Duration `json:"-"` // 0 = 不启动（enabled=false）
+	ExpiringSoonDur   time.Duration `json:"-"` // 0 = 禁用
+	// CheckinPendingWindowDur 签到 pending 窗口的解析结果；0 = 旧行为（本地次日 00:00）。
+	CheckinPendingWindowDur time.Duration `json:"-"`
 	// EgressCatalogTTL / EgressTotalBudget egress 两个时长字段的解析结果。
 	EgressCatalogTTL  time.Duration `json:"-"`
 	EgressTotalBudget time.Duration `json:"-"`
@@ -618,6 +623,23 @@ func (c *Config) normalize() error {
 		}
 		c.QueueWaitDur = d
 	}
+	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
+	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成
+	// 永不重置或立即过期」，宁可回到旧行为也不能让签到卡死在 pending。
+	if v := strings.TrimSpace(c.Pool.CheckinPendingWindow); v != "" {
+		d, derr := parseWindowDuration(v)
+		if derr == nil && d <= 0 {
+			// 负值/0s 能解析成 duration，但语义上不是「窗口」：负数等于立刻过期，
+			// 0 等于走旧行为却带着「已配置」的假象。一律当非法回落并留痕。
+			derr = fmt.Errorf("窗口必须 > 0，got %v", d)
+		}
+		if derr != nil {
+			log.Printf("config: pool.checkin_pending_window=%q 非法（%v），回落缺省「本地次日 00:00」", v, derr)
+			c.CheckinPendingWindowDur = 0
+		} else {
+			c.CheckinPendingWindowDur = d
+		}
+	}
 
 	// 出口回退（方案 E）：缺省关闭；空图 = 关闭。非法边/映射 fail fast——写错地区名的
 	// 边如果被悄悄丢掉，运维会以为回退开着，其实永远不生效，比启动报错危险得多。
@@ -843,6 +865,25 @@ func RestartFields(bound, next *Config) []string {
 		out = append(out, "upstream.host_discovery_hours")
 	}
 	return out
+}
+
+// parseWindowDuration 解析「窗口时长」串：支持 Go 原生单位（"12h"/"30m"）外加
+// 日常写法 "1d"（= 24h）。为什么单独一个函数：time.ParseDuration 不认 d，而运维写
+// 「1d」是很自然的事；直接报错会把一个显然的值挡在门外。
+func parseWindowDuration(v string) (time.Duration, error) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return 0, fmt.Errorf("empty")
+	}
+	// 只把**末尾**的 d 换成 24h：中间出现 d（如 "1d12h"）不猜，交给 ParseDuration 报错。
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
+		if err != nil {
+			return 0, fmt.Errorf("bad day value %q", s)
+		}
+		return time.Duration(n * 24 * float64(time.Hour)), nil
+	}
+	return time.ParseDuration(s)
 }
 
 // SaveFile 原子写入配置。api_key 就写面板/文件当前的值——单一来源，不搞第二份。
