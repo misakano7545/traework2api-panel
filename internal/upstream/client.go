@@ -150,10 +150,49 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusRequestEntityTooLarge || inputTooLarge(lower) {
 		return ErrNone
 	}
+	// 「不罚号」白名单（2026-12-07，学自 qoder2api-hub / workbuddy2api-hub 的
+	// 不罚号口径）：这几类现象说明的是**这一次请求**不合适，不是**这个账号**坏了。
+	// 罚号（NoteError→降权/熔断）会让一个客户端发一次违规内容，就把轮转过的每个号
+	// 依次放倒——和 4026/413 那条教训同源。
+	//
+	//   10605 / isQueued / 403+排队文案：上游排队，换号或稍后重试即可
+	//   内容审核 / content policy / 参数非法 / Cannot find model：请求本身的问题
+	//
+	// 判据只认结构化业务码 + 有限文案，且**未命中一律按常规处理**（fail-closed），
+	// 避免上游改文案后白名单静默扩张成「什么都不罚」。
+	if code := bodyBusinessCode(body); code == 10605 || code == 10601 {
+		return ErrNone
+	}
+	if queuedOrRejected(lower) {
+		return ErrNone
+	}
 	if status >= 400 {
 		return ErrClient
 	}
 	return ErrNone
+}
+
+// queuedOrRejected 排队/审核/参数类文案：这些不该记到账号账上。
+// 逐条都要能指向一个「换号也没用、罚号更没用」的语义，不做宽泛包含匹配。
+func queuedOrRejected(lower string) bool {
+	for _, s := range []string{
+		"isqueued",
+		"in queue",
+		"排队中",
+		"content_policy",
+		"content policy",
+		"内容审核",
+		"content filter",
+		"invalid_parameter",
+		"invalid parameter",
+		"cannot find model",
+		"model not found for",
+	} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // bodyBusinessCode 取上游错误信封里的业务码（`code` 与 `Code` 两种写法，值可能是数字
