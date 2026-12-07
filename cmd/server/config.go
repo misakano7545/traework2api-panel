@@ -163,6 +163,11 @@ type Config struct {
 		QueueCap int `json:"queue_cap"`
 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
 		QueueWait string `json:"queue_wait"`
+		// DeferredBlame 延迟归因（方案 B，缺省 true）：5xx/其余 4xx 先记进请求账本，
+		// 只有「同一出口同一模型换号后完整成功」才一次性罚号；换号耗尽/取消/单号池
+		// 只丢弃归因（留日志明细）。显式 false = 恢复旧的「一试即罚」。
+		// 429/401/1005 不受影响（模型窗口/账号失效/权益各有独立语义）。
+		DeferredBlame bool `json:"deferred_blame"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -273,6 +278,8 @@ func Default() *Config {
 	c.Pool.DegradeThreshold = 5
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.DegradeCooldownMax = "2h"
+	// 延迟归因缺省开：与 schedule 同套「Default 里赋 true，JSON 键缺席保留、显式 false 覆盖」。
+	c.Pool.DeferredBlame = true
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
 	c.Pool.ExpiringSoon = "168h"

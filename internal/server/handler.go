@@ -1000,6 +1000,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// capacityErr 记「健康号都在忙」造成的失败（新并发闸开启时才可能出现）：
 	// 这种情况一个号都没试过，结尾要回 429 + Retry-After，而不是谎报 503。
 	var capacityErr error
+	// 延迟归因账本（方案 B）：失败先记在这里，只有换号后完整成功才结算。
+	// 请求结束（成功已结算/耗尽/取消）时把剩下的丢弃——没有反例就不定罪。
+	// 开关关闭时账本为 nil（noteFailure 直接走旧的即时记账），行为与旧版逐位一致。
+	var bl *blameLedger
+	if h.cfg.Pool != nil && h.cfg.Pool.Limits().DeferredBlame {
+		bl = &blameLedger{}
+	}
+	defer h.discardBlames(bl, traceFrom(r))
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
 		// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
@@ -1030,7 +1038,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var err error
 		func() {
 			defer release()
-			done, err = h.attempt(w, acct, body, peek, sessKey, traceFrom(r), shownModel)
+			done, err = h.attempt(w, acct, body, peek, sessKey, traceFrom(r), shownModel, bl)
 		}()
 		if done {
 			return
@@ -1189,7 +1197,7 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 // 可以换下一个号（错误只用于最终 503 的说明文案）。
 // shown 是回给客户端的模型名（剥掉地域前缀的客户端名字，可能带 -max）；peek.Model
 // 到这一步已是内部 config_name，只能进台账，不能拿去回显。
-func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string) (bool, error) {
+func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
 		var ue *upstream.Error
@@ -1217,13 +1225,14 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
 	if terr != nil {
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-		h.cfg.Pool.NoteError(acct.UID)
+		// 传输层失败与 5xx 同族：同样先进 blame，等换号成功再定罪。
+		h.noteFailure(acct.UID, peek.Model, upstream.ErrServer, bl)
 		return false, terr
 	}
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-		h.noteFailure(acct.UID, peek.Model, kind)
+		h.noteFailure(acct.UID, peek.Model, kind, bl)
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
 
@@ -1238,7 +1247,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 			// （headKeepaliveInterval 当初就是为同一个原因加的）。
 			kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 			defer kw.Stop()
-			return h.attemptAggregated(kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey)
+			return h.attemptAggregated(kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl)
 		}
 		// 混合：先预读到「首字出现」或「超时」为止。
 		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
@@ -1252,7 +1261,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 				// 预取阶段同样是静默窗口，补保活。
 				kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 				defer kw.Stop()
-				return h.attemptAggregated(kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey)
+				return h.attemptAggregated(kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl)
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
@@ -1266,7 +1275,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		stat := &upstream.StreamStat{}
 		usg, serr := upstream.StreamWithErrorModel(w, cont, func(se *upstream.SOLOStreamError) {
 			streamErr = true
-			h.handleStreamError(acct.UID, peek.Model, se)
+			h.handleStreamError(acct.UID, peek.Model, se, bl)
 		}, stat, shown)
 		cont.Close()
 		rc.Close()
@@ -1309,6 +1318,8 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		ok := serr == nil && !streamErr
 		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
+			// 完整成功（流走完且没有流内错误）才结算延迟归因：半截流不算反例。
+			h.settleBlame(bl, acct.UID, peek.Model, tr)
 			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
 			// 账单口径的 session_id 优先取上游 metadata，其次取客户端自报（复审 P1#4：
 			// 不能用粘性路由键 sessKey——那里塞的是 conversation_id，账单查不到）。
@@ -1334,7 +1345,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		if errors.As(err, &se) {
 			// 流内错误与 HTTP 级错误走同一张分类表（noteFailure），避免两处口径漂移。
 			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-			h.noteFailure(acct.UID, peek.Model, se.Kind())
+			h.noteFailure(acct.UID, peek.Model, se.Kind(), bl)
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) {
@@ -1346,6 +1357,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
+	h.settleBlame(bl, acct.UID, peek.Model, tr)
 	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
@@ -1371,7 +1383,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 // 返回 (true, nil) 表示已写给客户端；返回 (false, err) 表示这次尝试失败，调用方可换号。
 func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body []byte,
 	peek chatRequest, src io.ReadCloser, attemptStart time.Time, tr *reqTrace,
-	shown, sessKey string) (bool, error) {
+	shown, sessKey string, bl *blameLedger) (bool, error) {
 
 	if src == nil {
 		return false, errors.New("aggregate: nil upstream body")
@@ -1389,7 +1401,7 @@ func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body
 		if !errors.Is(aerr, upstream.ErrEmptyStream) {
 			var se *upstream.SOLOStreamError
 			if errors.As(aerr, &se) {
-				h.handleStreamError(acct.UID, peek.Model, se)
+				h.handleStreamError(acct.UID, peek.Model, se, bl)
 			}
 		}
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
@@ -1399,6 +1411,7 @@ func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body
 		tr.ToolCalls = stat.ToolCalls
 	}
 	usg := usageOf(resp)
+	h.settleBlame(bl, acct.UID, peek.Model, tr)
 	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
 	if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
@@ -1418,7 +1431,10 @@ func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body
 //   - 5xx → 熔断计数；
 //   - 其余 4xx（参数/404 等）→ 降权计数，不罚号；
 //   - ErrNone（模型/参数问题，如 4001）→ 不记账：与账号无关，写进去只会污染状态。
-func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
+//
+// 延迟归因（bl != nil）只覆盖「5xx / 其余 4xx」两族：先记进请求账本，等换号后
+// 完整成功再一次性结算。429/401/1005 语义独立，仍在各自分支即时生效。
+func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind, bl *blameLedger) {
 	switch kind {
 	case upstream.ErrNone:
 		// no-op
@@ -1449,10 +1465,25 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.NoteSessionDead(uid)
 	case upstream.ErrServer:
+		if h.deferBlame(bl, uid, model, pool.BlameBreaker, "server "+kind.String()) {
+			return
+		}
 		h.cfg.Pool.NoteError(uid)
 	default:
+		if h.deferBlame(bl, uid, model, pool.BlameDegrade, "4xx "+kind.String()) {
+			return
+		}
 		h.cfg.Pool.NoteDegrade(uid)
 	}
+}
+
+// deferBlame 把可延迟族的失败记进请求账本。返回 true 表示「这次不要即时罚号」。
+func (h *Handler) deferBlame(bl *blameLedger, uid, model string, fam pool.BlameFamily, reason string) bool {
+	if bl == nil {
+		return false
+	}
+	bl.record(uid, model, fam, reason)
+	return true
 }
 
 // bindSession 会话粘性绑定：只有真的产出回复才绑，失败继续留在池里轮换。
@@ -1476,8 +1507,8 @@ func (h *Handler) billingSessionID(body []byte, upstreamSessionID string) string
 //
 // 与 HTTP 级错误同一张分类表：Kind() 现在能区分「模型/参数问题」（ErrNone，不记账）
 // 与「限流/会话失效/服务端」，所以不再需要"一律按罚号计数"的粗口径。
-func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError) {
-	h.noteFailure(uid, model, se.Kind())
+func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError, bl *blameLedger) {
+	h.noteFailure(uid, model, se.Kind(), bl)
 }
 
 // noteUsage 把一次出站尝试记进用量台账。

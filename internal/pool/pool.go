@@ -209,8 +209,17 @@ type Limits struct {
 	// 只有「有健康号但容量满」才排队：「一个健康号都没有」立刻 503，排队等不来号。
 	// 排到 QueueCap 仍满 → ErrQueueFull（429）；等过 QueueWait → ErrQueueTimeout（429）。
 	QueueCap int
-	// QueueWait 单次排队最长等待。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
+	// QueueWait 单次排队等待上限。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
 	QueueWait time.Duration
+	// ── 延迟归因（2026-12-07，方案 B 第一段）──────────────────────
+	// DeferredBlame 打开后，5xx/传输层与其余 4xx 不再"一试即罚"：失败先记进
+	// 请求内的 blame 账本，只有「同一出口同一模型换号后完整成功」才一次性结算；
+	// 换号耗尽/客户端取消/单号池则丢弃 blame（只保留失败明细）。
+	//
+	// 关闭（默认）= 完全恢复旧策略（NoteError/NoteDegrade 即时记账）。
+	// 429/401/1005 不受影响：它们各自有独立语义（模型窗口/账号失效/权益），
+	// 一直走即时记账。
+	DeferredBlame bool
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -452,6 +461,17 @@ func (p *Pool) ApplyLimits(l Limits) {
 	p.lim = cur
 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
 	p.wakeLocked()
+}
+
+// SetDeferredBlame 开关延迟归因。
+//
+// 为什么不放进 ApplyLimits：那套是「零值 = 不改」的数值语义，bool 的 false 既可能是
+// 「不改」也可能是「关掉」，放进去会让面板上关不掉的开关悄悄复活。这里显式两态，
+// 调用点只有启动装配与面板保存（配置里是缺省 false）。
+func (p *Pool) SetDeferredBlame(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lim.DeferredBlame = on
 }
 
 // Limits 当前池参数快照（面板/日志用）。
@@ -1508,13 +1528,17 @@ func (p *Pool) ReenableIfCredits(uid string, remain int64) {
 func (p *Pool) NoteError(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		return
+	if e, ok := p.byUID[uid]; ok {
+		p.noteErrorLocked(e)
+		p.saveLocked()
 	}
+}
+
+// noteErrorLocked NoteError 的锁内实现（调用方持 p.mu，负责 saveLocked）。
+// 拆出来是为了让延迟归因的批量结算能一次持锁记多条。
+func (p *Pool) noteErrorLocked(e *entry) {
 	e.errCount++
 	if e.errCount < p.lim.BreakerThreshold {
-		p.saveLocked()
 		return
 	}
 	e.errCount = 0
@@ -1524,7 +1548,6 @@ func (p *Pool) NoteError(uid string) {
 		d = p.lim.BreakerCooldownMax
 	}
 	e.setCooldownLocked(time.Now().Add(d), fmt.Sprintf("breaker x%d", e.breakerStreak))
-	p.saveLocked()
 }
 
 // NoteDegrade 记一次"不罚号失败"（4xx 参数/超时以外的客户端侧问题）：连败达
@@ -1532,13 +1555,16 @@ func (p *Pool) NoteError(uid string) {
 func (p *Pool) NoteDegrade(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		return
+	if e, ok := p.byUID[uid]; ok {
+		p.noteDegradeLocked(e)
+		p.saveLocked()
 	}
+}
+
+// noteDegradeLocked NoteDegrade 的锁内实现（调用方持 p.mu，负责 saveLocked）。
+func (p *Pool) noteDegradeLocked(e *entry) {
 	e.degradeCount++
 	if e.degradeCount < p.lim.DegradeThreshold {
-		p.saveLocked()
 		return
 	}
 	e.degradeCount = 0
@@ -1547,7 +1573,78 @@ func (p *Pool) NoteDegrade(uid string) {
 		d = p.lim.DegradeCooldownMax
 	}
 	e.setCooldownLocked(time.Now().Add(d), "degraded")
-	p.saveLocked()
+}
+
+// ---------------------------------------------------------------------------
+// 延迟归因（deferred blame，方案 B）
+// ---------------------------------------------------------------------------
+
+// BlameFamily 失败归因族。只包含**可延迟**的两族：
+// 429/401/1005 各有独立语义（模型窗口/账号失效/权益），仍是即时记账，不在这里。
+type BlameFamily int
+
+const (
+	// BlameBreaker 5xx / 传输层 → 熔断族（NoteError 口径）。
+	BlameBreaker BlameFamily = iota + 1
+	// BlameDegrade 其余 4xx（参数/404/未知业务码）→ 降权族（NoteDegrade 口径）。
+	BlameDegrade
+)
+
+func (f BlameFamily) String() string {
+	switch f {
+	case BlameBreaker:
+		return "breaker"
+	case BlameDegrade:
+		return "degrade"
+	}
+	return "unknown"
+}
+
+// Blame 一条待结算的失败归因（handler 在请求内累积，结算时才落到账号上）。
+type Blame struct {
+	UID    string
+	Model  string
+	Family BlameFamily
+	// Count 同一 (uid, family) 合并的失败次数：一次性结算时记这么多笔，
+	// 与逐次即时记账的计数完全等价。
+	Count  int
+	Reason string
+}
+
+// SettleBlames 一次性结算一批延迟归因（全程持 p.mu，一次落盘）。
+//
+// 归因来自「同一出口同一模型换号后完整成功」的请求：真正的坏号这时才定罪，
+// 好号（成功的那个）不会出现在 items 里。
+func (p *Pool) SettleBlames(items []Blame) int {
+	if len(items) == 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, it := range items {
+		e, ok := p.byUID[it.UID]
+		if !ok {
+			continue // 结算前被删号：归因跟着作废
+		}
+		cnt := it.Count
+		if cnt <= 0 {
+			cnt = 1
+		}
+		for i := 0; i < cnt; i++ {
+			switch it.Family {
+			case BlameBreaker:
+				p.noteErrorLocked(e)
+			case BlameDegrade:
+				p.noteDegradeLocked(e)
+			}
+		}
+		n++
+	}
+	if n > 0 {
+		p.saveLocked()
+	}
+	return n
 }
 
 // CooldownSoft 软限流冷却（429/404）：基数软冷却 × 2^(n-1)，封顶 soft_cooldown_max。

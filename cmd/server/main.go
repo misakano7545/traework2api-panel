@@ -56,6 +56,8 @@ func limitsOf(c *Config) pool.Limits {
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
 		QueueCap:          c.Pool.QueueCap,
 		QueueWait:         c.QueueWaitDur,
+		// 延迟归因是两态开关（不是「零值=不改」的数值项），走 Limits 显式赋值。
+		DeferredBlame: c.Pool.DeferredBlame,
 	}
 }
 
@@ -146,6 +148,7 @@ func main() {
 
 	p := pool.New(cfg.StateFile)
 	p.ApplyLimits(limitsOf(cfg))
+	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
 	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
@@ -289,6 +292,7 @@ func main() {
 			// 热生效：池参数、运行期设置、出站身份/超时、会话粘性开关。
 			// 排程（时点/开关/余额周期）不走这里，如实报"需重启"（RestartFields）。
 			p.ApplyLimits(limitsOf(next))
+			p.SetDeferredBlame(next.Pool.DeferredBlame)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
 				PromptMode:   next.Prompt.Mode,
