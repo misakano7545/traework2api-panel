@@ -16,6 +16,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -375,6 +376,10 @@ func (e *entry) rollDayLocked(now time.Time) {
 //
 // 以前这段是**三处**抄写的匿名 struct（stateFile 里一次、saveLocked 里两次），
 // 加字段必然漏一处；收成具名类型后只有这一份定义。
+//
+// 这里**只放旧二进制认识的字段**：新增状态（B 的 failLadders、D 的签到双冷却/
+// 轮换计数）在 state_sidecar.go 的 stateSidecarAccount 里，正常路径不写这个
+// 结构体，因此开关全关时 state.json 与 A–E 之前逐字节一致。
 type stateAccount struct {
 	Credits       int64 `json:"credits"`
 	CreditsTotal  int64 `json:"credits_total,omitempty"`
@@ -387,17 +392,6 @@ type stateAccount struct {
 	Until      time.Time `json:"until,omitempty"`
 	CoolUntil  time.Time `json:"checkin_until,omitempty"`
 	CoolReason string    `json:"checkin_reason,omitempty"`
-	// 签到双冷却 / 设备轮换（方案 D）。omitempty：开关关闭时不写这些键，
-	// state.json 与旧版逐字节可比。
-	ClaimUntil      time.Time `json:"checkin_claim_until,omitempty"`
-	ClaimReason     string    `json:"checkin_claim_reason,omitempty"`
-	StatusUntil     time.Time `json:"checkin_status_until,omitempty"`
-	PendingUntil    time.Time `json:"checkin_pending_until,omitempty"`
-	PendingReason   string    `json:"checkin_pending_reason,omitempty"`
-	RotateDay       string    `json:"checkin_rotate_day,omitempty"`
-	RotateCount     int       `json:"checkin_rotate_count,omitempty"`
-	LastRotate      time.Time `json:"checkin_last_rotate,omitempty"`
-	RotateHaltUntil time.Time `json:"checkin_rotate_halt_until,omitempty"`
 	// 连败/退避档位要持久化：重启丢掉退避档位等于每次重启都给故障号一次免费重试。
 	Breaker  int `json:"breaker_streak,omitempty"`
 	Soft     int `json:"soft_streak,omitempty"`
@@ -416,14 +410,31 @@ type stateAccount struct {
 	// 白送一整天额度，上限形同虚设。
 	DayKey string `json:"day_key,omitempty"`
 	DayReq int64  `json:"day_req,omitempty"`
-	// FailLadders 三族退避阶梯（方案 B）：重启后档位/衰减基准不丢，否则重启等于
-	// 给故障号一次免费重试。omitempty：开关关闭时与旧版 state.json 逐字节可比。
-	FailLadders map[string]*failLadder `json:"fail_ladders,omitempty"`
 }
 
-// stateFile 持久化格式。
+// stateAccountLegacy 只用于**读取** B/D 落地后、sidecar 落地前写出的 state.json。
+// 那些文件把新字段直接写在账号对象里；读进来后由 loadSidecar/首次保存迁到
+// sidecar。正常保存永远不再写这些键。
+type stateAccountLegacy struct {
+	stateAccount
+	ClaimUntil      time.Time              `json:"checkin_claim_until,omitempty"`
+	ClaimReason     string                 `json:"checkin_claim_reason,omitempty"`
+	StatusUntil     time.Time              `json:"checkin_status_until,omitempty"`
+	PendingUntil    time.Time              `json:"checkin_pending_until,omitempty"`
+	PendingReason   string                 `json:"checkin_pending_reason,omitempty"`
+	RotateDay       string                 `json:"checkin_rotate_day,omitempty"`
+	RotateCount     int                    `json:"checkin_rotate_count,omitempty"`
+	LastRotate      time.Time              `json:"checkin_last_rotate,omitempty"`
+	RotateHaltUntil time.Time              `json:"checkin_rotate_halt_until,omitempty"`
+	FailLadders     map[string]*failLadder `json:"fail_ladders,omitempty"`
+}
+
+// stateFile 持久化格式（写侧）。
 type stateFile struct {
 	Accounts map[string]stateAccount `json:"accounts"`
+	// SidecarFallback 只在「sidecar 不可写且无法归档」的 fail-closed 降级路径出现。
+	// 旧二进制遇到未知键会跳过，不会读崩；sidecar 恢复后由迁移逻辑搬回。
+	SidecarFallback map[string]stateSidecarAccount `json:"sidecar_fallback,omitempty"`
 }
 
 // Pool 账号池。
@@ -452,6 +463,25 @@ type Pool struct {
 	// 只在 Limits.SelectionPipeline 打开时读写。零值 Pool 为 nil，selectLocked
 	// 会直接退回旧抽签（见其 nil 分支），不会凭空放号。
 	sel *selectionState
+	// ── 新增状态的独立 sidecar（见 state_sidecar.go）──────────────
+	// sidecarFp 由 stateFp 派生（同目录 state.sidecar.json），空 stateFp 时为空。
+	sidecarFp string
+	// sidecarPresent 加载时 sidecar 文件是否存在。空 sidecar 且从未存在过时
+	// 不创建文件——开关全关的部署不会凭空多出一个文件。
+	sidecarPresent bool
+	// sidecarWritable 本进程是否可以覆盖 sidecar。false = 版本不认识/坏文件
+	// 改名失败（fail-closed）：不合并、不覆盖，新字段改走 state.json 的
+	// sidecar_fallback 键保命（旧二进制忽略该键）。
+	sidecarWritable bool
+	// sidecarFallback 是否处于降级通道（新字段暂存 state.json）。
+	sidecarFallback bool
+	// pendingSidecar 从 sidecar 读到、但 state.json 里暂时没有的账号条目。
+	// 典型来源：旧版二进制重写 state.json 时丢了账号（或整份回退到 .bak）。
+	// Add/SyncToDir 拿到 auth 时合并进 entry；SyncToDir 的目录扫描是权威结果，
+	// 未出现在目录里的条目会被清掉，避免幽灵数据永久滞留。
+	pendingSidecar map[string]stateSidecarAccount
+	// sidecarLast 上一次写进 sidecar 的字节（内容没变就不重写）。
+	sidecarLast []byte
 }
 
 // now 当前时刻（测试可注入；默认 time.Now）。
@@ -489,8 +519,15 @@ func (p *Pool) SetRandInt64N(f func(int64) int64) {
 
 // New 构建池；stateFp 非空时尝试加载旧状态。
 func New(stateFp string) *Pool {
-	p := &Pool{byUID: map[string]*entry{}, stateFp: stateFp, lim: DefaultLimits(), sel: newSelectionState()}
+	p := &Pool{
+		byUID:          map[string]*entry{},
+		stateFp:        stateFp,
+		lim:            DefaultLimits(),
+		sel:            newSelectionState(),
+		pendingSidecar: map[string]stateSidecarAccount{},
+	}
 	if stateFp != "" {
+		p.sidecarFp = SidecarPath(stateFp)
 		p.load()
 	}
 	return p
@@ -653,10 +690,14 @@ func (p *Pool) Add(a *auth.Auth) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[a.UID]; ok {
 		e.a = a // 保留 credits/cooling 状态
+		p.adoptPendingSidecarLocked(e, a.UID)
 		p.wakeLocked()
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a}
+	e := &entry{a: a}
+	// 旧版重写 state.json 时可能把这个账号整条丢了，新字段还在 sidecar 里暂存。
+	p.adoptPendingSidecarLocked(e, a.UID)
+	p.byUID[a.UID] = e
 	// 新号 = 新容量 → 唤醒排队者（否则排队的人要等到超时才走，白等一轮）。
 	p.wakeLocked()
 }
@@ -670,10 +711,15 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		seen[a.UID] = true
 		if e, ok := p.byUID[a.UID]; ok {
 			e.a = a
+			// 账号从 state.json 消失但 sidecar 还留着新字段：这里补回来。
+			p.adoptPendingSidecarLocked(e, a.UID)
 		} else {
-			p.byUID[a.UID] = &entry{a: a}
+			e := &entry{a: a}
+			p.adoptPendingSidecarLocked(e, a.UID)
+			p.byUID[a.UID] = e
 		}
 	}
+	removed := false
 	for uid, e := range p.byUID {
 		if !seen[uid] {
 			p.detachLocked(e)
@@ -681,6 +727,21 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 			// 删号清表：目录扫描判定的「号没了」与 Remove 同口径，否则 uid 被
 			// 复用时继承旧的权重/份额窗。
 			p.sel.forget(uid)
+			removed = true
+		}
+	}
+	// sidecar 的迁移暂存同样以目录扫描为权威：目录里没有的账号一律清掉，
+	// 否则被删账号的新字段会永远滞留在文件里（幽灵数据）。
+	for uid := range p.pendingSidecar {
+		if !seen[uid] {
+			delete(p.pendingSidecar, uid)
+			removed = true
+		}
+	}
+	// 只有真的删过号才重写 sidecar：正常启动不碰文件（减少写盘与旧版并发窗口）。
+	if removed && p.sidecarPresent && p.sidecarWritable {
+		if err := p.saveSidecarLocked(); err != nil {
+			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -1657,6 +1718,8 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 		return nil, false
 	}
 	delete(p.byUID, uid)
+	// sidecar 的迁移暂存也按 uid 清掉：删除后 uid 被复用时不能继承旧冷却/阶梯。
+	delete(p.pendingSidecar, uid)
 	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
 	p.sel.forget(uid)
@@ -2132,23 +2195,40 @@ func (p *Pool) load() {
 	raw, err := safefile.Read(p.stateFp, validStateFile)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return // 首次启动
+			// 首次启动：state.json 不存在，但 sidecar 可能存在（旧版把 state.json
+			// 删了/还没建）。此时不能丢 sidecar 里的新字段，读进 pending 等 Add。
+			p.loadSidecar()
+			return
 		}
 		// 两边都读不出来 = 未知，不是空。备份现场再重建：上一次保存留下的好文件
 		// 不会被下一次保存盖掉。
 		bak := p.stateFp + ".corrupt"
 		if rerr := os.Rename(p.stateFp, bak); rerr != nil {
 			log.Printf("[pool] state %s 读不出来且备份失败(%v)，本轮按空状态启动: %v", p.stateFp, rerr, err)
+			p.loadSidecar()
 			return
 		}
 		log.Printf("[pool] state %s 读不出来（%v），已备份为 %s 并按空状态启动（禁用/冷却/积分需重新累积）", p.stateFp, err, bak)
+		p.loadSidecar()
 		return
 	}
-	var sf stateFile
-	if err := json.Unmarshal(raw, &sf); err != nil {
+	var top struct {
+		Accounts        json.RawMessage `json:"accounts"`
+		SidecarFallback json.RawMessage `json:"sidecar_fallback"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		p.loadSidecar()
 		return
 	}
-	for uid, s := range sf.Accounts {
+	accounts := map[string]stateAccountLegacy{}
+	if len(top.Accounts) > 0 && string(bytes.TrimSpace(top.Accounts)) != "null" {
+		if err := json.Unmarshal(top.Accounts, &accounts); err != nil {
+			log.Printf("[pool] state %s 的 accounts 无法解析（%v），按空状态启动", p.stateFp, err)
+			p.loadSidecar()
+			return
+		}
+	}
+	for uid, s := range accounts {
 		p.byUID[uid] = &entry{
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:          s.Credits,
@@ -2161,15 +2241,6 @@ func (p *Pool) load() {
 			until:            s.Until,
 			coolUntil:        s.CoolUntil,
 			coolReason:       s.CoolReason,
-			claimUntil:       s.ClaimUntil,
-			claimReason:      s.ClaimReason,
-			statusUntil:      s.StatusUntil,
-			pendingUntil:     s.PendingUntil,
-			pendingReason:    s.PendingReason,
-			rotateDay:        s.RotateDay,
-			rotateCount:      s.RotateCount,
-			lastRotate:       s.LastRotate,
-			rotateHaltUntil:  s.RotateHaltUntil,
 			breakerStreak:    s.Breaker,
 			softStreak:       s.Soft,
 			degradeCount:     s.Degrade,
@@ -2181,8 +2252,100 @@ func (p *Pool) load() {
 			modelSoftStreak:  s.ModelSoftStreak,
 			dayKey:           s.DayKey,
 			dayReq:           s.DayReq,
-			failLadders:      s.FailLadders,
 		}
+		// 迁移：sidecar 落地前写出的 state.json 把这些键直接放在账号对象里。
+		// sidecar 存在且可读时以 sidecar 为准（下面 loadSidecar 覆盖）。
+		if !sidecarFieldsEmpty(s) {
+			p.byUID[uid].applySidecar(stateSidecarAccount{
+				FailLadders:     s.FailLadders,
+				ClaimUntil:      s.ClaimUntil,
+				ClaimReason:     s.ClaimReason,
+				StatusUntil:     s.StatusUntil,
+				PendingUntil:    s.PendingUntil,
+				PendingReason:   s.PendingReason,
+				RotateDay:       s.RotateDay,
+				RotateCount:     s.RotateCount,
+				LastRotate:      s.LastRotate,
+				RotateHaltUntil: s.RotateHaltUntil,
+			})
+		}
+	}
+	// 降级通道：sidecar 坏且无法归档时，上一轮把新字段写在这里（保命用）。
+	// sidecar 恢复可写后，下一次保存会搬回 sidecar 并把这里清空。
+	// 单独解析：这里是「尽力而为」的附加数据，形状不认识就跳过，不能反过来
+	// 让整份 accounts 加载失败（升级/降级时旧状态比这段保命数据重要）。
+	var fallback map[string]stateSidecarAccount
+	if len(top.SidecarFallback) > 0 {
+		if err := json.Unmarshal(top.SidecarFallback, &fallback); err != nil {
+			log.Printf("[pool] state %s 的 sidecar_fallback 形状不认识（%v），已跳过", p.stateFp, err)
+			fallback = nil
+		}
+	}
+	for uid, sc := range fallback {
+		if e, ok := p.byUID[uid]; ok {
+			e.applySidecar(sc)
+			continue
+		}
+		p.pendingSidecar[uid] = sc
+	}
+	p.loadSidecar()
+}
+
+// sidecarFieldsEmpty 旧 state.json 条目里是否没有任何「已迁到 sidecar」的字段。
+func sidecarFieldsEmpty(s stateAccountLegacy) bool {
+	return len(s.FailLadders) == 0 &&
+		s.ClaimUntil.IsZero() && s.ClaimReason == "" &&
+		s.StatusUntil.IsZero() &&
+		s.PendingUntil.IsZero() && s.PendingReason == "" &&
+		s.RotateDay == "" && s.RotateCount == 0 &&
+		s.LastRotate.IsZero() && s.RotateHaltUntil.IsZero()
+}
+
+// loadSidecar 读 sidecar 并合并进已加载的账号；state.json 里没有的条目先放
+// pending，等 Add/SyncToDir 拿到凭证再合并。任何异常都不阻断主状态加载。
+func (p *Pool) loadSidecar() {
+	if p.sidecarFp == "" {
+		return
+	}
+	res := readStateSidecar(p.sidecarFp)
+	p.sidecarPresent = res.Present
+	p.sidecarWritable = res.Writable
+	switch res.Status {
+	case sidecarAbsent:
+		return
+	case sidecarWrongVersion:
+		// fail-closed：不合并（结构可能已变）、不覆盖（可能是未来版本写的）。
+		// 本进程的新字段改走 state.json 的 sidecar_fallback，避免白跑一轮。
+		p.sidecarFallback = true
+		log.Printf("[pool] sidecar %s 版本不识别（%s），本次不合并也不覆盖；新增状态暂存 state.json 的 sidecar_fallback", p.sidecarFp, res.Detail)
+		return
+	case sidecarUnreadable:
+		if res.Writable {
+			log.Printf("[pool] sidecar %s 不可用（%s），已归档为 %s；新增状态从空开始", p.sidecarFp, res.Detail, res.Archived)
+			break
+		}
+		// 坏文件挪不走（权限/占用）：同样 fail-closed，改走降级通道。
+		p.sidecarFallback = true
+		log.Printf("[pool] sidecar %s 不可用且无法归档（%s），本次不覆盖；新增状态暂存 state.json 的 sidecar_fallback", p.sidecarFp, res.Detail)
+		return
+	case sidecarOK:
+		if res.Detail != "" {
+			log.Printf("[pool] sidecar %s 已从备份恢复（%s）", p.sidecarFp, res.Detail)
+		} else if raw, err := marshalStateSidecar(res.Accounts); err == nil {
+			// 记录内容基线：后面 saveSidecarLocked 内容不变时就不重写。
+			// 从 .bak 恢复时磁盘上的主文件仍是坏的，基线故意留空，强制下一次重写修复。
+			p.sidecarLast = raw
+		}
+	}
+	for uid, s := range res.Accounts {
+		if e, ok := p.byUID[uid]; ok {
+			e.applySidecar(s)
+			continue
+		}
+		p.pendingSidecar[uid] = s
+	}
+	if len(p.pendingSidecar) > 0 {
+		log.Printf("[pool] sidecar 有 %d 个条目不在 state.json 中，暂存等待账号重新出现", len(p.pendingSidecar))
 	}
 }
 
@@ -2192,41 +2355,65 @@ func (p *Pool) saveLocked() error {
 	if p.stateFp == "" {
 		return nil
 	}
+	// 新增状态先落 sidecar。只有 sidecar 写成功后才写不含新字段的 state.json：
+	// 顺序反过来会在中途掉电时留下「state.json 已丢新字段、sidecar 还是旧值」。
+	// sidecar 不可写（版本不认识/坏文件改名失败）时不碰它，新字段回退写 state.json。
+	if p.sidecarWritable {
+		if err := p.saveSidecarLocked(); err != nil {
+			// 不继续写 state.json：两边保持上一次的一致状态，调用方按落盘失败处理
+			// （设备轮换正是靠这个错误停轮，避免内存与磁盘越走越远）。
+			log.Printf("[pool] sidecar 落盘失败，本轮 state.json 也不写（保持两边一致）: %v", err)
+			return err
+		}
+	}
+
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for uid, e := range p.byUID {
-		sf.Accounts[uid] = stateAccount{
-			Credits:         e.credits,
-			CreditsTotal:    e.creditsTotal,
-			Expire:          e.expire,
-			ExpireCredits:   e.expireCredits,
-			Disabled:        e.disabled,
-			Paused:          e.paused,
-			Reason:          e.reason,
-			Until:           e.until,
-			CoolUntil:       e.coolUntil,
-			CoolReason:      e.coolReason,
-			ClaimUntil:      e.claimUntil,
-			ClaimReason:     e.claimReason,
-			StatusUntil:     e.statusUntil,
-			PendingUntil:    e.pendingUntil,
-			PendingReason:   e.pendingReason,
-			RotateDay:       e.rotateDay,
-			RotateCount:     e.rotateCount,
-			LastRotate:      e.lastRotate,
-			RotateHaltUntil: e.rotateHaltUntil,
-			Breaker:         e.breakerStreak,
-			Soft:            e.softStreak,
-			Degrade:         e.degradeCount,
-			SessDead:        e.sessionDeadFails,
-			Unit:            e.unit,
-			UsedUSD:         e.usedUSD,
-			LimitUSD:        e.limitUSD,
+		sa := stateAccount{
+			Credits:       e.credits,
+			CreditsTotal:  e.creditsTotal,
+			Expire:        e.expire,
+			ExpireCredits: e.expireCredits,
+			Disabled:      e.disabled,
+			Paused:        e.paused,
+			Reason:        e.reason,
+			Until:         e.until,
+			CoolUntil:     e.coolUntil,
+			CoolReason:    e.coolReason,
+			Breaker:       e.breakerStreak,
+			Soft:          e.softStreak,
+			Degrade:       e.degradeCount,
+			SessDead:      e.sessionDeadFails,
+			Unit:          e.unit,
+			UsedUSD:       e.usedUSD,
+			LimitUSD:      e.limitUSD,
 			// 只在非空时写：10 个号全空时省下这两行，state.json 与旧版保持逐字节可比。
 			ModelCool:       e.modelCool,
 			ModelSoftStreak: e.modelSoftStreak,
 			DayKey:          e.dayKey,
 			DayReq:          e.dayReq,
-			FailLadders:     e.failLadders,
+		}
+		// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
+		// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
+		if !p.sidecarWritable && p.sidecarFallback {
+			if sf.SidecarFallback == nil {
+				sf.SidecarFallback = map[string]stateSidecarAccount{}
+			}
+			if s := sidecarAccountOf(e); !s.isEmpty() {
+				sf.SidecarFallback[uid] = s
+			}
+		}
+		sf.Accounts[uid] = sa
+	}
+	for uid, s := range p.pendingSidecar {
+		if _, live := sf.Accounts[uid]; live || s.isEmpty() {
+			continue
+		}
+		if !p.sidecarWritable && p.sidecarFallback {
+			if sf.SidecarFallback == nil {
+				sf.SidecarFallback = map[string]stateSidecarAccount{}
+			}
+			sf.SidecarFallback[uid] = s
 		}
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")
@@ -2244,10 +2431,28 @@ func (p *Pool) saveLocked() error {
 	return nil
 }
 
-// validStateFile 状态文件可用口径：能解析成 stateFile 才算（半截 JSON 不算）。
+// validStateFile 状态文件可用口径：能解析成「accounts 是对象」的 JSON 才算。
+//
+// 只认**结构骨架**，不认具体字段类型：未来版本若在 state.json 里新增了本二进制
+// 不认识的结构（例如 sidecar_fallback 的形状变了），把它判成「半截 JSON」并改名
+// 归档，等于让升级/降级把整份旧状态丢掉。未知键一律跳过才是对的。
 func validStateFile(b []byte) bool {
-	var sf stateFile
-	return json.Unmarshal(b, &sf) == nil
+	if !json.Valid(b) {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		return false
+	}
+	raw, ok := top["accounts"]
+	if !ok {
+		return false
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return true
+	}
+	var accounts map[string]json.RawMessage
+	return json.Unmarshal(raw, &accounts) == nil
 }
 
 // liveModelCool 只返回尚未过期的模型冷却项（已过期的留在 map 里等清理，不必展示）。

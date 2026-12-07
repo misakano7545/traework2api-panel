@@ -1145,7 +1145,7 @@ internal/prompt/  系统提示词（内置默认 + 文件覆盖 + 改写）
 internal/usage/   调用用量台账（分桶 + 持久化）
 login.sh / signin.sh / credit.sh  运维脚本
 auths/            （gitignored）trae-*.json 凭证
-data/             （gitignored）state.json 池状态、usage.json 用量台账
+data/             （gitignored）state.json 池状态、state.sidecar.json 新增状态、usage.json 用量台账
 ```
 
 ## 脱敏说明

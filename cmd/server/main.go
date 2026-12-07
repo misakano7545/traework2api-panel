@@ -171,6 +171,9 @@ func main() {
 	var cfgMu sync.Mutex
 
 	p := pool.New(cfg.StateFile)
+	if sp := pool.SidecarPath(cfg.StateFile); sp != "" {
+		log.Printf("[pool] 新增状态 sidecar: %s（版本 %d；旧版只读写 state.json 时保持原样）", sp, pool.StateSidecarVersion)
+	}
 	p.ApplyLimits(limitsOf(cfg))
 	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
 	p.SetFailLadder(cfg.Pool.FailLadder)

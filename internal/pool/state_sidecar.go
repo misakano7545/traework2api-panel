@@ -233,21 +233,117 @@ func archiveBrokenSidecar(path string) (string, error) {
 // writeStateSidecar 原子写 sidecar（临时文件 fsync 后 rename，上一代留 .bak）。
 // 调用方必须保证 path 非空且当前 sidecar 可写。
 func writeStateSidecar(path string, accounts map[string]stateSidecarAccount) error {
-	if path == "" {
-		return errors.New("sidecar path 为空")
+	raw, err := marshalStateSidecar(accounts)
+	if err != nil {
+		return err
 	}
+	return writeStateSidecarRaw(path, raw)
+}
+
+// marshalStateSidecar 生成 sidecar 文件内容（固定版本号 + 缩进，便于人工比对）。
+func marshalStateSidecar(accounts map[string]stateSidecarAccount) ([]byte, error) {
 	if accounts == nil {
 		accounts = map[string]stateSidecarAccount{}
 	}
-	raw, err := json.MarshalIndent(stateSidecarFile{
+	return json.MarshalIndent(stateSidecarFile{
 		Version:  StateSidecarVersion,
 		Accounts: accounts,
 	}, "", "  ")
-	if err != nil {
-		return err
+}
+
+// writeStateSidecarRaw 原子替换 sidecar 文件。
+func writeStateSidecarRaw(path string, raw []byte) error {
+	if path == "" {
+		return errors.New("sidecar path 为空")
 	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o755)
 	}
 	return safefile.WriteKeep(path, raw, 0o600)
+}
+
+// ---------------------------------------------------------------------------
+// 与 Pool 的接线
+// ---------------------------------------------------------------------------
+
+// sidecarAccountOf 把 entry 里属于 sidecar 的字段抽出来。
+func sidecarAccountOf(e *entry) stateSidecarAccount {
+	return stateSidecarAccount{
+		FailLadders:     e.failLadders,
+		ClaimUntil:      e.claimUntil,
+		ClaimReason:     e.claimReason,
+		StatusUntil:     e.statusUntil,
+		PendingUntil:    e.pendingUntil,
+		PendingReason:   e.pendingReason,
+		RotateDay:       e.rotateDay,
+		RotateCount:     e.rotateCount,
+		LastRotate:      e.lastRotate,
+		RotateHaltUntil: e.rotateHaltUntil,
+	}
+}
+
+// applySidecar 把 sidecar 条目合并进 entry（sidecar 是这些字段的权威来源）。
+// 调用方持 p.mu（或处于构造期）。
+func (e *entry) applySidecar(s stateSidecarAccount) {
+	e.failLadders = s.FailLadders
+	e.claimUntil = s.ClaimUntil
+	e.claimReason = s.ClaimReason
+	e.statusUntil = s.StatusUntil
+	e.pendingUntil = s.PendingUntil
+	e.pendingReason = s.PendingReason
+	e.rotateDay = s.RotateDay
+	e.rotateCount = s.RotateCount
+	e.lastRotate = s.LastRotate
+	e.rotateHaltUntil = s.RotateHaltUntil
+}
+
+// saveSidecarLocked 把当前池内账号的新增状态整体写入 sidecar。
+//
+// 整体重建（而不是增量改）是「删号清幽灵」的关键：byUID 是账号是否存在的
+// 唯一事实，sidecar 里不在 byUID 的条目（除了 pending 的迁移暂存）一律消失。
+// 没有任何新增状态且文件从未存在过时**不创建文件**，开关全关的部署不会凭空
+// 多出一个 sidecar。调用方持 p.mu。
+func (p *Pool) saveSidecarLocked() error {
+	if p.sidecarFp == "" || !p.sidecarWritable {
+		return nil
+	}
+	accounts := map[string]stateSidecarAccount{}
+	for uid, e := range p.byUID {
+		if s := sidecarAccountOf(e); !s.isEmpty() {
+			accounts[uid] = s
+		}
+	}
+	// 迁移暂存：state.json 里暂时没有、但 sidecar 有的账号保留原值，等账号回来。
+	// 账号删除/目录扫描确认消失时由 Remove/SyncToDir 清掉，不会永久滞留。
+	for uid, s := range p.pendingSidecar {
+		if _, live := accounts[uid]; !live && !s.isEmpty() {
+			accounts[uid] = s
+		}
+	}
+	if len(accounts) == 0 && !p.sidecarPresent {
+		return nil
+	}
+	raw, err := marshalStateSidecar(accounts)
+	if err != nil {
+		return err
+	}
+	// 内容没变就不重写：冷却/阶梯的 saveLocked 很频繁，避免每次写两个文件。
+	// 也顺带减少与「旧二进制同时读 state.json」的窗口。
+	if p.sidecarLast != nil && bytes.Equal(raw, p.sidecarLast) {
+		return nil
+	}
+	if err := writeStateSidecarRaw(p.sidecarFp, raw); err != nil {
+		return err
+	}
+	p.sidecarLast = raw
+	p.sidecarPresent = true
+	return nil
+}
+
+// adoptPendingSidecarLocked 账号出现（Add/SyncToDir）时合并迁移暂存的条目。
+func (p *Pool) adoptPendingSidecarLocked(e *entry, uid string) {
+	if s, ok := p.pendingSidecar[uid]; ok {
+		e.applySidecar(s)
+		delete(p.pendingSidecar, uid)
+	}
 }
