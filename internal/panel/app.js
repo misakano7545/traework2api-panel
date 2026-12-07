@@ -72,6 +72,12 @@ addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 // 15s > 轮询间隔(5s)，但小于「运维以为卡死」的阈值；超时按错误抛出，
 // 由 loadOverview/loadUsage 的 catch 走 markStale，横幅能覆盖「挂起」而不是只覆盖 HTTP 5xx。
 const API_TIMEOUT_MS = 15000;
+// 响应形状闸（独立于 api() 的传输层修法）：后端/代理给出 200 但内容不是
+// 我们认识的形状时，调用方必须按失败处理，不能把「读不到」当成「就是空的」。
+// 单独成函数是为了能被 node 单测直接钉住，以后换传输层也不会失守。
+function overviewShapeOk(d) {
+  return !!d && typeof d === 'object' && Array.isArray(d.accounts);
+}
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
   const sent = storedKey();               // 本次实际发出的密钥（快照）
@@ -81,21 +87,39 @@ async function api(path, opts = {}) {
   // 停在半路仍会挂死，finally 里清掉计时器就再也无人中止。
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  const timeoutErr = () => new Error('请求超时（' + Math.round(API_TIMEOUT_MS / 1000) + ' 秒无响应）');
   try {
-    const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h, signal: ctrl.signal }));
+    let r;
+    try {
+      r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h, signal: ctrl.signal }));
+    } catch (e) {
+      // 只把「我们主动中止」翻成超时；真正的网络错误原样抛给调用方。
+      if (ctrl.signal.aborted) throw timeoutErr();
+      throw e;
+    }
     if (r.status === 401) {
       // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
       if (sent === storedKey()) openKey();
       throw new Error('密钥无效或未填写');
     }
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    // 先看 Content-Type：反代/网关的错误页常是 200 + text/html，直接 r.json() 会抛，
+    // 而「吞掉解析错误返回 {}」等于把故障伪装成空数据（表格被清空、还标成新鲜）。
+    const ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '');
+    if (ct && !/json/i.test(ct)) {
+      throw new Error('响应不是 JSON（' + (ct.split(';')[0] || '未知类型') + '，HTTP ' + r.status + '）');
+    }
+    let d;
+    try {
+      d = await r.json();
+    } catch (e) {
+      // 这里只处理「解析失败」。中止（body 停住/超时）必须还原成超时错误，
+      // 绝不能被当成「空响应」——失败不许伪装成空数据。
+      if (ctrl.signal.aborted || (e && e.name === 'AbortError')) throw timeoutErr();
+      throw new Error('响应解析失败（' + ((e && e.message) || '非法 JSON') + '）');
+    }
+    if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+    if (d === null || typeof d !== 'object') throw new Error('响应格式异常（不是对象）');
     return d;
-  } catch (e) {
-    // fetch 被我们 abort 时浏览器抛 AbortError（不同内核文案不同），统一翻译成
-    // 可读超时；调用方的 catch 只认 message，无需再分平台。
-    if (ctrl.signal.aborted) throw new Error('请求超时（' + Math.round(API_TIMEOUT_MS / 1000) + ' 秒无响应）');
-    throw e;
   } finally {
     clearTimeout(timer);
   }
@@ -795,7 +819,11 @@ async function loadOverview(quiet) {
   try {
     const d = await api('overview');
     if (seq !== ovSeq) return;           // 旧响应：已有更新的请求发出，直接丢弃
-    const list = d.accounts || [];
+    // 形状闸：200 但 accounts 缺失/不是数组（代理错误页、截断 JSON 解析成 {}、
+    // 未来接口改名）一律按失败处理。若退化成 `d.accounts || []`，就会把「读不到」
+    // 渲染成「账号池是空的」：清空表格 + markFresh，比直接报错更危险。
+    if (!overviewShapeOk(d)) throw new Error('overview 响应缺少 accounts 数组');
+    const list = d.accounts;
     if (d.usage_hours) usageHours = d.usage_hours;
     $('sTotal').textContent = d.total;
     $('sHealthy').textContent = d.healthy;
@@ -1730,6 +1758,10 @@ async function loadUsage(quiet) {
   try {
     const d = await api('usage?hours=' + encodeURIComponent(usHours));
     if (seq !== usSeq) return;            // 旧响应丢弃
+    // 同 overview 的形状闸：缺 totals 的 200 不能渲染成「0 请求」。
+    if (!d || typeof d !== 'object' || !d.totals || typeof d.totals !== 'object') {
+      throw new Error('usage 响应缺少 totals');
+    }
     renderUsage(d);
     markFresh('usage');
   } catch (e) {

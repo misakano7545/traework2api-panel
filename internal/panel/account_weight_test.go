@@ -162,18 +162,38 @@ func TestOverviewSelectionOmittedWhenPipelineOff(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d", rec.Code)
 	}
-	body := rec.Body.String()
-	if strings.Contains(body, `"manual_weight"`) {
-		t.Fatalf("管线关闭时 manual_weight 应省略: %s", body)
+	var body struct {
+		PipelineEnabled *bool `json:"pipeline_enabled"`
+		Accounts        []struct {
+			ManualWeight *float64 `json:"manual_weight"`
+			WindowCount  *int     `json:"window_count"`
+			UnderService *float64 `json:"under_service"`
+			EMA          *float64 `json:"ema"`
+		} `json:"accounts"`
 	}
-	if strings.Contains(body, `"pipeline_enabled":true`) {
-		t.Fatalf("管线关闭时 pipeline_enabled 不该为 true: %s", body)
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
 	}
-	// 三字段必须出现且为 0——这正是「字段存在但无数据」的载体。
-	for _, want := range []string{`"window_count":0`, `"under_service":0`, `"ema":0`} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("管线关闭时缺 %s: %s", want, body)
-		}
+	// 结构体指针断言：区分「字段缺失」与「字段为 0」，也避免 strings.Contains
+	// 把 `"under_service":0.5` 当成 `"under_service":0` 的子串假绿。
+	if body.PipelineEnabled == nil || *body.PipelineEnabled {
+		t.Fatalf("管线关闭时 pipeline_enabled 必须显式为 false: %+v", body.PipelineEnabled)
+	}
+	if len(body.Accounts) != 1 {
+		t.Fatalf("期望 1 个账号，got %d", len(body.Accounts))
+	}
+	a := body.Accounts[0]
+	if a.ManualWeight != nil {
+		t.Fatalf("管线关闭时 manual_weight 应省略，got %v", *a.ManualWeight)
+	}
+	if a.WindowCount == nil || *a.WindowCount != 0 {
+		t.Fatalf("管线关闭时 window_count 必须存在且为 0: %+v", a.WindowCount)
+	}
+	if a.UnderService == nil || *a.UnderService != 0 {
+		t.Fatalf("管线关闭时 under_service 必须存在且为 0: %+v", a.UnderService)
+	}
+	if a.EMA == nil || *a.EMA != 0 {
+		t.Fatalf("管线关闭时 ema 必须存在且为 0: %+v", a.EMA)
 	}
 }
 
