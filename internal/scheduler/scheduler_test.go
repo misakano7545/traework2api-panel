@@ -59,6 +59,9 @@ type fakeUpstream struct {
 	// 又会让第二个账号被误当成已签（多账号用例会少签一个号）。
 	claimedMu  sync.Mutex
 	claimedFor map[string]bool
+	// statusFailAt > 0：第 N 次及以后的 status 调用回 500（模拟复核超时/失败）。
+	// 既有用例不设（0），行为不变。
+	statusFailAt atomic.Int32
 }
 
 func (f *fakeUpstream) markClaimed(auth string) {
@@ -80,7 +83,11 @@ func (f *fakeUpstream) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/checkin_credits/status"):
-			f.checkinCalls.Add(1)
+			n := f.checkinCalls.Add(1)
+			if lim := f.statusFailAt.Load(); lim > 0 && n >= lim {
+				http.Error(w, "status boom", http.StatusInternalServerError)
+				return
+			}
 			checked := "false"
 			if f.isClaimed(r.Header.Get("Authorization")) {
 				checked = "true"

@@ -183,6 +183,10 @@ type Config struct {
 		//
 		// 发布门槛同上：键缺席 = 完全沿用旧加权随机抽签，显式 true 才启用。
 		SelectionPipeline bool `json:"selection_pipeline"`
+		// ── 签到双冷却 / 设备轮换（方案 D，2026-12-07）──────────────
+		// 两个开关都**缺省 false**（配置缺席 = 沿用旧行为，显式 true 才生效），
+		// 都是热项：走 Set* 两态设置（不进 ApplyLimits，零值≠不改），不在 RestartFields。
+		CheckinDualCooldown   bool `json:"checkin_dual_cooldown"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。

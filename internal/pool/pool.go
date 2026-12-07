@@ -89,9 +89,31 @@ type Status struct {
 
 	// 签到域冷却：只挡自动签到轮次，不参与 healthy()/选号。
 	// 签到接口拥塞（9074）不代表对话额度不可用，两者不能混。
+	//
+	// 双冷却开关打开后，这里是 claim/status 两条链路冷却的并集（见下方字段）；
+	// CheckinReason 取生效中那条的水位原因。窗口内自动扫描跳过该号。
 	CheckinCooling bool      `json:"checkin_cooling,omitempty"`
 	CheckinUntil   time.Time `json:"checkin_until,omitempty"`
 	CheckinReason  string    `json:"checkin_reason,omitempty"`
+
+	// ── 签到双冷却（方案 D，2026-12-07）──────────────────────────────
+	// claim 与 status 是两条独立的上游链路：9074 只说明 claim 拥塞（status 照常
+	// 可读），status 限流也不该拦住下一轮 claim。分开记，面板能看出卡在哪一段。
+	ClaimCooling  bool      `json:"claim_cooling,omitempty"`
+	ClaimUntil    time.Time `json:"claim_until,omitempty"`
+	ClaimReason   string    `json:"claim_reason,omitempty"`
+	StatusCooling bool      `json:"status_cooling,omitempty"`
+	StatusUntil   time.Time `json:"status_until,omitempty"`
+	StatusReason  string    `json:"status_reason,omitempty"`
+	// PendingCheckin 是「claim 已回执、status 复核还没翻转」的等待窗截止时刻。
+	// 窗口内只查状态，不重发 claim；窗口不是冷却，自动轮次照常扫它。
+	PendingCheckin time.Time `json:"pending_checkin,omitempty"`
+	PendingReason  string    `json:"pending_checkin_reason,omitempty"`
+
+	// 签到双冷却/轮换快照（方案 D）：开关关闭时这三个 Until 均为零值。
+	CheckinClaimUntil   time.Time `json:"checkin_claim_until,omitempty"`
+	CheckinStatusUntil  time.Time `json:"checkin_status_until,omitempty"`
+	CheckinPendingUntil time.Time `json:"checkin_pending_until,omitempty"`
 
 	// ModelCoolUntil 该号在**模型维度**上还冷却到什么时候（G12，2026-12-07）。
 	// 模型级 429 冷却此前只在池内部生效、面板完全看不见：运维看到「这个号有积分
@@ -127,7 +149,16 @@ type entry struct {
 	// 签到域冷却，与网关冷却（until/reason）分开：前者只挡签到轮次。
 	coolUntil  time.Time
 	coolReason string
-	disabled   bool
+	// ── 签到 claim/status 双冷却（方案 D，2026-12-07）──────────────
+	// claimUntil 只挡「领取」这一步；statusUntil 只挡「查状态」这一步。
+	// 上游 9074 是 claim 维度限流，status 照样能查——合成一个冷却会让本可以
+	// 用 status 定论的账号整轮消失（这正是旧实现的问题）。
+	claimUntil    time.Time
+	claimReason   string
+	statusUntil   time.Time
+	pendingUntil  time.Time
+	pendingReason string
+	disabled      bool
 	// paused 暂停选号（人工）：不参与 Pick，但签到/保活/余额刷新/领权益照常。
 	// 与 disabled（全下线，调度器也不碰）是两个语义层级，勿合并。
 	paused   bool
@@ -249,6 +280,11 @@ type Limits struct {
 	// 只影响「同样通过硬闸的候选之间怎么分」，不改变任何可用性判定：
 	// 禁用/暂停/冷却/模型冷却/日上限/地区/三档容量闸都在候选集之前判完。
 	SelectionPipeline bool
+	// ── 签到双冷却 / 设备轮换（方案 D，2026-12-07）────────────────
+	// CheckinDualCooldown 打开后，签到失败按「claim / status」两个域分别冷却：
+	// 9074 只冷 claim（status 照样能查），复核未翻转进 pending 只查状态。
+	// 关闭（缺省）= 旧行为：一个 CheckinCooling 闸挡整轮。
+	CheckinDualCooldown bool
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -340,6 +376,13 @@ type stateAccount struct {
 	Until      time.Time `json:"until,omitempty"`
 	CoolUntil  time.Time `json:"checkin_until,omitempty"`
 	CoolReason string    `json:"checkin_reason,omitempty"`
+	// 签到双冷却 / 设备轮换（方案 D）。omitempty：开关关闭时不写这些键，
+	// state.json 与旧版逐字节可比。
+	ClaimUntil    time.Time `json:"checkin_claim_until,omitempty"`
+	ClaimReason   string    `json:"checkin_claim_reason,omitempty"`
+	StatusUntil   time.Time `json:"checkin_status_until,omitempty"`
+	PendingUntil  time.Time `json:"checkin_pending_until,omitempty"`
+	PendingReason string    `json:"checkin_pending_reason,omitempty"`
 	// 连败/退避档位要持久化：重启丢掉退避档位等于每次重启都给故障号一次免费重试。
 	Breaker  int `json:"breaker_streak,omitempty"`
 	Soft     int `json:"soft_streak,omitempty"`
@@ -2049,9 +2092,14 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Degraded:      degraded,
 		InFlight:      e.inFlight,
 
-		CheckinCooling: !e.coolUntil.IsZero() && now.Before(e.coolUntil),
-		CheckinUntil:   e.coolUntil,
-		CheckinReason:  e.coolReason,
+		CheckinCooling: !e.coolUntil.IsZero() && now.Before(e.coolUntil) ||
+			(p.lim.CheckinDualCooldown && (now.Before(e.claimUntil) || now.Before(e.statusUntil) || now.Before(e.pendingUntil))),
+		CheckinUntil:  e.coolUntil,
+		CheckinReason: firstNonEmpty(e.coolReason, e.pendingReason, e.claimReason),
+
+		CheckinClaimUntil:   e.claimUntil,
+		CheckinStatusUntil:  e.statusUntil,
+		CheckinPendingUntil: e.pendingUntil,
 
 		ModelCoolUntil: liveModelCool(e.modelCool, now),
 		FailLadders:    ladders,
@@ -2096,6 +2144,11 @@ func (p *Pool) load() {
 			until:            s.Until,
 			coolUntil:        s.CoolUntil,
 			coolReason:       s.CoolReason,
+			claimUntil:       s.ClaimUntil,
+			claimReason:      s.ClaimReason,
+			statusUntil:      s.StatusUntil,
+			pendingUntil:     s.PendingUntil,
+			pendingReason:    s.PendingReason,
 			breakerStreak:    s.Breaker,
 			softStreak:       s.Soft,
 			degradeCount:     s.Degrade,
@@ -2112,9 +2165,11 @@ func (p *Pool) load() {
 	}
 }
 
-func (p *Pool) saveLocked() {
+// saveLocked 把状态写盘，返回落盘错误（调用方多半忽略；设备轮换要靠它判断
+// 「换了指纹但没写进 auth 文件」——那种情况下继续换只会让内存与磁盘越走越远）。
+func (p *Pool) saveLocked() error {
 	if p.stateFp == "" {
-		return
+		return nil
 	}
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for uid, e := range p.byUID {
@@ -2129,6 +2184,11 @@ func (p *Pool) saveLocked() {
 			Until:         e.until,
 			CoolUntil:     e.coolUntil,
 			CoolReason:    e.coolReason,
+			ClaimUntil:    e.claimUntil,
+			ClaimReason:   e.claimReason,
+			StatusUntil:   e.statusUntil,
+			PendingUntil:  e.pendingUntil,
+			PendingReason: e.pendingReason,
 			Breaker:       e.breakerStreak,
 			Soft:          e.softStreak,
 			Degrade:       e.degradeCount,
@@ -2146,7 +2206,7 @@ func (p *Pool) saveLocked() {
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	if dir := filepath.Dir(p.stateFp); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o755)
@@ -2154,7 +2214,9 @@ func (p *Pool) saveLocked() {
 	// safefile.WriteKeep：上一代留成 .bak，临时文件 fsync 后才 rename（掉电不留全零文件）。
 	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
 		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
+		return err
 	}
+	return nil
 }
 
 // validStateFile 状态文件可用口径：能解析成 stateFile 才算（半截 JSON 不算）。
