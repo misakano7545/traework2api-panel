@@ -153,6 +153,11 @@ type Config struct {
 		// 所有新字段 0 = 关闭（默认，行为与旧版完全一致）；热生效，改完即用，
 		// 降限不撤销在途请求。负数在 normalize 里直接报错（不静默夹成 0）。
 		GlobalMaxInFlight int `json:"global_max_in_flight"`
+		// ModelMaxInFlight 单账号×单模型在途上限。0 = 关闭（默认）。
+		// 上游 429 是按模型给的：同号并行打三个不同模型没事，并行打同一个模型三次
+		// 容易吃限流。这一档只拦「同号同模型并发」，不会因为一个模型忙就把该号
+		// 在别的模型上也锁死（那是 max_in_flight 的事）。
+		ModelMaxInFlight int `json:"model_max_in_flight"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -532,6 +537,9 @@ func (c *Config) normalize() error {
 	// 变成最宽松档，必须报错让人看见。热生效，不需要重启。
 	if c.Pool.GlobalMaxInFlight < 0 {
 		return fmt.Errorf("pool.global_max_in_flight must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.ModelMaxInFlight < 0 {
+		return fmt.Errorf("pool.model_max_in_flight must be >= 0 (0 = disabled)")
 	}
 
 	// 显式 0/负数直接报错（面板填 0 就该得到"必须 > 0"，而不是被静默改成 120）；

@@ -132,6 +132,15 @@ type entry struct {
 	sessionDeadFails int
 	// 在途请求数（不持久化：重启即在途归零，没有需要恢复的在途请求）。
 	inFlight int
+	// modelInFlight 每个模型的在途数（不持久化）。键是上游解析后的模型名
+	// （config_name），空模型名不记账（显式取号/健康检查这类没有模型维度）。
+	modelInFlight map[string]int
+	// modelOrder 带模型占用的先后顺序，**只为 legacy Release(uid) 服务**：
+	// 那个接口拿不到模型名，只能按 FIFO 认领一个待回退的模型。
+	// 不能改用「最近一次占用」兜底——同号并发跑 m1/m2 时最近的那个被覆盖，
+	// 会去减另一个模型的计数（模型闸被悄悄放开，或该模型名额永久泄漏）。
+	// 生产路径 ReleaseLease 始终显式带模型，不依赖这里。
+	modelOrder []string
 	// detached 已被移出池（SyncToDir 剔除后置位）。在途计数在移出时已从
 	// p.total 结清，持有旧 *entry 的租约再释放必须变成 no-op，否则会把
 	// 全局计数减穿（见 ReleaseLease / detachLocked）。
@@ -189,6 +198,12 @@ type Limits struct {
 	// GlobalMaxInFlight 全池在途租约总上限。0 = 不限（默认，沿用旧行为）。
 	// 负值在 ApplyLimits 里表示「不改」，由配置层先拦掉。
 	GlobalMaxInFlight int
+	// ModelMaxInFlight 单账号×单模型在途上限。0 = 不限（默认）。
+	//
+	// 为什么要单独一档：上游的 429 是**按模型**给的。同一个号同时打三个模型没问题，
+	// 同时打同一个模型三次就容易吃限流。这一档拦住「同号同模型并发」，又不会因为
+	// 一个模型忙而把该号在别的模型上也锁死（那是账号级 MaxInFlight 的事）。
+	ModelMaxInFlight int
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -413,6 +428,9 @@ func (p *Pool) ApplyLimits(l Limits) {
 	if l.GlobalMaxInFlight >= 0 {
 		cur.GlobalMaxInFlight = l.GlobalMaxInFlight
 	}
+	if l.ModelMaxInFlight >= 0 {
+		cur.ModelMaxInFlight = l.ModelMaxInFlight
+	}
 	p.lim = cur
 }
 
@@ -470,6 +488,10 @@ func (p *Pool) detachLocked(e *entry) {
 		p.total = 0
 	}
 	e.inFlight = 0
+	// 模型维度计数一并清零：该 entry 已不再参与选号，留着只会让
+	// 「账号×模型」指标虚高。
+	e.modelInFlight = nil
+	e.modelOrder = nil
 }
 
 // Pick 返回 healthy 中积分最高的账号；无可用返回 nil。
@@ -488,7 +510,7 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	if e == nil {
 		return nil
 	}
-	p.takeLocked(e)
+	p.takeLocked(e, "")
 	return e.a
 }
 
@@ -529,7 +551,7 @@ func (p *Pool) PickRealmExcluding(realm string, tried map[string]bool) *auth.Aut
 	if e == nil {
 		return nil
 	}
-	p.takeLocked(e)
+	p.takeLocked(e, "")
 	return e.a
 }
 
@@ -558,7 +580,7 @@ func (p *Pool) PickModelExcluding(realm, model string, tried map[string]bool) *a
 	if e == nil {
 		return nil
 	}
-	p.takeLocked(e)
+	p.takeLocked(e, model)
 	return e.a
 }
 
@@ -584,7 +606,11 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 	if p.globalFullLocked() {
 		return nil, false
 	}
-	p.takeLocked(e)
+	// 粘性路径同样不能绕过账号×模型闸：否则粘住的会话会在同一模型上无限并发。
+	if p.modelFullLocked(e, model) {
+		return nil, false
+	}
+	p.takeLocked(e, model)
 	return e.a, true
 }
 
@@ -629,6 +655,12 @@ func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, 
 			continue
 		}
 		if globalBlocked {
+			blocked = true
+			continue
+		}
+		// 账号×模型闸：同一账号的同一模型并发已满，但换个模型还能用
+		// （不只是换个号），所以这里只排除该组合。
+		if p.modelFullLocked(e, model) {
 			blocked = true
 			continue
 		}
@@ -681,8 +713,9 @@ var ErrCapacity = errors.New("pool: capacity saturated")
 // （文件被删/被重登替换）。按 uid 释放会查不到账号，把全局计数永久漏掉；
 // 持有 entry 指针则删号时由 detachLocked 统一结清，之后 ReleaseLease 变成 no-op。
 type Lease struct {
-	e    *entry
-	once sync.Once
+	e     *entry
+	model string // 占用的模型（空 = 无模型维度）；释放时按它回退 modelInFlight
+	once  sync.Once
 }
 
 // UID 租约所属账号（日志/指标用）。
@@ -728,7 +761,7 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 	dropped := false
 	if req.Sticky != "" && !req.Tried[req.Sticky] {
 		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, now) {
-			l := p.takeLocked(e)
+			l := p.takeLocked(e, req.Model)
 			return AcquireResult{Auth: e.a, Lease: l}, nil
 		}
 		// 粘住的号不可用（冷却/禁用/日上限/容量/地区不符）→ 解绑，本轮重新分配。
@@ -746,14 +779,14 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 	if e == nil {
 		return AcquireResult{StickyDropped: dropped}, ErrNoHealthy
 	}
-	l := p.takeLocked(e)
+	l := p.takeLocked(e, req.Model)
 	return AcquireResult{Auth: e.a, Lease: l, StickyDropped: dropped}, nil
 }
 
 // newGatesOnLocked 是否启用了本次新增的容量闸（全池/账号×模型/排队）。
 // 只有新闸开启时，「容量满」才映射成 429；否则沿用旧的 503 语义。
 func (p *Pool) newGatesOnLocked() bool {
-	return p.lim.GlobalMaxInFlight > 0
+	return p.lim.GlobalMaxInFlight > 0 || p.lim.ModelMaxInFlight > 0
 }
 
 // canTakeLocked 该账号此刻能否被占用（粘性路径的完整闸门）。
@@ -773,6 +806,9 @@ func (p *Pool) canTakeLocked(e *entry, realm, model string, now time.Time) bool 
 	if p.globalFullLocked() {
 		return false
 	}
+	if p.modelFullLocked(e, model) {
+		return false
+	}
 	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
 		return false
 	}
@@ -784,17 +820,44 @@ func (p *Pool) globalFullLocked() bool {
 	return p.lim.GlobalMaxInFlight > 0 && p.total >= p.lim.GlobalMaxInFlight
 }
 
-// holdLocked 记一个在途名额（持锁）：单号 + 全池。不推进选中序号。
-func (p *Pool) holdLocked(e *entry) {
+// holdLocked 记一个在途名额（持锁）：单号 + 账号×模型 + 全池。不推进选中序号。
+//
+// model 为空表示这次占用没有模型维度（显式取号/健康检查），不记 modelInFlight。
+func (p *Pool) holdLocked(e *entry, model string) {
 	e.inFlight++
 	p.total++
+	if model != "" {
+		if e.modelInFlight == nil {
+			e.modelInFlight = make(map[string]int, 4)
+		}
+		e.modelInFlight[model]++
+		e.modelOrder = append(e.modelOrder, model)
+	}
 }
 
-// takeLocked 占用一个在途名额并生成租约（持锁）：单号数 + 全池数 + 选中记录。
-func (p *Pool) takeLocked(e *entry) *Lease {
-	p.holdLocked(e)
+// takeLocked 占用一个在途名额并生成租约（持锁）：单号数 + 模型数 + 全池数 + 选中记录。
+func (p *Pool) takeLocked(e *entry, model string) *Lease {
+	p.holdLocked(e, model)
 	p.markPickedLocked(e)
-	return &Lease{e: e}
+	return &Lease{e: e, model: model}
+}
+
+// modelFullLocked 账号×模型闸是否已满（持锁）。
+func (p *Pool) modelFullLocked(e *entry, model string) bool {
+	if p.lim.ModelMaxInFlight <= 0 || model == "" {
+		return false
+	}
+	return e.modelInFlight[model] >= p.lim.ModelMaxInFlight
+}
+
+// ModelInFlight 该账号在该模型上的在途数（面板/指标/测试用）。
+func (p *Pool) ModelInFlight(uid, model string) int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e, ok := p.byUID[uid]; ok {
+		return e.modelInFlight[model]
+	}
+	return 0
 }
 
 // TotalInFlight 当前全池在途租约数（面板/指标/测试用）。
@@ -813,14 +876,36 @@ func (p *Pool) ReleaseLease(l *Lease) {
 	l.once.Do(func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.releaseEntryLocked(l.e)
+		p.releaseEntryLocked(l.e, l.model)
 	})
 }
 
 // releaseEntryLocked 释放一个在途名额（持锁）。detached 的 entry 已被结清，直接跳过。
-func (p *Pool) releaseEntryLocked(e *entry) {
+//
+// model 为空时退到 e.lastModel 兜底——只有老的 Release(uid) 会走到这里（它拿不到
+// 模型名）；生产路径 ReleaseLease 始终显式带模型。
+func (p *Pool) releaseEntryLocked(e *entry, model string) {
 	if e == nil || e.detached {
 		return
+	}
+	// 租约自带模型时按它精确回退；legacy Release(uid) 没有模型维度，
+	// 按占用顺序 FIFO 认领一个（见 modelOrder 注释：不能用「最近一次」兜底）。
+	if model == "" && len(e.modelOrder) > 0 {
+		model = e.modelOrder[0]
+		e.modelOrder = e.modelOrder[1:]
+	} else if model != "" {
+		for i, m := range e.modelOrder {
+			if m == model {
+				e.modelOrder = append(e.modelOrder[:i], e.modelOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	if model != "" && e.modelInFlight[model] > 0 {
+		e.modelInFlight[model]--
+		if e.modelInFlight[model] == 0 {
+			delete(e.modelInFlight, model)
+		}
 	}
 	if e.inFlight > 0 {
 		e.inFlight--
@@ -968,7 +1053,7 @@ func (p *Pool) Acquire(uid string) bool {
 	if p.globalFullLocked() {
 		return false
 	}
-	p.holdLocked(e)
+	p.holdLocked(e, "")
 	return true
 }
 
@@ -993,7 +1078,8 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 	if p.globalFullLocked() {
 		return nil, false
 	}
-	p.takeLocked(e)
+	// 这个入口没有模型维度（调用方不告诉我们要打哪个模型），所以只记单号+全池。
+	p.takeLocked(e, "")
 	return e.a, true
 }
 
@@ -1006,7 +1092,7 @@ func (p *Pool) Release(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		p.releaseEntryLocked(e)
+		p.releaseEntryLocked(e, "")
 	}
 }
 
