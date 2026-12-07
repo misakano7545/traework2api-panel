@@ -135,6 +135,38 @@ func (a *Auth) DeviceSeedValue() int64 {
 	return a.DeviceSeed
 }
 
+// DeviceIDValue 读设备号（同 JWT/RefreshTokenValue 的读锁口径）。
+func (a *Auth) DeviceIDValue() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.DeviceID
+}
+
+// DevicePrivateKeyPEMValue 读私钥 PEM。仅供签名链路使用，**不得**写进任何响应。
+func (a *Auth) DevicePrivateKeyPEMValue() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.DevicePrivateKeyPEM
+}
+
+// SetDeviceCredential 绑定设备证明私钥（调用方负责随后 SaveAtomic 落盘）。
+//
+// 私钥只在内存里用于签名，序列化进 auth 文件是为了重启后不用重新提取；
+// 面板/日志一律不返回它（Auth.DevicePrivateKeyPEM 的 json tag 是 `-`）。
+func (a *Auth) SetDeviceCredential(pem, source string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.DevicePrivateKeyPEM = pem
+	a.DeviceCredSource = source
+}
+
+// DeviceCredSnapshot 返回「有没有私钥 / 来源」，绝不返回私钥本身。
+func (a *Auth) DeviceCredSnapshot() (bound bool, source string) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.DevicePrivateKeyPEM != "", a.DeviceCredSource
+}
+
 // SetDeviceSeed 换一套 ug 族设备指纹（调用方负责随后 SaveAtomic 落盘）。
 func (a *Auth) SetDeviceSeed(seed int64) {
 	a.mu.Lock()

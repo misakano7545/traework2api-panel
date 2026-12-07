@@ -7,6 +7,10 @@
 package panel
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -16,6 +20,8 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/deviceproof"
+	"traework2api/internal/upstream"
 )
 
 // maskSecret 只回前缀 + 长度，绝不回完整 token（与 overview 同口径）。
@@ -213,5 +219,147 @@ func (p *Panel) checkinStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "checked": checked, "unchecked": unchecked, "failed": failed, "accounts": out,
+	})
+}
+// ── 设备凭证（DeviceProof）─────────────────────────────────────────────
+//
+// 背景：Trae 新版换票要 ECDSA P-256 设备证明（业务码 20405）。私钥来自本机
+// Trae 客户端的 `iCubeAuthInfo://icube-dc:<deviceId>`（tc 信封，见 internal/deviceproof）。
+//
+// 三个端点都**不返回私钥**，只回 deviceId 与公钥指纹。
+
+// pubKeyFingerprint 从私钥推导公钥指纹（SHA-256 前 8 字节十六进制）。
+// 用途：让人能肉眼确认「绑的这把钥匙」和「本机那套凭证」是同一个，而不必看私钥。
+func pubKeyFingerprint(pemStr string) string {
+	k, err := deviceproof.ParsePrivateKey(pemStr)
+	if err != nil {
+		return ""
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:8])
+}
+
+// listDeviceCredentials 扫描本机 Trae 客户端的设备凭证（不含私钥）。
+func (p *Panel) listDeviceCredentials(w http.ResponseWriter, r *http.Request) {
+	creds := deviceproof.ExtractCredentials()
+	bound := map[string]string{}
+	for _, st := range p.cfg.Pool.List() {
+		if a := p.cfg.Pool.AuthByUID(st.UID); a != nil {
+			if ok, _ := a.DeviceCredSnapshot(); ok && a.DeviceIDValue() != "" {
+				bound[a.DeviceIDValue()] = st.UID
+			}
+		}
+	}
+	out := make([]map[string]any, 0, len(creds))
+	for _, c := range creds {
+		out = append(out, map[string]any{
+			"device_id":   c.DeviceID,
+			"machine_id":  c.MachineID,
+			"source_app":  c.SourceApp,
+			"pubkey_fp":   pubKeyFingerprint(c.PrivateKey),
+			"bound_uid":   bound[c.DeviceID],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credentials": out, "count": len(out)})
+}
+
+// accountBindDevice 给账号绑定设备私钥。
+//
+// 两种来源：
+//   - device_id 指定本机某套凭证（推荐）。只在它的 deviceId 与账号 DeviceID
+//     **完全一致**时才允许绑定——不一致说明这个号不是这台设备登录的，
+//     绑了也验不过，只会把错误推后。
+//   - private_key_pem 手工粘贴（迁移场景）。
+func (p *Panel) accountBindDevice(w http.ResponseWriter, r *http.Request) {
+	uid, ok := p.uidFrom(w, r)
+	if !ok {
+		return
+	}
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var in struct {
+		DeviceID      string `json:"device_id"`
+		PrivateKeyPEM string `json:"private_key_pem"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	pemStr, source := strings.TrimSpace(in.PrivateKeyPEM), "manual"
+	if pemStr == "" {
+		if in.DeviceID == "" {
+			writeErr(w, http.StatusBadRequest, "需给 device_id 或 private_key_pem")
+			return
+		}
+		var hit *deviceproof.Credential
+		for _, c := range deviceproof.ExtractCredentials() {
+			if c.DeviceID == in.DeviceID {
+				cc := c
+				hit = &cc
+				break
+			}
+		}
+		if hit == nil {
+			writeErr(w, http.StatusNotFound, "本机没有这个 device_id 的凭证")
+			return
+		}
+		if got := a.DeviceIDValue(); got != "" && got != hit.DeviceID {
+			writeErr(w, http.StatusConflict, "账号 deviceId("+got+") 与凭证("+hit.DeviceID+") 不一致：这个号不是这台设备登录的，绑了也验不过")
+			return
+		}
+		pemStr, source = hit.PrivateKey, "storage.json"
+	}
+	if _, err := deviceproof.ParsePrivateKey(pemStr); err != nil {
+		writeErr(w, http.StatusBadRequest, "私钥不可用: "+err.Error())
+		return
+	}
+	a.SetDeviceCredential(pemStr, source)
+	if err := a.SaveAtomic(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "落盘失败: "+err.Error())
+		return
+	}
+	log.Printf("panel: bind device credential uid=%s source=%s fp=%s", uid, source, pubKeyFingerprint(pemStr))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": source, "pubkey_fp": pubKeyFingerprint(pemStr)})
+}
+
+// accountDeviceProof 本地 dry-run：签一次名并当场验签，**不请求上游**。
+//
+// 真换票会轮换 refreshToken，失败可能让号掉线，所以必须能离线先确认
+// 「私钥能签、原文口径对、P1363 编码自洽」。
+func (p *Panel) accountDeviceProof(w http.ResponseWriter, r *http.Request) {
+	uid, ok := p.uidFrom(w, r)
+	if !ok {
+		return
+	}
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	bound, source := a.DeviceCredSnapshot()
+	if !bound {
+		writeErr(w, http.StatusConflict, "这个号还没绑设备私钥")
+		return
+	}
+	cred := &deviceproof.Credential{DeviceID: a.DeviceIDValue(), PrivateKey: a.DevicePrivateKeyPEMValue()}
+	proof, err := deviceproof.Sign(cred, upstream.EpExchangeV3, p.cfg.Upstream.ClientIDValue(), a.RefreshTokenValue(), time.Now())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "签名失败: "+err.Error())
+		return
+	}
+	verified := deviceproof.Verify(cred, upstream.EpExchangeV3, p.cfg.Upstream.ClientIDValue(), a.RefreshTokenValue(), proof) == nil
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": verified, "verified": verified, "source": source,
+		"pubkey_fp": pubKeyFingerprint(a.DevicePrivateKeyPEMValue()),
+		"device_id": a.DeviceIDValue(), "path": upstream.EpExchangeV3,
+		"timestamp": proof.Timestamp, "nonce": proof.Nonce,
+		"note": "本地自签自验，不请求上游；通过只说明签名链路自洽，不说明上游接受",
 	})
 }

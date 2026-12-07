@@ -393,6 +393,9 @@ func exchangeRejectHint(body string) string {
 
 // refreshLocked 是 RefreshToken 的持锁内部实现；调用方必须已持有 a 写锁。
 // 任何失败路径都不改写 a 字段，保证旧 refreshToken 可重试。
+// ClientIDValue 读客户端 ID（面板 dry-run 要按同一口径拼签名原文）。
+func (c *Client) ClientIDValue() string { return c.ClientID }
+
 // refreshLocked 换票入口。
 //
 // 两套端点并存（2026-12-07）：
