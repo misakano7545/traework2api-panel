@@ -1754,6 +1754,11 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 	if !ok {
 		return nil, false
 	}
+	// 删号前主动结清在途：调用方 Remove 之后可能把 lease 丢掉（不再 Release），
+	// 若依赖迟到的 ReleaseLease 才减 p.total，全池名额会被「幽灵在途」永久占住。
+	// detachLocked 一次结清 total 与该账号各模型计数并置 detached——之后任何
+	// 迟到的 ReleaseLease 都是 no-op（幂等，不会重复减）。
+	p.detachLocked(e)
 	delete(p.byUID, uid)
 	// sidecar 的迁移暂存也按 uid 清掉：删除后 uid 被复用时不能继承旧冷却/阶梯。
 	delete(p.pendingSidecar, uid)
@@ -1761,6 +1766,8 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
 	p.sel.forget(uid)
 	p.saveLocked()
+	// 删号腾出了容量：唤醒排队者，否则他们要等到超时才走。
+	p.wakeLocked()
 	return e.a, true
 }
 
