@@ -1048,11 +1048,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[fallback] 跳过 %s:%s（目录标记订阅专享，且无槽位旁路）", tgt.realm, tgt.model)
 				continue
 			}
-			// 换区必须从**原始请求**重建报文（不能用上一跳改写过的 body），
-			// 粘性键按出口分域：原地区的会话绑定不会被带到新地区。
+			// 换区必须从**原始请求**重建报文（不能用上一跳改写过的 body）。
+			// 粘性键按出口分域，但分域键只用于本地的选号/绑定，不写进上游报文：
+			// 把 \x00exit:xxx 塞进 session_id 会让上游的会话归并/账单看到一个
+			// 从未返回过的 id，是跨区路径不该引入的副作用。
 			hopSess = sessionKeyForExit(sessKey, tgt.realm)
 			hopBody, _ = h.buildOutboundBody(origBody,
-				outboundSpec{realm: tgt.realm, configName: tgt.model, maxOn: maxOn}, hopSess)
+				outboundSpec{realm: tgt.realm, configName: tgt.model, maxOn: maxOn}, sessKey)
 			hopPeek.Model = tgt.model
 			if tr := traceFrom(r); tr != nil {
 				tr.Model = tgt.realm + ":" + shownModel

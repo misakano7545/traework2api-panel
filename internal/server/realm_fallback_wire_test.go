@@ -273,6 +273,11 @@ func TestFallbackRebuildsBodyAndSlot(t *testing.T) {
 	if strings.Contains(string((*calls)[0].body), "glm-5.2") {
 		t.Errorf("换区报文残留原区模型名: %s", (*calls)[0].body)
 	}
+	// 粘性隔离键只用于本地选号/绑定，不能出现在上游 session_id 里：
+	// 上游的会话归并/账单只认它自己见过的 id，分域标记（\x00exit:xxx）是本地概念。
+	if sid, ok := out["session_id"].(string); ok && (strings.Contains(sid, "\x00") || strings.Contains(sid, "exit:")) {
+		t.Errorf("回退报文把本地粘性分域键写进了上游 session_id: %q", sid)
+	}
 }
 
 // 已下发数据帧（客户端看到半截回答）→ 就地收尾，禁止换区。
