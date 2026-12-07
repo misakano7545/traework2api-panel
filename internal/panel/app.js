@@ -452,7 +452,7 @@ function renderAccounts(raw) {
       const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
       const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
         + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
-        + ' · 平滑权重 ' + (a.ema != null ? ema.toFixed(3) : '—')
+        + ' · 平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—')
         + ' · 欠服务度 ' + (under != null ? under.toFixed(3) + '（越小越优先）' : '—（未观测）');
       acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
         + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
