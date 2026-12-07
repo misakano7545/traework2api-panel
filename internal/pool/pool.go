@@ -263,6 +263,10 @@ type Limits struct {
 	//
 	// 只有「有健康号但容量满」才排队：「一个健康号都没有」立刻 503，排队等不来号。
 	// 排到 QueueCap 仍满 → ErrQueueFull（429）；等过 QueueWait → ErrQueueTimeout（429）。
+	//
+	// 队列是**全局单队列、严格 FIFO**（不按模型拆）：队列里已经有人等号时，新到的
+	// 请求一律排到队尾，即使此刻正好有名额空着。代价是可能牺牲空闲模型的容量
+	// （m1 的队首会挡住只想要 m2 的请求），这是「不饿死队首」的固有取舍。
 	QueueCap int
 	// QueueWait 单次排队等待上限。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
 	QueueWait time.Duration
@@ -1150,10 +1154,13 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	p.mu.Lock()
 	var res AcquireResult
 	var err error
-	tried := false
+	// 提前算好「粘住的号此刻是否不可用」：队列非空时不会走 tryAcquireLocked，
+	// 但早退路径（队满/排队超时/ctx 取消/排队被热关）同样要把 StickyDropped
+	// 如实带回——handler 靠它解绑会话，丢了会让粘性会话一直粘在不可用号上重试。
+	dropped := p.stickyDroppedLocked(req, p.now())
 	if len(p.waitQ) == 0 {
-		tried = true
 		res, err = p.tryAcquireLocked(req)
+		dropped = res.StickyDropped
 		if err == nil || !errors.Is(err, ErrCapacity) {
 			p.mu.Unlock()
 			return res, err
@@ -1161,17 +1168,13 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 	}
 	// 到这里有两种情况：队列非空（必须排队），或队列空但容量满。
 	// 只有「有健康号但容量满」才排队；没开排队 → 直接 429。
-	// 注意把 res 原样带回：粘性命中失败时 StickyDropped 要传给调用方（解绑会话）。
 	if p.lim.QueueCap <= 0 {
 		p.mu.Unlock()
-		if !tried {
-			return res, ErrCapacity
-		}
-		return res, err
+		return AcquireResult{StickyDropped: dropped}, ErrCapacity
 	}
 	if len(p.waitQ) >= p.lim.QueueCap {
 		p.mu.Unlock()
-		return res, ErrQueueFull
+		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
 	}
 	// 入队：序号单调递增，队列本身按到达顺序排列。只有队首允许在唤醒后抢号，
 	// 这是「严格 FIFO」的落点——后来的等待者即使先被调度也拿不到名额。
@@ -1199,14 +1202,22 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		select {
 		case <-ctx.Done():
 			// 调用方取消：撤队（waiters 由 defer 减掉），把 ctx 错误交给上层静默处理。
+			// 早退同样要带 StickyDropped：持锁按**此刻**状态重算（等待期间号可能恢复）。
+			p.mu.Lock()
+			res = p.stickyOnFailLocked(req)
+			p.mu.Unlock()
 			return res, ctx.Err()
 		case <-deadline.C:
+			p.mu.Lock()
+			res = p.stickyOnFailLocked(req)
+			p.mu.Unlock()
 			return res, ErrQueueTimeout
 		case <-ch:
 		}
 		p.mu.Lock()
 		// 排队期间可能被热改成「关排队」：如实回容量满，不再无限等。
 		if p.lim.QueueCap <= 0 {
+			res = p.stickyOnFailLocked(req)
 			p.mu.Unlock()
 			return res, ErrCapacity
 		}
@@ -1225,6 +1236,12 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		ch = p.notifyLocked()
 		p.mu.Unlock()
 	}
+}
+
+// stickyOnFailLocked 早退路径的返回值：带上**此刻**的 StickyDropped（持锁）。
+// 等待期间粘住的号可能恢复，所以按返回时刻重算而不是复用入队时的快照。
+func (p *Pool) stickyOnFailLocked(req AcquireRequest) AcquireResult {
+	return AcquireResult{StickyDropped: p.stickyDroppedLocked(req, p.now())}
 }
 
 // queueHeadLocked 该序号是否是队首（严格 FIFO 的判据，持锁）。
@@ -1263,6 +1280,29 @@ func (p *Pool) wakeLocked() {
 		close(p.notifyCh)
 	}
 	p.notifyCh = make(chan struct{})
+}
+
+// stickyDroppedLocked 本次请求里「粘住的号」是否已被丢弃（持锁，纯读、不占名额）。
+//
+// 为什么要单独有这么一个判定：AcquireLease 有几条**没走到 tryAcquireLocked** 的
+// 早退路径（队满、排队超时、ctx 取消、排队被热关）。它们同样要把 StickyDropped
+// 如实带回——handler 靠它解绑会话，丢了粘性会话就会一直粘在不可用号上反复失败。
+//
+// 口径与 tryAcquireLocked 内部完全一致：
+//   - 没有粘性 / 本轮已经试过这个号（req.Tried）→ 不算丢弃（false）；
+//   - 号不存在，或 canTakeLocked 不通过（冷却/禁用/日上限/地区不符/容量闸）→ true。
+//
+// 注意 canTakeLocked 含容量闸，所以「池子满」也算粘性不可用——这是改造前
+// 父版本的既有语义（父版本第一次 tryAcquire 就按同一口径算出 true）。
+func (p *Pool) stickyDroppedLocked(req AcquireRequest, now time.Time) bool {
+	if req.Sticky == "" || req.Tried[req.Sticky] {
+		return false
+	}
+	e, ok := p.byUID[req.Sticky]
+	if !ok {
+		return true
+	}
+	return !p.canTakeLocked(e, req.Realm, req.Model, now)
 }
 
 // tryAcquireLocked 单次取号（持锁）：粘性命中优先，否则按权重挑。

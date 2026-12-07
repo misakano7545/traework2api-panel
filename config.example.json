@@ -41,7 +41,11 @@
     "degrade_cooldown_max": "2h",
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5,
-    "expiring_soon": "168h"
+    "expiring_soon": "168h",
+    "global_max_in_flight": 0,
+    "model_max_in_flight": 0,
+    "queue_cap": 0,
+    "queue_wait": "0s"
   },
   "session_sticky": {
     "enabled": true,

@@ -154,7 +154,7 @@ go build -o tw2api ./cmd/server
 | `cooldown` | `plan_credit`（1005 硬冷却，Trae 扩展）、`soft_rate` + `soft_rate_max`（限流指数退避封顶） |
 | `schedule` | `checkin_hours` / `keepalive_hours` 时点数组 + `*_enabled` 开关，`balance_refresh_*` 周期刷余额 |
 | `upstream` | 超时三元组（短请求 / 首字节 / 流内空闲）+ `user_agent` / `client_version` 覆盖 |
-| `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口 |
+| `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口、**有界排队**（见下） |
 | `session_sticky` | 会话粘性开关 / TTL / GC 周期 |
 | `prompt` | 系统提示词改写模式与文件 |
 
@@ -174,6 +174,45 @@ go build -o tw2api ./cmd/server
 （共享状态）、`features.sanitize_blacklist_fingerprints`、`pool.max_in_flight_global`、
 `pool.cost_explore_interval`（成本分层探索）、`upstream.device_token*/cli_version` 未提供——
 写成空壳字段只会让人以为改了有效果。
+
+## 有界排队（`pool.queue_cap` / `pool.queue_wait`）
+
+默认 `queue_cap=0`：容量满直接回 429，不排队（与旧版一致）。设成大于 0 后，
+容量满的请求会进队列等号，等到号就继续，等到超时或队满才回 429。
+
+```json
+"pool": {
+  "global_max_in_flight": 8,
+  "model_max_in_flight": 2,
+  "queue_cap": 16,
+  "queue_wait": "3s"
+}
+```
+
+| 键 | 含义 |
+|---|---|
+| `pool.global_max_in_flight` | 全池在途上限（0 = 不限） |
+| `pool.model_max_in_flight` | 单账号 × 单模型在途上限（0 = 不限） |
+| `pool.queue_cap` | 队列人数上限（0 = 不排队，默认） |
+| `pool.queue_wait` | 单次排队最长等待（空/`0s` 且开了排队 → 默认 `10s`） |
+
+**排队语义（全局严格 FIFO，务必先读这段）**：
+
+1. **只有一条全局队列**，不按模型分队列。队列里已经有人等号时，新到的请求一律
+   排到队尾，**即使此刻正好有名额空着**。这样名额永远先给队首，后来的请求无法
+   靠「抢先拿锁」插队（否则持续流量下队首会被反复插队直到超时饿死）。
+2. **代价是可能牺牲空闲模型的容量**：模型 `A` 的在途名额占满、队列里有人在等 `A`
+   时，一个只想要 `B` 的请求（而 `B` 明明有空闲号）也要排在同一条队里，
+   `queue_cap` 满了甚至直接 429。这是「全局严格 FIFO」的固有取舍，不是 bug。
+   需要按模型隔离吞吐时，应调大 `global_max_in_flight` 或调小
+   `model_max_in_flight`，而不是指望队列分模型。
+3. **`queue_cap` 的触发条件**是「队列人数」而不是「全池在途数」：队列人数已达
+   `queue_cap` 时新请求立刻回 `429`（`ErrQueueFull`）；排队超过 `queue_wait`
+   回 `429`（`ErrQueueTimeout`）；请求方 `ctx` 取消则按取消处理并撤队。
+4. 排队期间**不持锁**，每轮被唤醒后重新检查自己是不是队首；撤队按自己的序号
+   精确摘除，不会误删别人的排队位、也不会把别人的名额算到自己头上。
+5. 容量闸全关（`global_max_in_flight` / `model_max_in_flight` / `queue_cap`
+   都是 0）时，容量满沿用旧语义回 `503`，不走排队。
 
 ## 发版
 
