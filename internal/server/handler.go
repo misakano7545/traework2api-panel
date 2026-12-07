@@ -116,6 +116,9 @@ type Handler struct {
 	// 冻结一版不可变快照；跨区回退只能拿它当「目标地区有这个模型」的证据。
 	// 与 dynamicModelsCache 不同：那是可变在线索引，这是请求内固定版本的只读副本。
 	realmCat realmCatalogHolder
+
+	// fallback 出口回退有向图 + 策略（方案 E 第 2/3 层）。零值 = 空图 = 关闭。
+	fallback fallbackState
 }
 
 // NewHandler 构建 handler。
