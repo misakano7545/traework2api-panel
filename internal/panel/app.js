@@ -315,6 +315,10 @@ function filterAccounts(list) {
   return list.filter(keep);
 }
 
+// 选号管线是否开启（overview.pipeline_enabled）：关闭时人工权重配了也不参与选号，
+// 所以整块控件都不渲染，避免「配了却没生效」的误解。
+let pipelineOn = false;
+
 function renderAccounts(raw) {
   const list = filterAccounts(raw);
   const tb = $('accBody');
@@ -359,6 +363,17 @@ function renderAccounts(raw) {
     if (!a.disabled) acts.push('<button class="xs danger" data-a="disable" data-u="' + esc(a.uid) + '">禁用</button>');
     if (!a.paused) acts.push('<button class="xs" data-a="pause" data-u="' + esc(a.uid) + '" title="不上对话流量；签到/保活/领权益照常">暂停选号</button>');
     if (a.paused) acts.push('<button class="xs" data-a="unpause" data-u="' + esc(a.uid) + '">恢复选号</button>');
+    // 人工权重（方案 C 的 manual 表）：只在管线开启时出现——关闭时写了不生效。
+    // 输入框里是「已生效」的值（服务端回读，超上限已被夹到 100），旁边顺带摊开
+    // 60s 份额窗与欠服务度，方便判断该不该动手。
+    if (pipelineOn && !a.disabled) {
+      const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
+        + ' 60s 份额窗 ' + (a.window_count || 0) + ' 次'
+        + (a.ema ? ' · 平滑权重 ' + Number(a.ema).toFixed(3) : '')
+        + (a.under_service ? ' · 欠服务度 ' + Number(a.under_service).toFixed(3) + '（越小越优先）' : '');
+      acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
+        + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
+    }
     acts.push('<button class="xs danger" data-a="remove" data-u="' + esc(a.uid) + '">移除</button>');
     return '<tr class="' + cls + '"><td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.remark || a.nickname || a.uid) +
@@ -495,6 +510,7 @@ async function loadOverview(quiet) {
     // 资料缓存与分组下拉：分组名只来自账号行（服务端按 UID 的 profiles.json 汇总），
     // 这里按字典序去重，末尾固定补「未分组」。
     accCache = list;
+    pipelineOn = !!d.pipeline_enabled;
     accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
     const gsel = $('accGroup');
     if (gsel) {
@@ -2076,6 +2092,33 @@ function checkinMsg(rs, accounts) {
     } catch (e) { toast(e.message, 'err'); }
     finally { b.disabled = false; loadOverview(true); }
   };
+  // 人工权重的「失焦保存」：委托在 tbody 上（行是每轮 overview 重建的，绑到行上会丢）。
+  // 只有值真的变了才发请求，避免每点一次表格就刷一轮 POST。
+  $('accBody').addEventListener('change', async ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    const u = inp.dataset.u;
+    const raw = (inp.value || '').trim();
+    const v = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(v) || v < 0) {
+      toast('权重必须是 >= 0 的数字', 'err');
+      loadOverview(true);   // 回读服务端值，把非法输入抹掉
+      return;
+    }
+    const acc = (accCache || []).find(x => String(x.uid) === String(u));
+    if (acc && Number(acc.manual_weight || 0) === v) return;  // 没变，不打扰
+    inp.disabled = true;
+    try {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/weight',
+        { method: 'POST', body: JSON.stringify({ weight: v }) });
+      const applied = Number(r.manual_weight || 0);
+      toast(applied > 0
+        ? '人工权重已设为 ' + applied + (applied !== v ? '（已按上限夹取）' : '')
+        : '已取消人工权重', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { inp.disabled = false; loadOverview(true); }
+  });
+
   $('accBody').addEventListener('click', async ev => {
     const b = ev.target.closest('button[data-a]');
     if (!b) return;

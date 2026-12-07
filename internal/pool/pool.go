@@ -693,6 +693,58 @@ func (p *Pool) ManualWeight(uid string) float64 {
 	return p.sel.manual.weight[uid]
 }
 
+// SelectionTableSnapshot 单张选号表的只读视图（面板/诊断用）。
+//
+// Weight 是表里的原始权重（manual 表就是运维配置的人工权重）；EMA 是
+// pickLayerLocked 实际使用的平滑权重 value(key, 0)；UnderService 与它同式：
+// (60s 窗口计数 + 1) / EMA——同一层内这个值越小越「欠服务」，会被优先选中。
+type SelectionTableSnapshot struct {
+	Weight       float64 `json:"weight,omitempty"`
+	WindowCount  int     `json:"window_count,omitempty"`
+	UnderService float64 `json:"under_service,omitempty"`
+	EMA          float64 `json:"ema,omitempty"`
+}
+
+// SelectionSnapshot 一个账号在三张选号表（manual/expiry/remaining）里的只读快照。
+type SelectionSnapshot struct {
+	Manual    SelectionTableSnapshot `json:"manual"`
+	Expiry    SelectionTableSnapshot `json:"expiry"`
+	Remaining SelectionTableSnapshot `json:"remaining"`
+}
+
+// snapshotSelTableLocked 读一张表的现状（调用方持 p.mu）。
+func snapshotSelTableLocked(t *selTable, key string, now time.Time) SelectionTableSnapshot {
+	ema := t.value(key, 0)
+	s := SelectionTableSnapshot{
+		Weight:      t.weight[key],
+		WindowCount: t.count(key, now),
+		EMA:         ema,
+	}
+	if ema > 0 {
+		s.UnderService = (float64(s.WindowCount) + 1) / ema
+	}
+	return s
+}
+
+// SelectionSnapshot 取账号的三表只读快照。
+//
+// manual/expiry 用 uid 作键；remaining 是 uid×model 复合键，这里取 model 为空的
+// 那一格（探询/无模型占用）。管线关闭时返回全零：面板字段带 omitempty，
+// 未开管线时接口形状与旧版逐字节一致。
+func (p *Pool) SelectionSnapshot(uid string) SelectionSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.sel == nil || !p.lim.SelectionPipeline {
+		return SelectionSnapshot{}
+	}
+	now := time.Now()
+	return SelectionSnapshot{
+		Manual:    snapshotSelTableLocked(p.sel.manual, uid, now),
+		Expiry:    snapshotSelTableLocked(p.sel.expiry, uid, now),
+		Remaining: snapshotSelTableLocked(p.sel.remaining, remainingKey(uid, ""), now),
+	}
+}
+
 // Limits 当前池参数快照（面板/日志用）。
 func (p *Pool) Limits() Limits {
 	p.mu.RLock()

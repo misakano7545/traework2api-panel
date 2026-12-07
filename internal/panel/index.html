@@ -291,6 +291,10 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .rate-limit span { color: var(--ink-2); }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
 .acts button { padding: 3.5px 8px; font-size: 12.5px; white-space: nowrap; flex: none; }
+/* 人工权重（方案 C）：行内小输入框 + 设权重按钮，只占一行不换行 */
+.wgt { display: inline-flex; gap: 4px; align-items: center; }
+.wgt-inp { width: 58px; padding: 3px 5px; font-size: 12.5px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg2); color: var(--fg); }
 
 .empty { padding: 40px 20px; text-align: center; color: var(--ink-3); }
 .empty .big { font-size: 14px; color: var(--ink-2); margin-bottom: 6px; }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -112,6 +113,8 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/rotate-device", p.withAuth(p.accountRotateDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/rotate-device-all", p.withAuth(p.rotateDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
+	// 人工权重（方案 C 的三张表之一）：面板唯一的入口。0 = 取消配置。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/weight", p.withAuth(p.accountWeight))
 	// 资料是面板本地维护的展示信息，与凭证、运行状态互不影响，因此单独走 PATCH。
 	p.mux.HandleFunc("PATCH /panel/api/accounts/{uid}/profile", p.withAuth(p.accountProfile))
 	// 运维单号动作与批量导入（见 ops.go）。导入端点收「回调链接」或「凭证 JSON」裸文本。
@@ -241,6 +244,13 @@ type accountRow struct {
 	// 混在一起会让所有读 Status 的地方都多背两个展示字段。
 	Remark string `json:"remark,omitempty"`
 	Group  string `json:"group,omitempty"`
+	// 方案 C 选号管线摘要（manual 表，管线关闭时全零 → omitempty 让旧接口形状不变）。
+	// manual_weight=配置的人工权重；window_count=60s 份额窗计数；
+	// under_service=(计数+1)/EMA（越小越欠服务）；ema=平滑权重。
+	ManualWeight float64 `json:"manual_weight,omitempty"`
+	WindowCount  int     `json:"window_count,omitempty"`
+	UnderService float64 `json:"under_service,omitempty"`
+	EMA          float64 `json:"ema,omitempty"`
 }
 
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) { p.writeOverview(w, nil) }
@@ -265,6 +275,13 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 	rows := make([]accountRow, len(list))
 	for i, st := range list {
 		rows[i] = accountRow{Status: st}
+		// 选号摘要只在管线开启时填充（关闭时 SelectionSnapshot 返回全零，字段被 omitempty 省掉）。
+		if sel := p.cfg.Pool.SelectionSnapshot(st.UID); sel.Manual != (pool.SelectionTableSnapshot{}) {
+			rows[i].ManualWeight = sel.Manual.Weight
+			rows[i].WindowCount = sel.Manual.WindowCount
+			rows[i].UnderService = sel.Manual.UnderService
+			rows[i].EMA = sel.Manual.EMA
+		}
 		if a := p.cfg.Pool.AuthByUID(st.UID); a != nil {
 			rows[i].DeviceID = upstream.UGDeviceID(a)
 			rows[i].DeviceSeed = a.DeviceSeedValue()
@@ -328,6 +345,9 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 		// 实测 2026-12-07：18 号 12651 请求，Gini 0.4318 / 峰均比 3.85x / Top1 21.4%
 		// ——之前面板上没有任何数字能暴露"调度偏心"这件事。
 		"fairness": fairnessOf(rows),
+		// 选号管线是否开启：前端据此决定要不要显示「人工权重」输入框
+		// （管线关闭时权重配了也不参与选号，显示会误导）。
+		"pipeline_enabled": p.cfg.Pool.Limits().SelectionPipeline,
 	}
 	for k, v := range hostInfo {
 		body[k] = v
@@ -780,6 +800,82 @@ func (p *Panel) accountClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
 }
 
+// accountWeight 设置人工权重（方案 C 的 manual 表）。0 = 取消配置。
+//
+// 管线关闭时直接 409：manual 表只有管线会读，此时写进去既不生效也不可见，
+// 静默接受会让人以为「配了权重就按权重分流」，而实际仍走旧的加权随机。
+func (p *Panel) accountWeight(w http.ResponseWriter, r *http.Request) {
+	uid, ok := p.uidFrom(w, r)
+	if !ok {
+		return
+	}
+	if _, exists := p.cfg.Pool.Status(uid); !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if !p.cfg.Pool.Limits().SelectionPipeline {
+		writeErr(w, http.StatusConflict, "selection pipeline disabled")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body failed")
+		return
+	}
+	wgt, err := parseWeightPatch(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !p.cfg.Pool.SetManualWeight(uid, wgt) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	// 回读而不是回显入参：池内会把超过上限的值夹到 manualWeightCap，
+	// 前端要显示真正生效的那个数。
+	applied := p.cfg.Pool.ManualWeight(uid)
+	log.Printf("panel: manual weight uid=%s requested=%v applied=%v", uid, wgt, applied)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "manual_weight": applied})
+}
+
+// parseWeightPatch 只认 {"weight": <number>}，其余键一律拒绝：
+// 手滑多发一个字段却静默忽略，会让人以为改成功了（与 profile 的契约同口径）。
+func parseWeightPatch(raw []byte) (float64, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var body map[string]json.RawMessage
+	if err := dec.Decode(&body); err != nil {
+		return 0, fmt.Errorf("请求体不是合法 JSON 对象")
+	}
+	if dec.More() {
+		return 0, fmt.Errorf("请求体只能有一个 JSON 对象")
+	}
+	rawW, ok := body["weight"]
+	if !ok {
+		return 0, fmt.Errorf("缺少 weight 字段")
+	}
+	for k := range body {
+		if k != "weight" {
+			return 0, fmt.Errorf("不认识的字段 %q（只认 weight）", k)
+		}
+	}
+	var num json.Number
+	if err := json.Unmarshal(rawW, &num); err != nil {
+		return 0, fmt.Errorf("weight 必须是数字")
+	}
+	v, err := num.Float64()
+	if err != nil {
+		return 0, fmt.Errorf("weight 必须是数字")
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("weight 必须是有限数字")
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("weight 不能为负（0 = 取消配置）")
+	}
+	return v, nil
+}
+
 // accountProfile 改本地资料（备注名 / 分组）。契约见 profile 包注释：
 // 字段缺失 = 不改；"" = 清空；null / {} / 未知字段一律 400。
 // 资料只是展示信息，不动凭证与运行状态——所以单独一条 PATCH，不挂在现有的
@@ -1036,7 +1132,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
-
 
 // fairnessOf 从账号行提取请求数，算均衡指标。
 // 只取有成功/失败记录（SuccessCount+ErrTotal>0）的号：从未被选中的号请求数为 0，
