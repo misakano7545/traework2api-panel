@@ -385,9 +385,11 @@ function renderAccounts(raw) {
     // 60s 份额窗与欠服务度，方便判断该不该动手。
     if (pipelineOn && !a.disabled) {
       const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
-        + ' 60s 份额窗 ' + (a.window_count || 0) + ' 次'
-        + (a.ema ? ' · 平滑权重 ' + Number(a.ema).toFixed(3) : '')
-        + (a.under_service ? ' · 欠服务度 ' + Number(a.under_service).toFixed(3) + '（越小越优先）' : '');
+        + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
+        + (a.ema != null ? ' · 平滑权重 ' + Number(a.ema).toFixed(3) : '')
+        // 0 是有效且最该被看见的值（越小越优先）：旧写法 `a.under_service ?` 会把
+        // 0 当成「没有这个字段」，最欠服务的号反而藏起来。
+        + (a.under_service != null ? ' · 欠服务度 ' + Number(a.under_service).toFixed(3) + '（越小越优先）' : '');
       acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
         + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
     }
@@ -474,9 +476,52 @@ function applyExpToggle() {
   btn.textContent = (expOpen ? '收起其余 ' : '其余 ') + n + ' 个账号' + (expOpen ? '' : '，展开');
 }
 
+// ── 轮询并发保护（A1）────────────────────────────────────────────
+// 5s 轮询与手动刷新会并发：慢响应晚到如果直接写 DOM，会把新数据覆盖成旧状态。
+// seq 单调递增，响应回来只认「当前最后一次请求」；quiet（轮询）在途时直接跳过，
+// 避免慢接口排队堆积。non-quiet（点刷新/动作后）照常发起，由 seq 保证最新者胜。
+let ovSeq = 0, ovBusy = false, usSeq = 0, usBusy = false;
+
+// 数据新鲜度（A2）：quiet 失败时没有任何提示，用户会把几分钟前的数字当实时。
+// 顶部 banner 常驻到下一次成功，不用 toast（3.6s 就没了）。
+const freshAt = { overview: 0, usage: 0 };
+const staleSrc = {};
+function fmtClock(ts) {
+  return new Date(ts).toTimeString().slice(0, 8);
+}
+function syncStaleBanner() {
+  const b = $('staleBanner');
+  if (!b) return;
+  const srcs = Object.keys(staleSrc);
+  if (!srcs.length) {
+    b.hidden = true;
+    b.textContent = '';
+    b.removeAttribute('title');
+    return;
+  }
+  let last = 0;
+  for (const s of srcs) last = Math.max(last, freshAt[s] || 0);
+  b.hidden = false;
+  b.textContent = '⚠ 数据已过期（最后成功 ' + (last ? fmtClock(last) : '—') + '）';
+  b.title = srcs.map(s => (s === 'overview' ? '账号池' : '用量') + '：' + staleSrc[s].msg).join('\n');
+}
+function markFresh(src) {
+  freshAt[src] = Date.now();
+  delete staleSrc[src];
+  syncStaleBanner();
+}
+function markStale(src, err) {
+  staleSrc[src] = { msg: err ? String(err.message || err) : '' };
+  syncStaleBanner();
+}
+
 async function loadOverview(quiet) {
+  if (quiet && ovBusy) return;           // 轮询去重：上一次还没回来就不再压一条
+  const seq = ++ovSeq;
+  ovBusy = true;
   try {
     const d = await api('overview');
+    if (seq !== ovSeq) return;           // 旧响应：已有更新的请求发出，直接丢弃
     const list = d.accounts || [];
     if (d.usage_hours) usageHours = d.usage_hours;
     $('sTotal').textContent = d.total;
@@ -542,7 +587,13 @@ async function loadOverview(quiet) {
       }
     }
     renderAccounts(list);
-  } catch (e) { if (!quiet) toast(e.message, 'err'); }
+    markFresh('overview');
+  } catch (e) {
+    if (seq === ovSeq) markStale('overview', e);
+    if (!quiet) toast(e.message, 'err');
+  } finally {
+    if (seq === ovSeq) ovBusy = false;
+  }
 }
 
 /* ── 模型 ─────────────────────────────────────────────────────────── */
@@ -860,6 +911,7 @@ function usStat(v, k, cls) {
 
 function renderRequestMetrics(m, entries) {
   m = m || {};
+  reqError = '';                 // 成功即清错误态（重试成功后表格必须恢复正常）
   const a = m.archive || {};
   $('reqStats').innerHTML =
     usStat(fmtTok(m.completed), '已完成') +
@@ -874,6 +926,17 @@ function renderRequestMetrics(m, entries) {
     : '仅内存指标，JSONL 归档已关闭';
 
   reqEntries = entries || [];
+  renderRequestTable();
+}
+
+// 请求记录接口失败：清掉上一轮的统计卡（否则数字继续留在页面上，看起来像本轮结果），
+// 表格区渲染原因 + 重试。重试走 loadLogs（顺带刷新运行日志）。
+function renderRequestError(err) {
+  reqError = err ? String(err.message || err) : '未知错误';
+  reqEntries = [];
+  $('reqStats').innerHTML = '';
+  $('reqNote').textContent = '请求记录接口读取失败';
+  $('reqNote').className = 'note src-off';
   renderRequestTable();
 }
 
@@ -921,9 +984,21 @@ function reqCreditCell(e) {
 }
 
 function renderRequestTable() {
-  const list = reqEntries.filter(e => reqMatch(e));
   const tb = $('reqBody');
   if (!tb) return;
+  // 接口失败优先显示错误态：此时 reqEntries 是上一轮残留，拿它渲染会让「接口坏了」
+  // 看起来像「数据就是这样」。只有成功且确实为空才说「暂无」。
+  if (reqError) {
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
+      '<div class="big" style="color:var(--bad)">读取失败：' + esc(reqError) + '</div>' +
+      '<button class="xs" id="btnReqRetry">重试</button></td></tr>';
+    const rb = $('btnReqRetry');
+    if (rb) rb.onclick = loadLogs;
+    $('reqCount').textContent = '读取失败';
+    $('reqCount').className = 'note src-off';
+    return;
+  }
+  const list = reqEntries.filter(e => reqMatch(e));
   tb.innerHTML = list.map(e => {
     const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
     const ip = e && e.client_ip ? e.client_ip : '';
@@ -984,6 +1059,9 @@ function requestLogText(e) {
 let reqQTimer = null;
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
+// 请求记录接口的错误文本（空 = 上一轮成功）。与 reqEntries 分开存：失败时 entries
+// 可能还是上一轮的残留，不能拿它冒充本轮结果。
+let reqError = '';
 function bindRequestLogControls() {
   if ($('reqQ')) $('reqQ').oninput = () => {
     clearTimeout(reqQTimer);
@@ -1010,17 +1088,23 @@ async function loadLogs() {
   const rq = trangeQuery('reqRange');
   rq.set('limit', limit);
   try {
-    const [d, requestRows] = await Promise.all([
-      api('logs'),
-      api('request_logs?' + rq.toString()).catch(() => ({ metrics: {}, entries: [] })),
-    ]);
-    // 条目一律用服务端这一次返回的 entries：本仓 /panel/api/request_logs 在归档关闭时
-    // 会**自己**回落到进程内最近事件并按同一套条件筛选（见 internal/panel/panel.go）。
-    // 与 WB 面板唯一的差别就在这里——WB 的后端在归档关闭时不回落（回空），所以它必须
-    // 自己改读 metrics.recent；本仓读了就会把筛选条件之外的请求显示出来。
-    const metrics = requestRows.metrics || {};
-    const recent = requestRows.entries || [];
-    renderRequestMetrics(metrics, recent);
+    // 请求记录单独 catch：失败必须如实显示「读取失败」，不能吞成空数组——
+    // 那会让「接口坏了」和「真的没有请求」长得一模一样（旧实现就是这个 bug）。
+    const reqP = api('request_logs?' + rq.toString()).then(
+      rows => ({ ok: true, rows }),
+      err => ({ ok: false, err }));
+    const [d, reqRes] = await Promise.all([api('logs'), reqP]);
+    if (reqRes.ok) {
+      // 条目一律用服务端这一次返回的 entries：本仓 /panel/api/request_logs 在归档关闭时
+      // 会**自己**回落到进程内最近事件并按同一套条件筛选（见 internal/panel/panel.go）。
+      // 与 WB 面板唯一的差别就在这里——WB 的后端在归档关闭时不回落（回空），所以它必须
+      // 自己改读 metrics.recent；本仓读了就会把筛选条件之外的请求显示出来。
+      const metrics = reqRes.rows.metrics || {};
+      const recent = reqRes.rows.entries || [];
+      renderRequestMetrics(metrics, recent);
+    } else {
+      renderRequestError(reqRes.err);
+    }
     const all = d.entries || [];
     const entries = all.filter(e => logCh === 'all' || e.ch === logCh);
     box.innerHTML = entries.length
@@ -1361,11 +1445,19 @@ function renderUsage(d) {
 }
 
 async function loadUsage(quiet) {
+  if (quiet && usBusy) return;            // 轮询去重（同 loadOverview）
+  const seq = ++usSeq;
+  usBusy = true;
   try {
     const d = await api('usage?hours=' + encodeURIComponent(usHours));
+    if (seq !== usSeq) return;            // 旧响应丢弃
     renderUsage(d);
+    markFresh('usage');
   } catch (e) {
+    if (seq === usSeq) markStale('usage', e);
     if (!quiet) toast('读取用量失败：' + e.message, 'err');
+  } finally {
+    if (seq === usSeq) usBusy = false;
   }
 }
 
