@@ -422,3 +422,74 @@ func TestQueueHeadQueueWaitTimeoutLetsNextTakeOver(t *testing.T) {
 	}
 	waitFor(t, 3*time.Second, func() bool { return p.TotalInFlight() == 0 && p.Waiters() == 0 })
 }
+
+// ── 按模型分道（pool.queue_per_model）──────────────────────────────────
+//
+// 缺陷现场（codex 审查，已核实）：waitQ 是**全局单队列**，且队首必须
+// tryAcquireLocked 成功才能出队；而 model_max_in_flight 是**账号×模型**闸。
+// 于是「模型 A 满额」的队首会一直重试失败、继续占着队首，模型 B 明明有空闲
+// 名额也只能排在它后面一起等——head-of-line blocking；生产表现为一个模型
+// 排队时其它模型也闲置等到 429。
+//
+// 下面的不变量就是修复目标：**队首门控只在同一模型的车道内生效**。
+
+type leaseResult struct {
+	lease *Lease
+	err   error
+}
+
+// TestQueuePerModelHeadDoesNotBlockOtherModel —— 不变量：模型 A 的队首因
+// 「账号×模型闸」满额而等待时，模型 B（同一个号上该模型名额空闲）的请求必须
+// 立刻拿到租约；A 自己继续等，且 A 的名额腾出后必须被唤醒拿到（不丢唤醒）。
+func TestQueuePerModelHeadDoesNotBlockOtherModel(t *testing.T) {
+	p := queuePool(t)
+	p.SetQueuePerModel(true)
+	p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 8, QueueWait: 10 * time.Second})
+
+	// u1 上 m1 的名额占满：m1 的队首会一直因账号×模型闸失败。
+	held := mustAcquireSticky(t, p, "u1", "m1")
+
+	aCh := make(chan leaseResult, 1)
+	go func() {
+		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
+		aCh <- leaseResult{res.Lease, err}
+	}()
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
+
+	// B 要 m2：u1 的 m2 名额是空的。修复前它排在 m1 队首后面，等到 ctx 超时。
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	res, err := p.AcquireLease(ctx, AcquireRequest{Model: "m2"})
+	if err != nil {
+		t.Fatalf("m2 有空闲名额却被 m1 的队首堵住（head-of-line blocking）: %v", err)
+	}
+	if res.Auth.UID != "u1" {
+		t.Fatalf("应拿到 u1，实得 %s", res.Auth.UID)
+	}
+	if n := p.TotalInFlight(); n != 2 {
+		t.Fatalf("m1 占位 + m2 租约应各有 1 个在途，got %d", n)
+	}
+	// B 的成功不等于把 A 放行：A 的模型确实满，必须还在等。
+	if n := p.Waiters(); n != 1 {
+		t.Fatalf("m1 的队首应继续排队（Waiters=1），got %d", n)
+	}
+	select {
+	case r := <-aCh:
+		t.Fatalf("m1 的队首被提前放行: %+v", r)
+	default:
+	}
+	p.ReleaseLease(res.Lease)
+
+	// 释放 m1 名额：队首必须被唤醒并拿到（等待期间没丢唤醒）。
+	p.ReleaseLease(held)
+	select {
+	case r := <-aCh:
+		if r.err != nil {
+			t.Fatalf("m1 名额腾出后队首应拿到租约，got %v", r.err)
+		}
+		p.ReleaseLease(r.lease)
+	case <-time.After(3 * time.Second):
+		t.Fatal("m1 名额腾出后队首没被唤醒（丢唤醒）")
+	}
+	waitFor(t, 3*time.Second, func() bool { return p.Waiters() == 0 && p.TotalInFlight() == 0 })
+}

@@ -2,7 +2,10 @@ package pool
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"traework2api/internal/auth"
 )
@@ -124,5 +127,153 @@ func TestRemoveFreesSlotForNewAccount(t *testing.T) {
 	p.ReleaseLease(held) // 迟到释放是 no-op
 	if n := p.TotalInFlight(); n != 0 {
 		t.Fatalf("最终应归零，got %d", n)
+	}
+}
+
+// TestRemoveReleaseRaceKeepsInFlightInvariants —— 不变量：并发 Remove / ReleaseLease /
+// AcquireLease 交错时，全池在途计数既不会减穿（负值 = 同一名额被结清两次），
+// 也不会超过「同时在手的租约数」；收尾后必须归零，且不残留排队者。
+//
+// 为什么用计数不变量而不是 -race：仓库在 Windows 上跑不了 -race（任务书约束），
+// 而这里要防的正是「detach 结清 + 迟到的 Release 再减一次」这类重复计数，
+// 它必然表现为 total 变负或超过租约数——高并发 + 不变量断言能抓到。
+//
+// 两种排队模式都跑：关闭 = 历史全局单队列，开启 = 按模型分道（新增路径）。
+func TestRemoveReleaseRaceKeepsInFlightInvariants(t *testing.T) {
+	for _, perModel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queue_per_model=%v", perModel), func(t *testing.T) {
+			const (
+				workers = 16
+				iters   = 12
+				maxHold = workers // 每个 worker 同一时刻最多持 1 个租约
+			)
+			p := New("")
+			fixedPick(t, p)
+			uids := []string{"u0", "u1", "u2", "u3"}
+			for _, u := range uids {
+				p.Add(&auth.Auth{UID: u, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+				p.SetCredits(u, 1000)
+			}
+			p.SetQueuePerModel(perModel)
+			p.ApplyLimits(Limits{ModelMaxInFlight: 1, QueueCap: 64, QueueWait: 50 * time.Millisecond})
+
+			var (
+				badMu sync.Mutex
+				bad   string // 首个不变量违反的描述（goroutine 里不能用 t.Fatalf）
+			)
+			flagBad := func(format string, args ...any) {
+				badMu.Lock()
+				if bad == "" {
+					bad = fmt.Sprintf(format, args...)
+				}
+				badMu.Unlock()
+			}
+
+			stop := make(chan struct{})
+			var workersWG, auxWG sync.WaitGroup
+
+			// 采样者：只读不变量，不参与竞争；命中即退出。
+			auxWG.Add(1)
+			go func() {
+				defer auxWG.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if n := p.TotalInFlight(); n < 0 || n > maxHold {
+						flagBad("全池在途越界: %d（应在 [0,%d]）", n, maxHold)
+						return
+					}
+					for _, u := range uids {
+						for _, m := range []string{"m1", "m2"} {
+							if n := p.ModelInFlight(u, m); n < 0 || n > 1 {
+								flagBad("%s/%s 在途越界: %d（单号×单模型上限 1）", u, m, n)
+								return
+							}
+						}
+					}
+					time.Sleep(200 * time.Microsecond)
+				}
+			}()
+
+			// 删号者：反复 Remove + 重新 Add，制造「删号与在途租约同时存在」的窗口。
+			auxWG.Add(1)
+			go func() {
+				defer auxWG.Done()
+				victim := uids[0]
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					p.Remove(victim)
+					p.Add(&auth.Auth{UID: victim, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+					p.SetCredits(victim, 1000)
+					if i%8 == 7 {
+						time.Sleep(time.Millisecond) // 给 worker 留出「拿到旧 entry 租约」的窗口
+					}
+				}
+			}()
+
+			for w := 0; w < workers; w++ {
+				workersWG.Add(1)
+				go func(w int) {
+					defer workersWG.Done()
+					for i := 0; i < iters; i++ {
+						model := "m1"
+						if (w+i)%2 == 1 {
+							model = "m2"
+						}
+						ctx, cancel := context.WithTimeout(context.Background(),
+							p.Limits().QueueWait)
+						res, err := p.AcquireLease(ctx, AcquireRequest{
+							Model:  model,
+							Sticky: uids[(w+i)%len(uids)],
+						})
+						cancel()
+						if err == nil {
+							p.ReleaseLease(res.Lease)
+						}
+						// 双释放必须无害（幂等）：重复 Release 不得把计数减穿。
+						p.ReleaseLease(nil)
+					}
+				}(w)
+			}
+
+			// worker 全部结束后再停采样者与删号者（它们只认 stop，不能并进同一个 WaitGroup）。
+			finished := make(chan struct{})
+			go func() {
+				workersWG.Wait()
+				close(finished)
+			}()
+			select {
+			case <-finished:
+			case <-time.After(30 * time.Second):
+				close(stop)
+				t.Fatal("并发用例超时（可能有等待者没被唤醒）")
+			}
+			close(stop)
+			auxWG.Wait()
+
+			badMu.Lock()
+			msg := bad
+			badMu.Unlock()
+			if msg != "" {
+				t.Fatal(msg)
+			}
+			waitFor(t, 3*time.Second, func() bool {
+				return p.TotalInFlight() == 0 && p.Waiters() == 0
+			})
+			for _, u := range uids {
+				for _, m := range []string{"m1", "m2"} {
+					if n := p.ModelInFlight(u, m); n != 0 {
+						t.Fatalf("收尾后 %s/%s 仍残留 %d 个在途", u, m, n)
+					}
+				}
+			}
+		})
 	}
 }

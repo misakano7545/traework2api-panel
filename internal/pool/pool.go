@@ -460,6 +460,14 @@ type Pool struct {
 	// waitQ 当前等待者的序号队列，按到达顺序排列（严格 FIFO）。队列长度即
 	// Waiters()，也是 QueueCap 的容量口径。持 p.mu 改。
 	waitQ []uint64
+	// queuePerModel 有界排队是否按上游模型分道（pool.queue_per_model，缺省 false）。
+	//
+	// false = 历史语义：全局单队列严格 FIFO（waitQ），行为逐字节不变。
+	// true  = 每个模型一条自己的 FIFO 车道（waitQByModel）：模型 A 的队首因
+	// 		   「账号×模型闸」满额而等待时，只堵 A 自己的车道，不会让模型 B
+	// 		   的请求跟着一起等（head-of-line blocking）。
+	// 持 p.mu 读写；只能经 SetQueuePerModel 翻转（翻转要迁移在队的等待者）。
+	queuePerModel bool
 	// notifyCh 容量变化广播。Release/降限/增删号时关闭并换新（wakeLocked），
 	// 等待者从旧 channel 收到关闭后重新检查队首资格。持 p.mu 操作；关闭即广播，不会丢唤醒。
 	notifyCh chan struct{}
@@ -641,6 +649,21 @@ func (p *Pool) SetDeferredBlame(on bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lim.DeferredBlame = on
+}
+
+// SetQueuePerModel 开关「有界排队按模型分道」（pool.queue_per_model，缺省 false）。
+//
+// 与 DeferredBlame/FailLadder/SelectionPipeline 同口径：bool 两态，不进
+// ApplyLimits（零值 ≠ 不改），调用点只有启动装配与面板保存。
+//
+// false = 历史语义：全局单队列严格 FIFO，行为逐字节不变。
+// true  = 每个上游模型一条自己的 FIFO 车道：某模型的队首因账号×模型闸满额而
+// 等待时，只堵自己的车道；别的模型有空闲名额就必须立刻放行（全池闸满时
+// 所有车道一起等）。
+func (p *Pool) SetQueuePerModel(on bool) {
+	p.mu.Lock()
+	p.queuePerModel = on
+	p.mu.Unlock()
 }
 
 // SetSelectionPipeline 开关多级选号管线（方案 C）。
