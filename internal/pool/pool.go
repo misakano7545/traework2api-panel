@@ -531,6 +531,57 @@ func (p *Pool) SetDeferredBlame(on bool) {
 	p.lim.DeferredBlame = on
 }
 
+// SetSelectionPipeline 开关多级选号管线（方案 C）。
+//
+// 与 DeferredBlame/FailLadder 同口径：bool 两态，不进 ApplyLimits（零值≠不改）。
+// 关闭 = 完全沿用旧加权随机抽签；打开 = 分层管线（selection.go）。
+func (p *Pool) SetSelectionPipeline(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lim.SelectionPipeline = on
+	if p.sel == nil && on {
+		p.sel = newSelectionState()
+	}
+	// 选号策略变化 → 唤醒排队者按新策略重算（等待者不缓存策略）。
+	p.wakeLocked()
+}
+
+// SetManualWeight 设置账号的人工权重（manual 表）：> 0 的号在人工权重层里
+// 独占抽签，按权重比例分流量；0 = 取消配置。上限 manualWeightCap（手滑写 1e9
+// 也不会把别人饿死）。返回 false = 账号不在池里。
+//
+// 只影响「同样通过硬闸的候选之间怎么分」：被禁用/冷却/日上限/模型冷却/容量闸
+// 挡掉的号即使配了权重也进不了候选集。
+func (p *Pool) SetManualWeight(uid string, w float64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.byUID[uid]; !ok {
+		return false
+	}
+	if p.sel == nil {
+		p.sel = newSelectionState()
+	}
+	if w <= 0 {
+		p.sel.manual.forget(uid)
+		return true
+	}
+	if w > manualWeightCap {
+		w = manualWeightCap
+	}
+	p.sel.manual.weight[uid] = w
+	return true
+}
+
+// ManualWeight 读回人工权重（0 = 未配置）。
+func (p *Pool) ManualWeight(uid string) float64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.sel == nil {
+		return 0
+	}
+	return p.sel.manual.weight[uid]
+}
+
 // Limits 当前池参数快照（面板/日志用）。
 func (p *Pool) Limits() Limits {
 	p.mu.RLock()
@@ -569,6 +620,9 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		if !seen[uid] {
 			p.detachLocked(e)
 			delete(p.byUID, uid)
+			// 删号清表：目录扫描判定的「号没了」与 Remove 同口径，否则 uid 被
+			// 复用时继承旧的权重/份额窗。
+			p.sel.forget(uid)
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -662,9 +716,11 @@ func (p *Pool) PeekExcluding(tried map[string]bool) *auth.Auth {
 	defer p.mu.RUnlock()
 	// Peek 不占名额，因此不看全池闸：只读探询被「池满」挡住会让 /v1/models
 	// 在高峰期跟着 503，而它根本不需要占用任何在途名额。
-	now := time.Now()
+	now := p.now()
 	if cands, _ := p.pickCandidatesLocked(tried, "", "", now, false); len(cands) > 0 {
-		if e := p.chooseLocked(cands, now); e != nil {
+		// advance=false：只算不推进——不写三张表的平滑权重，也不记份额窗，
+		// 否则每次取模型列表都会污染选号分布（与「Peek 不占名额」同一个原则）。
+		if e := p.chooseLayerLocked(cands, now, "", "", false); e != nil {
 			return e.a
 		}
 	}
@@ -961,13 +1017,21 @@ func (p *Pool) wakeLocked() {
 func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 	now := p.now()
 	dropped := false
+	sticky := ""
 	if req.Sticky != "" && !req.Tried[req.Sticky] {
 		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, now) {
-			l := p.takeLocked(e, req.Model)
-			return AcquireResult{Auth: e.a, Lease: l}, nil
+			if !p.lim.SelectionPipeline {
+				// 旧路径：粘性命中即用。
+				l := p.takeLocked(e, req.Model)
+				return AcquireResult{Auth: e.a, Lease: l}, nil
+			}
+			// 管线路径：粘住的号交给 L1「健康粘性」层——它已在候选集里
+			// （canTakeLocked 通过 = 硬闸 + 容量闸都过），由管线统一出号。
+			sticky = req.Sticky
+		} else {
+			// 粘住的号不可用（冷却/禁用/日上限/容量/地区不符）→ 解绑，本轮重新分配。
+			dropped = true
 		}
-		// 粘住的号不可用（冷却/禁用/日上限/容量/地区不符）→ 解绑，本轮重新分配。
-		dropped = true
 	}
 	cands, blocked := p.pickCandidatesLocked(req.Tried, req.Realm, req.Model, now, true)
 	if len(cands) == 0 {
@@ -977,7 +1041,7 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 		}
 		return res, ErrNoHealthy
 	}
-	e := p.chooseLocked(cands, now)
+	e := p.chooseLayerLocked(cands, now, req.Model, sticky, true)
 	if e == nil {
 		return AcquireResult{StickyDropped: dropped}, ErrNoHealthy
 	}
@@ -1535,6 +1599,9 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 		return nil, false
 	}
 	delete(p.byUID, uid)
+	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
+	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
+	p.sel.forget(uid)
 	p.saveLocked()
 	return e.a, true
 }
