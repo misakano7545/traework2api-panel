@@ -31,6 +31,10 @@ const (
 	ErrNotFound                   // 404 → 短冷却 60s 不累计 errCount
 	ErrServer                     // 5xx
 	ErrClient                     // 其他 4xx
+	// ErrDeviceProofRequired 上游要求设备证明（20405），而本账号没有可用私钥。
+	// ★ 必须单列：它不是「凭证失效」，不能走 ErrSessionDead 那套禁用逻辑——
+	// 把账号禁掉只会让一个还能用的号彻底下线，而真正该做的是提示补私钥。
+	ErrDeviceProofRequired
 )
 
 // ErrNoIntlUG 国际版没有**签到**接口（实测两个国际域上 EpCheckin* 全 404）。
@@ -489,6 +493,12 @@ func exchangeReject(err error) error {
 	var ue *Error
 	if errors.As(err, &ue) {
 		if h := exchangeRejectHint(ue.Msg); h != "" {
+			// 20405 是「缺设备证明」，不是「凭证失效」。
+			// 归 SessionDead 会让 pool 把账号禁用：一个还能用的号就此彻底下线，
+			// 而真正该做的是提示补私钥。
+			if strings.Contains(ue.Msg, "20405") {
+				return &Error{Kind: ErrDeviceProofRequired, Status: ue.Status, Msg: h}
+			}
 			return &Error{Kind: ErrSessionDead, Status: ue.Status, Msg: h}
 		}
 	}
