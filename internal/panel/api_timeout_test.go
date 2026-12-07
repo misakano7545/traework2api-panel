@@ -72,7 +72,26 @@ const abortErr = () => new DOMException('aborted', 'AbortError');
 	}
 }
 
-// TestAPITimeoutTiers 钉住「超时分级」：快端点仍 15s 自愈，长跑批量端点按池大小
+// TestCheckinStatusUsesLongTierAndBusy 覆盖逐号串行的只读查询：
+// checkin_status 在服务端是 for range Pool.List() 逐号打上游，与 checkin 同属
+// 长跑档；按钮必须走 withBusy，否则上游劣化时既假超时又能连点并发两轮。
+func TestCheckinStatusUsesLongTierAndBusy(t *testing.T) {
+	raw, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	if !strings.Contains(src, "'checkin_status'") ||
+		!strings.Contains(src, "'accounts/rotate-device-all', 'checkin_status'") {
+		t.Fatal("checkin_status 必须登记在 LONG_RUN_PATHS（与 checkin 同档预算）")
+	}
+	if !strings.Contains(src, "withBusy($('btnCheckinState'), '查询签到中'") {
+		t.Fatal("btnCheckinState 必须走 withBusy（禁用+秒级文案+防重复点击）")
+	}
+	if strings.Contains(src, "$('btnCheckinState').onclick = async () => {\n    const b = $('btnCheckinState');") {
+		t.Fatal("旧实现（只 disabled、无计时/防重入）不应残留")
+	}
+}
 // 给足预算。用缩时注入验证机制本身，不真的等两分钟。
 func TestAPITimeoutTiers(t *testing.T) {
 	node, err := exec.LookPath("node")
@@ -85,16 +104,22 @@ const assert = require('assert');
 let accRaw = [];
 ` + block + `
 const abortErr = () => new DOMException('aborted', 'AbortError');
-// —— 口径断言：只有 4 条长跑 POST 放宽，其余（含带 query 的 GET）保持快预算 ——
+// —— 口径断言：长跑端点放宽，其余（含带 query 的 GET）保持快预算 ——
 assert.strictEqual(apiTimeoutFor('overview'), 40);
-assert.strictEqual(apiTimeoutFor('checkin'), 120000);
-assert.strictEqual(apiTimeoutFor('balance'), 120000);
-assert.strictEqual(apiTimeoutFor('keepalive'), 120000);
-assert.strictEqual(apiTimeoutFor('accounts/rotate-device-all'), 120000);
-assert.strictEqual(apiTimeoutFor('checkin?x=1'), 120000);
+assert.strictEqual(apiTimeoutFor('checkin'), 180000);
+assert.strictEqual(apiTimeoutFor('balance'), 180000);
+assert.strictEqual(apiTimeoutFor('keepalive'), 180000);
+assert.strictEqual(apiTimeoutFor('accounts/rotate-device-all'), 180000);
+assert.strictEqual(apiTimeoutFor('checkin_status'), 180000, '逐号串行查询也必须走长跑档');
+assert.strictEqual(apiTimeoutFor('checkin?x=1'), 180000);
 assert.strictEqual(apiTimeoutFor('usage?hours=72'), 40);
+// 下限自洽：典型 18 号按公式应得的预算必须 ≤ 下限，否则首屏 accRaw 未加载时
+// （落到下限）18 号池会被误判超时。
+assert.ok(LONG_RUN_BASE_MS + 18 * LONG_RUN_PER_ACCOUNT_MS <= LONG_RUN_MIN_MS,
+  '18 号公式预算 ' + (LONG_RUN_BASE_MS + 18 * LONG_RUN_PER_ACCOUNT_MS) + 'ms 必须 ≤ 下限 ' + LONG_RUN_MIN_MS + 'ms');
+assert.ok(longRunBudgetMs(18) <= LONG_RUN_MIN_MS, '18 号实际预算不得高于下限');
 accRaw = new Array(18).fill({});
-assert.strictEqual(apiTimeoutFor('checkin'), 138000, '18 号应给 30s+18*6s');
+assert.strictEqual(apiTimeoutFor('checkin'), LONG_RUN_MIN_MS, '18 号池按公式取预算');
 accRaw = new Array(1000).fill({});
 assert.strictEqual(apiTimeoutFor('balance'), 1800000, '上限 30min');
 console.log('budget ok');

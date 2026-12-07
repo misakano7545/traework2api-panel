@@ -74,15 +74,19 @@ addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 const API_TIMEOUT_MS = 15000;
 
 // ── 超时分级（长跑批量端点）──────────────────────────────────────
-// checkin / balance / keepalive / rotate-device-all 在服务端都是**同步串行循环**
-// （签到每号 3s gap + 0~3s jitter，18 个号就是 51~102s）。统一 15s 会让面板在
+// checkin / balance / keepalive / rotate-device-all / checkin_status 在服务端都是
+// **同步串行循环**（签到每号 3s gap + 0~3s jitter，18 个号就是 51~102s；
+// checkin_status 也是 for range Pool.List() 逐号打上游）。统一 15s 会让面板在
 // 服务端仍在正常干活时报「失败」：用户再点一次还会被 checkinRunLock 挡回，
 // 看起来像「点了没反应」。所以这几条按池大小估预算，其余端点（含全部轮询 GET）
 // 保持 15s——A1 的挂起自愈不受影响。
-const LONG_RUN_PATHS = ['checkin', 'balance', 'keepalive', 'accounts/rotate-device-all'];
+const LONG_RUN_PATHS = ['checkin', 'balance', 'keepalive', 'accounts/rotate-device-all', 'checkin_status'];
 const LONG_RUN_PER_ACCOUNT_MS = 6000;   // 每号上限：3s gap + 3s jitter
 const LONG_RUN_BASE_MS = 30000;         // 网络/上游慢响应的余量
-const LONG_RUN_MIN_MS = 120000;         // 空池也要留够一次真实批量
+// 下限必须 ≥ 典型池（18 号）按公式算出的预算：30s + 18×6s = 138s。
+// 若下限低于它，首屏 accRaw 还没加载（<1s）时点签到会落到下限，18 号池就可能
+// 在 120s 被误判超时——正是这次反复修的「假失败」。180s 留 42s 余量。
+const LONG_RUN_MIN_MS = 180000;
 const LONG_RUN_MAX_MS = 30 * 60000;
 
 // longRunBudgetMs 按账号数估长跑预算；账号数未知（还没拉到 overview）按 0 算，
@@ -2561,20 +2565,23 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
     loadOverview(true);
   };
   // 签到状态：只读查一次（不领取、不吃额度），结果落在行上的「今日已签/未签」标记里。
+  // 服务端逐号串行打上游，18 号可能 >15s，所以既走长跑预算也走 withBusy：
+  // 按钮禁用 + 秒级文案，避免上游劣化/9074 限流时假超时、连点并发两轮。
   $('btnCheckinState').onclick = async () => {
-    const b = $('btnCheckinState');
-    b.disabled = true;
     try {
-      const d = await api('checkin_status');
+      const r = await withBusy($('btnCheckinState'), '查询签到中', () => api('checkin_status'));
+      if (!r) return;
+      const d = r.value;
       checkinState = {};
-      for (const r of (d.accounts || [])) checkinState[String(r.uid)] = !!r.checked_in;
+      for (const rr of (d.accounts || [])) checkinState[String(rr.uid)] = !!rr.checked_in;
       const parts = ['已签 ' + d.checked, '未签 ' + d.unchecked];
       if (d.failed) parts.push('查询失败 ' + d.failed);
-      const skipped = (d.accounts || []).filter(r => r.skipped).length;
+      const skipped = (d.accounts || []).filter(rr => rr.skipped).length;
       if (skipped) parts.push('无签到接口 ' + skipped);
-      $('accNote').textContent = '签到状态：' + parts.join(' · ');
+      // 结果走 toast：accNote 会被紧随其后的 loadOverview 重写，写在那里等于看不见。
+      toast('签到状态：' + parts.join(' · ') + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
-    finally { b.disabled = false; loadOverview(true); }
+    finally { loadOverview(true); }
   };
   // 人工权重的编辑状态：focusin/focusout 记「谁在编辑」。轮询重建据此跳过整表重绘，
   // 既保住输入框和焦点，也从源头避免「移除控件 → 补发 change → 半截值落库」。
