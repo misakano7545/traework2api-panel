@@ -241,6 +241,14 @@ type Limits struct {
 	// 饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。关闭（默认 false）
 	// 完全回到旧策略（固定时长 / 永不衰减 / 模型档位单独一张表）。
 	FailLadder bool
+	// ── 多级选号管线（方案 C，2026-12-07）──────────────────────────
+	// SelectionPipeline 打开后选号走「硬过滤 → 健康粘性 → 人工权重 → 临期 →
+	// 剩余额度 → 轮转」分层管线，并维护 manual/expiry/remaining 三张独立加权表
+	// （各自 60 秒份额窗 + 平滑权重）。关闭（缺省）= 完全沿用旧加权随机抽签。
+	//
+	// 只影响「同样通过硬闸的候选之间怎么分」，不改变任何可用性判定：
+	// 禁用/暂停/冷却/模型冷却/日上限/地区/三档容量闸都在候选集之前判完。
+	SelectionPipeline bool
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -382,6 +390,10 @@ type Pool struct {
 	// nowFn 可注入时钟（测试用；nil = time.Now）。只为「衰减窗」这类需要推进时间的
 	// 判据服务，生产路径不设置。读写都在持锁路径（测试在并发前设置）。
 	nowFn func() time.Time
+	// sel 方案 C 的三张独立加权表（manual/expiry/remaining）。New 时初始化；
+	// 只在 Limits.SelectionPipeline 打开时读写。零值 Pool 为 nil，selectLocked
+	// 会直接退回旧抽签（见其 nil 分支），不会凭空放号。
+	sel *selectionState
 }
 
 // now 当前时刻（测试可注入；默认 time.Now）。
@@ -419,7 +431,7 @@ func (p *Pool) SetRandInt64N(f func(int64) int64) {
 
 // New 构建池；stateFp 非空时尝试加载旧状态。
 func New(stateFp string) *Pool {
-	p := &Pool{byUID: map[string]*entry{}, stateFp: stateFp, lim: DefaultLimits()}
+	p := &Pool{byUID: map[string]*entry{}, stateFp: stateFp, lim: DefaultLimits(), sel: newSelectionState()}
 	if stateFp != "" {
 		p.load()
 	}
@@ -708,12 +720,12 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 // pickLocked 选号。realm 非空时只在该地区的账号里挑：国际版模型国内号做不了、
 // 国内版模型国际号做不了，混着挑等于随机把请求打到一个必然 4001 的号上。
 func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
-	now := time.Now()
+	now := p.now()
 	cands, _ := p.pickCandidatesLocked(tried, realm, model, now, true)
 	if len(cands) == 0 {
 		return nil
 	}
-	return p.chooseLocked(cands, now)
+	return p.chooseLayerLocked(cands, now, model, "", true)
 }
 
 // pickCandidatesLocked 收集候选并标注容量闸状态（调用方持锁）。
@@ -764,9 +776,23 @@ func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, 
 }
 
 // chooseLocked 在已过滤的候选里做「快过期优先 + 加权抽签」（调用方持锁）。
+// 这是旧口径入口；方案 C 开关打开时由 chooseLayerLocked 走分层管线。
 func (p *Pool) chooseLocked(cands []*entry, now time.Time) *entry {
+	return p.chooseLayerLocked(cands, now, "", "", true)
+}
+
+// chooseLayerLocked 选号分流：开关关闭 = 旧行为（快过期硬分桶 + 加权抽签），
+// 打开 = 多级管线（硬过滤后的候选再分层，见 selection.go）。
+//
+// model 只用于 remaining[uid,model] 表；sticky 只用于管线的健康粘性层；
+// advance=false 只算不推进（Peek），不写三张表也不记份额窗。
+func (p *Pool) chooseLayerLocked(cands []*entry, now time.Time, model, sticky string, advance bool) *entry {
 	if len(cands) == 0 {
 		return nil
+	}
+	if p.lim.SelectionPipeline {
+		e, _ := p.selectLocked(cands, now, model, sticky, advance)
+		return e
 	}
 	// 快过期优先：窗口内到期的积分先花掉，避免过期作废。credits 为 0 的号没有可花的
 	// 积分，不算候选（否则会把空号排到前面）。
@@ -933,7 +959,7 @@ func (p *Pool) wakeLocked() {
 
 // tryAcquireLocked 单次取号（持锁）：粘性命中优先，否则按权重挑。
 func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
-	now := time.Now()
+	now := p.now()
 	dropped := false
 	if req.Sticky != "" && !req.Tried[req.Sticky] {
 		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, now) {
