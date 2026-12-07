@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"traework2api/internal/auth"
 	"traework2api/internal/pool"
@@ -262,5 +263,49 @@ func TestDeferredBlameClientCancelDiscards(t *testing.T) {
 		if st.Cooling || st.ErrCount != 0 {
 			t.Fatalf("取消不算反例，不该罚号：%+v", st)
 		}
+	}
+}
+
+// 两个开关同时打开：延迟归因结算进阶梯（而不是旧的即时记账），
+// 且换号成功那一刻成功号自己的阶梯被清零。
+func TestDeferredBlameFeedsLadder(t *testing.T) {
+	var calls []string
+	up := fakeWithPaths(&calls, func(path, authz string) (int, string, bool) {
+		if path != upstream.EpChat {
+			return 200, `{"user_info":{"config_info_list":[]}}`, false
+		}
+		if authz == "Cloud-IDE-JWT at-bad" {
+			return 503, `{"msg":"boom"}`, false
+		}
+		return 200, soloSSE, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetDeferredBlame(true)
+	p.SetFailLadder(true)
+	p.ApplyLimits(pool.Limits{BreakerThreshold: 1, BreakerCooldown: 10 * time.Minute, BreakerCooldownMax: time.Hour})
+	p.SetCredits("bad", 2000)
+	p.SetCredits("good", 1000)
+	p.SetRandInt64N(func(int64) int64 { return 0 })
+
+	h := NewHandler(Config{Pool: p, Upstream: up, StreamMode: "aggregate"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("换号后应成功，got %d %s", rec.Code, rec.Body)
+	}
+	badSt, _ := p.Status("bad")
+	if !badSt.Cooling {
+		t.Fatalf("结算后 bad 应出池: %+v", badSt)
+	}
+	if l, ok := badSt.FailLadders["breaker"]; !ok || l.Streak != 1 {
+		t.Fatalf("结算应写进阶梯第 1 档: %+v", badSt.FailLadders)
+	}
+	goodSt, _ := p.Status("good")
+	if len(goodSt.FailLadders) != 0 {
+		t.Fatalf("成功号不该带阶梯档位: %+v", goodSt.FailLadders)
 	}
 }

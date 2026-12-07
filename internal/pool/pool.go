@@ -98,6 +98,17 @@ type Status struct {
 	// 但请求全落到别的号」，无从判断是冷却还是调度偏心。键是上游模型名。
 	// 只列未过期的项，避免长期堆积历史残留。
 	ModelCoolUntil map[string]time.Time `json:"model_cool_until,omitempty"`
+
+	// FailLadders 三族退避阶梯快照（方案 B，2026-12-07）。键：breaker/degrade/
+	// soft/soft:<model>。开关关闭时为空。面板/诊断据此看「现在是几档、多久前失败的」。
+	FailLadders map[string]LadderStatus `json:"fail_ladders,omitempty"`
+}
+
+// LadderStatus 单个族的阶梯档位（只读快照）。
+type LadderStatus struct {
+	Count    int       `json:"count"`
+	Streak   int       `json:"streak"`
+	LastFail time.Time `json:"last_fail,omitempty"`
 }
 
 type entry struct {
@@ -171,6 +182,11 @@ type entry struct {
 	// 失败也计入：目标是限制打上游的次数，不是限制成功回复数。
 	dayKey string
 	dayReq int64
+
+	// failLadders 三族退避阶梯（方案 B，2026-12-07）。键见 ladder.go 的 ladder* 常量，
+	// 模型软限流用 soft:<model>。只在 Limits.FailLadder 打开时读写；关闭时留空，
+	// 旧字段（errCount/breakerStreak/degradeCount/softStreak/modelSoftStreak）照旧生效。
+	failLadders map[string]*failLadder
 }
 
 // Limits 池的运行期参数（面板热改，见 ApplyLimits）。
@@ -220,6 +236,11 @@ type Limits struct {
 	// 429/401/1005 不受影响：它们各自有独立语义（模型窗口/账号失效/权益），
 	// 一直走即时记账。
 	DeferredBlame bool
+	// ── 三族退避阶梯（方案 B 第二段）────────────────────────────
+	// FailLadder 打开后，breaker/degrade/soft 三族各自维护 count/streak/lastFail：
+	// 饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。关闭（默认 false）
+	// 完全回到旧策略（固定时长 / 永不衰减 / 模型档位单独一张表）。
+	FailLadder bool
 }
 
 // DefaultLimits 未配置时的兜底（零值 Limits 也能安全工作）。
@@ -329,6 +350,9 @@ type stateAccount struct {
 	// 白送一整天额度，上限形同虚设。
 	DayKey string `json:"day_key,omitempty"`
 	DayReq int64  `json:"day_req,omitempty"`
+	// FailLadders 三族退避阶梯（方案 B）：重启后档位/衰减基准不丢，否则重启等于
+	// 给故障号一次免费重试。omitempty：开关关闭时与旧版 state.json 逐字节可比。
+	FailLadders map[string]*failLadder `json:"fail_ladders,omitempty"`
 }
 
 // stateFile 持久化格式。
@@ -355,6 +379,17 @@ type Pool struct {
 	// notifyCh 容量变化广播。Release/降限/增删号时关闭并换新（wakeLocked），
 	// 等待者从旧 channel 收到关闭后重新抢号。持 p.mu 操作；关闭即广播，不会丢唤醒。
 	notifyCh chan struct{}
+	// nowFn 可注入时钟（测试用；nil = time.Now）。只为「衰减窗」这类需要推进时间的
+	// 判据服务，生产路径不设置。读写都在持锁路径（测试在并发前设置）。
+	nowFn func() time.Time
+}
+
+// now 当前时刻（测试可注入；默认 time.Now）。
+func (p *Pool) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
 }
 
 // SetRandInt64N 注入抽签随机源：返回 0 即「权重最高者中签」（改造前的取最大语义），
@@ -461,6 +496,16 @@ func (p *Pool) ApplyLimits(l Limits) {
 	p.lim = cur
 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
 	p.wakeLocked()
+}
+
+// SetFailLadder 开关三族退避阶梯（同上：bool 两态，不进 ApplyLimits）。
+//
+// 切换时**不**迁移旧字段：关掉再打开，阶梯从空开始（最坏是多一次 base 冷却），
+// 迁移反而会把旧的虚高档位原样带进来。
+func (p *Pool) SetFailLadder(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lim.FailLadder = on
 }
 
 // SetDeferredBlame 开关延迟归因。
@@ -1430,6 +1475,8 @@ func (p *Pool) Enable(uid string) bool {
 	e.breakerStreak = 0
 	e.softStreak = 0
 	e.sessionDeadFails = 0
+	// 人工/自动解除 = 认定该号已恢复：阶梯档位一并清，否则下一次失败直接跳回高档位。
+	e.failLadders = nil
 	p.saveLocked()
 	return true
 }
@@ -1448,6 +1495,7 @@ func (p *Pool) ClearCooldown(uid string) bool {
 	e.degradeCount = 0
 	e.breakerStreak = 0
 	e.softStreak = 0
+	e.failLadders = nil
 	p.saveLocked()
 	return true
 }
@@ -1537,6 +1585,14 @@ func (p *Pool) NoteError(uid string) {
 // noteErrorLocked NoteError 的锁内实现（调用方持 p.mu，负责 saveLocked）。
 // 拆出来是为了让延迟归因的批量结算能一次持锁记多条。
 func (p *Pool) noteErrorLocked(e *entry) {
+	if p.lim.FailLadder {
+		// 阶梯模式：count/streak/lastFail 都在 failLadder 里，衰减窗按封顶冷却算。
+		// errCount 镜像阶梯 count，只为面板 ErrCount 列不恒为 0（Status 直接读它）。
+		p.ladderApplyLocked(e, ladderBreaker, p.lim.BreakerThreshold,
+			p.lim.BreakerCooldown, p.lim.BreakerCooldownMax, "breaker")
+		e.errCount = e.failLadders[ladderBreaker].Count
+		return
+	}
 	e.errCount++
 	if e.errCount < p.lim.BreakerThreshold {
 		return
@@ -1547,7 +1603,7 @@ func (p *Pool) noteErrorLocked(e *entry) {
 	if d <= 0 || d > p.lim.BreakerCooldownMax {
 		d = p.lim.BreakerCooldownMax
 	}
-	e.setCooldownLocked(time.Now().Add(d), fmt.Sprintf("breaker x%d", e.breakerStreak))
+	e.setCooldownLocked(p.now().Add(d), fmt.Sprintf("breaker x%d", e.breakerStreak))
 }
 
 // NoteDegrade 记一次"不罚号失败"（4xx 参数/超时以外的客户端侧问题）：连败达
@@ -1563,6 +1619,15 @@ func (p *Pool) NoteDegrade(uid string) {
 
 // noteDegradeLocked NoteDegrade 的锁内实现（调用方持 p.mu，负责 saveLocked）。
 func (p *Pool) noteDegradeLocked(e *entry) {
+	if p.lim.FailLadder {
+		// 降权族以前是「固定时长、无档位」；阶梯模式下它也有 streak 与衰减窗。
+		// base 仍取 degrade_cooldown，max 取 degrade_cooldown_max（默认相等 → 无倍增，
+		// 运维把 max 调大就自动获得倍增能力，不必再改代码）。
+		p.ladderApplyLocked(e, ladderDegrade, p.lim.DegradeThreshold,
+			p.lim.DegradeCooldown, p.lim.DegradeCooldownMax, "degraded")
+		e.degradeCount = e.failLadders[ladderDegrade].Count
+		return
+	}
 	e.degradeCount++
 	if e.degradeCount < p.lim.DegradeThreshold {
 		return
@@ -1572,7 +1637,7 @@ func (p *Pool) noteDegradeLocked(e *entry) {
 	if d > p.lim.DegradeCooldownMax {
 		d = p.lim.DegradeCooldownMax
 	}
-	e.setCooldownLocked(time.Now().Add(d), "degraded")
+	e.setCooldownLocked(p.now().Add(d), "degraded")
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,12 +1723,23 @@ func (p *Pool) CooldownSoft(uid, reason string) {
 	if !ok {
 		return
 	}
+	if p.lim.FailLadder {
+		// 阶梯模式：账号级软限流也有 count/streak/lastFail，安静够久自动回落 base。
+		p.ladderApplyLocked(e, ladderSoft, 1, p.lim.SoftCooldown, p.lim.SoftCooldownMax, reason)
+		// 与旧语义一致：按软限流记过账后，不再叠加到整号熔断上（只清计数，不动档位）。
+		e.errCount = 0
+		if l := e.failLadders[ladderBreaker]; l != nil {
+			l.Count = 0
+		}
+		p.saveLocked()
+		return
+	}
 	e.softStreak++
 	d := p.lim.SoftCooldown << (e.softStreak - 1)
 	if d <= 0 || d > p.lim.SoftCooldownMax {
 		d = p.lim.SoftCooldownMax
 	}
-	e.setCooldownLocked(time.Now().Add(d), reason)
+	e.setCooldownLocked(p.now().Add(d), reason)
 	e.errCount = 0
 	p.saveLocked()
 }
@@ -1689,6 +1765,16 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 	if !ok {
 		return
 	}
+	if p.lim.FailLadder {
+		// 阶梯模式：每个「账号×模型」一份阶梯，模型 A 的档位不会抬高模型 B。
+		p.ladderApplyModelLocked(e, model, reason)
+		e.errCount = 0
+		if l := e.failLadders[ladderBreaker]; l != nil {
+			l.Count = 0
+		}
+		p.saveLocked()
+		return
+	}
 	if e.modelCool == nil {
 		e.modelCool = make(map[string]time.Time, 4)
 	}
@@ -1701,7 +1787,7 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 	if d <= 0 || d > p.lim.SoftCooldownMax {
 		d = p.lim.SoftCooldownMax
 	}
-	e.modelCool[model] = time.Now().Add(d)
+	e.modelCool[model] = p.now().Add(d)
 	// 账号级连败计数归零：这次失败已按模型维度记账，不该再叠加到「整号熔断」上。
 	e.errCount = 0
 	p.saveLocked()
@@ -1738,7 +1824,10 @@ func (p *Pool) NoteSuccess(uid string) {
 		// 清了持久字段就必须落盘，否则崩在下次落盘前会带着虚高退避档位回来（下次一次 429
 		// 跳到高档位）。成功是热路径，所以只在真清了持久字段时才写一次。
 		persisted := e.degradeCount != 0 || e.breakerStreak != 0 || e.softStreak != 0 ||
-			len(e.modelCool) != 0 || len(e.modelSoftStreak) != 0
+			len(e.modelCool) != 0 || len(e.modelSoftStreak) != 0 || len(e.failLadders) != 0
+		if len(e.failLadders) != 0 {
+			e.failLadders = nil // 成功 = 三族故障期全部结束（阶梯开关关闭时本来就是 nil）
+		}
 		e.errCount, e.degradeCount, e.breakerStreak, e.softStreak = 0, 0, 0, 0
 		// 模型维度冷却一并清：成功说明上游对该模型恢复，留着会白白饿死该模型的流量。
 		if len(e.modelCool) != 0 {
@@ -1770,6 +1859,13 @@ func (p *Pool) NoteSuccessModel(uid, model string) {
 	}
 	persisted := e.degradeCount != 0 || e.breakerStreak != 0 || e.softStreak != 0
 	e.errCount, e.degradeCount, e.breakerStreak, e.softStreak = 0, 0, 0, 0
+	// 阶梯：成功证明账号本身健康（breaker/degrade/soft 三族清零），模型软限流只清本模型。
+	if ladderClear(e, ladderBreaker, ladderDegrade, ladderSoft) {
+		persisted = true
+	}
+	if model != "" && ladderClear(e, ladderSoftModel(model)) {
+		persisted = true
+	}
 	// 只清这个模型的档位；其它模型的冷却必须留着。
 	if model != "" {
 		if _, ok := e.modelCool[model]; ok {
@@ -1824,7 +1920,22 @@ func (p *Pool) List() []Status {
 }
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
-	now := time.Now()
+	now := p.now()
+	// 阶梯开启时，面板看到的连败计数/档位以阶梯为准（旧字段在这里是镜像的兜底）。
+	errCount, degraded := e.errCount, e.degradeCount
+	var ladders map[string]LadderStatus
+	if p.lim.FailLadder && len(e.failLadders) != 0 {
+		ladders = make(map[string]LadderStatus, len(e.failLadders))
+		for k, l := range e.failLadders {
+			ladders[k] = LadderStatus{Count: l.Count, Streak: l.Streak, LastFail: l.LastFail}
+		}
+		if l := e.failLadders[ladderBreaker]; l != nil {
+			errCount = l.Count
+		}
+		if l := e.failLadders[ladderDegrade]; l != nil {
+			degraded = l.Count
+		}
+	}
 	return Status{
 		UID:           uid,
 		Nickname:      e.a.Nickname,
@@ -1841,8 +1952,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Reason:        e.reason,
 		Disabled:      e.disabled,
 		Paused:        e.paused,
-		ErrCount:      e.errCount,
-		Degraded:      e.degradeCount,
+		ErrCount:      errCount,
+		Degraded:      degraded,
 		InFlight:      e.inFlight,
 
 		CheckinCooling: !e.coolUntil.IsZero() && now.Before(e.coolUntil),
@@ -1850,6 +1961,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CheckinReason:  e.coolReason,
 
 		ModelCoolUntil: liveModelCool(e.modelCool, now),
+		FailLadders:    ladders,
 	}
 }
 
@@ -1902,6 +2014,7 @@ func (p *Pool) load() {
 			modelSoftStreak:  s.ModelSoftStreak,
 			dayKey:           s.DayKey,
 			dayReq:           s.DayReq,
+			failLadders:      s.FailLadders,
 		}
 	}
 }
@@ -1935,6 +2048,7 @@ func (p *Pool) saveLocked() {
 			ModelSoftStreak: e.modelSoftStreak,
 			DayKey:          e.dayKey,
 			DayReq:          e.dayReq,
+			FailLadders:     e.failLadders,
 		}
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")

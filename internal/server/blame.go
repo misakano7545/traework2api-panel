@@ -185,4 +185,3 @@ func traceID(tr *reqTrace) string {
 	}
 	return tr.ID
 }
-

@@ -149,6 +149,7 @@ func main() {
 	p := pool.New(cfg.StateFile)
 	p.ApplyLimits(limitsOf(cfg))
 	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
+	p.SetFailLadder(cfg.Pool.FailLadder)
 	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
@@ -293,6 +294,7 @@ func main() {
 			// 排程（时点/开关/余额周期）不走这里，如实报"需重启"（RestartFields）。
 			p.ApplyLimits(limitsOf(next))
 			p.SetDeferredBlame(next.Pool.DeferredBlame)
+			p.SetFailLadder(next.Pool.FailLadder)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
 				PromptMode:   next.Prompt.Mode,

@@ -168,6 +168,10 @@ type Config struct {
 		// 只丢弃归因（留日志明细）。显式 false = 恢复旧的「一试即罚」。
 		// 429/401/1005 不受影响（模型窗口/账号失效/权益各有独立语义）。
 		DeferredBlame bool `json:"deferred_blame"`
+		// FailLadder 三族退避阶梯（缺省 true）：breaker/degrade/soft 各自 count/streak/
+		// last_fail，饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。
+		// 显式 false = 完全回到旧策略（降权固定时长、档位永不衰减）。
+		FailLadder bool `json:"fail_ladder"`
 	} `json:"pool"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -263,6 +267,9 @@ func Default() *Config {
 	c.Schedule.KeepaliveHours = []int{3}
 	// 开关「缺省 true」靠这几行：Load 先取 Default() 再被 JSON 覆盖，键缺席即保留 true。
 	c.Schedule.CheckinEnabled = true
+	// 方案 B 两个开关缺省打开；「键缺席」经 Load 先取 Default() 再被 JSON 覆盖，仍是 true。
+	c.Pool.DeferredBlame = true
+	c.Pool.FailLadder = true
 	c.Schedule.KeepaliveEnabled = true
 	c.Schedule.BalanceRefreshEnabled = true
 	c.Schedule.BalanceRefreshMinutes = 5
