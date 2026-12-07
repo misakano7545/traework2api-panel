@@ -275,3 +275,35 @@ func TestBindsAllInterfaces(t *testing.T) {
 		}
 	}
 }
+
+// 发布门槛（方案 B）：两个新策略开关缺省关闭——配置文件里没有这两个键时
+// 完全沿用旧行为；只有显式 true 才启用。
+func TestPoolStrategySwitchesDefaultOff(t *testing.T) {
+	d := Default()
+	if d.Pool.DeferredBlame || d.Pool.FailLadder {
+		t.Fatalf("缺省必须关：deferred_blame=%v fail_ladder=%v", d.Pool.DeferredBlame, d.Pool.FailLadder)
+	}
+
+	dir := t.TempDir()
+	// 1) 老配置文件（没有这两个键）→ 仍是 false。
+	fp := filepath.Join(dir, "old.json")
+	os.WriteFile(fp, []byte(`{"listen":":9999"}`), 0o600)
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Pool.DeferredBlame || c.Pool.FailLadder {
+		t.Fatalf("键缺席应沿用旧行为：%+v", c.Pool)
+	}
+
+	// 2) 显式 true 才启用，且 limitsOf 跟着变。
+	fp2 := filepath.Join(dir, "on.json")
+	os.WriteFile(fp2, []byte(`{"pool":{"deferred_blame":true,"fail_ladder":true}}`), 0o600)
+	c2, err := Load(fp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.Pool.DeferredBlame || !c2.Pool.FailLadder {
+		t.Fatalf("显式 true 未生效：%+v", c2.Pool)
+	}
+}

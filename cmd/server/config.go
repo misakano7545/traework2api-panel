@@ -163,14 +163,18 @@ type Config struct {
 		QueueCap int `json:"queue_cap"`
 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
 		QueueWait string `json:"queue_wait"`
-		// DeferredBlame 延迟归因（方案 B，缺省 true）：5xx/其余 4xx 先记进请求账本，
-		// 只有「同一出口同一模型换号后完整成功」才一次性罚号；换号耗尽/取消/单号池
-		// 只丢弃归因（留日志明细）。显式 false = 恢复旧的「一试即罚」。
+		// DeferredBlame 延迟归因（方案 B，**缺省 false**）：5xx/其余 4xx 先记进请求
+		// 账本，只有「同一出口同一模型换号后完整成功」才一次性罚号；换号耗尽/取消/
+		// 单号池只丢弃归因（留日志明细）。
+		//
+		// 发布门槛：新策略默认关闭——键缺席（老配置文件）完全沿用旧行为，必须显式写
+		// true 才启用，避免升级即改变现网罚号节奏。
 		// 429/401/1005 不受影响（模型窗口/账号失效/权益各有独立语义）。
 		DeferredBlame bool `json:"deferred_blame"`
-		// FailLadder 三族退避阶梯（缺省 true）：breaker/degrade/soft 各自 count/streak/
-		// last_fail，饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。
-		// 显式 false = 完全回到旧策略（降权固定时长、档位永不衰减）。
+		// FailLadder 三族退避阶梯（**缺省 false**）：breaker/degrade/soft 各自
+		// count/streak/last_fail，饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。
+		//
+		// 发布门槛同上：键缺席 = 旧策略（降权固定时长、档位永不衰减），显式 true 才启用。
 		FailLadder bool `json:"fail_ladder"`
 	} `json:"pool"`
 
@@ -267,9 +271,9 @@ func Default() *Config {
 	c.Schedule.KeepaliveHours = []int{3}
 	// 开关「缺省 true」靠这几行：Load 先取 Default() 再被 JSON 覆盖，键缺席即保留 true。
 	c.Schedule.CheckinEnabled = true
-	// 方案 B 两个开关缺省打开；「键缺席」经 Load 先取 Default() 再被 JSON 覆盖，仍是 true。
-	c.Pool.DeferredBlame = true
-	c.Pool.FailLadder = true
+	// 方案 B 两个开关**故意不在这里赋 true**：Load 先取 Default() 再被 JSON 覆盖，
+	// 键缺席即保留这里的零值 false → 升级后现网完全沿用旧策略，必须显式写 true 才启用
+	// （见 Config.Pool 上的发布门槛说明）。
 	c.Schedule.KeepaliveEnabled = true
 	c.Schedule.BalanceRefreshEnabled = true
 	c.Schedule.BalanceRefreshMinutes = 5
@@ -285,8 +289,8 @@ func Default() *Config {
 	c.Pool.DegradeThreshold = 5
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.DegradeCooldownMax = "2h"
-	// 延迟归因缺省开：与 schedule 同套「Default 里赋 true，JSON 键缺席保留、显式 false 覆盖」。
-	c.Pool.DeferredBlame = true
+	// 延迟归因 / 退避阶梯缺省关（方案 B 发布门槛）：键缺席 = 旧行为，显式 true 才启用。
+	// 两个字段不在这里赋 true，靠 Go 零值 false 表达「未启用」。
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
 	c.Pool.ExpiringSoon = "168h"

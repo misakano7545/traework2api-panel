@@ -268,3 +268,26 @@ func TestSaturatingBackoff(t *testing.T) {
 		t.Fatalf("base=0 应返回 0，got %v", got)
 	}
 }
+
+// 发布门槛：新策略默认关闭。全新池（没有 SetFailLadder/SetDeferredBlame）必须
+// 两个开关都为 false，且降权冷却仍是旧的固定时长——升级不改现网行为。
+func TestNewPoolDefaultsToLegacyBehavior(t *testing.T) {
+	p := New("")
+	lim := p.Limits()
+	if lim.FailLadder || lim.DeferredBlame {
+		t.Fatalf("新策略开关必须缺省关闭：fail_ladder=%v deferred_blame=%v", lim.FailLadder, lim.DeferredBlame)
+	}
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.ApplyLimits(Limits{DegradeThreshold: 1, DegradeCooldown: 5 * time.Minute, DegradeCooldownMax: time.Hour})
+	p.NoteDegrade("u1")
+	st, _ := p.Status("u1")
+	if !st.Cooling {
+		t.Fatalf("旧策略：达阈值应出池: %+v", st)
+	}
+	if got := time.Until(st.Until); got < 4*time.Minute || got > 6*time.Minute {
+		t.Fatalf("缺省必须沿用旧策略的固定 5m，got %v", got)
+	}
+	if len(st.FailLadders) != 0 {
+		t.Fatalf("缺省不该产生阶梯: %+v", st.FailLadders)
+	}
+}

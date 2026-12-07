@@ -56,8 +56,9 @@ func limitsOf(c *Config) pool.Limits {
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
 		QueueCap:          c.Pool.QueueCap,
 		QueueWait:         c.QueueWaitDur,
-		// 延迟归因是两态开关（不是「零值=不改」的数值项），走 Limits 显式赋值。
-		DeferredBlame: c.Pool.DeferredBlame,
+		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
+		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false
+		// 无法区分「不改」与「关掉」。它们由调用点在 ApplyLimits 之后显式 Set*。
 	}
 }
 
