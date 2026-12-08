@@ -38,13 +38,6 @@ const (
 	trayCallBackMessage = 0x8000 + 1
 	trayExitMessage     = 0x8000 + 2
 
-	trayIDOpenPanel = 1
-	trayIDExit      = 2
-	trayIDVersion   = 3
-	trayIDCredits   = 4
-	trayIDToday     = 5
-	trayIDHealth    = 6
-
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
@@ -160,7 +153,7 @@ type trayState struct {
 	panelURL string
 	version  string
 	stop     context.CancelFunc
-	stats    desktopStatsFunc
+	snap     *desktopStatsSnapshot // 后台刷新、菜单只读（见 desktop.go）
 	stopOnce sync.Once
 }
 
@@ -191,7 +184,8 @@ func setDpiAwareness() {
 // 那会把用户正在看的日志和 Ctrl+C 一起弄丢。这条判据是照搬参考实现时唯一的
 // 改动，代价是控制台里跑的形态仍然保留窗口（这正是我们想要的）。
 func prepareDesktopUI() {
-	// DPI/控制台都是「锦上添花」：任何一步 panic 都不能拦住 HTTP 服务启动。
+	// DPI/控制台都是「锦上添花」：任何一步 panic（老系统缺 API、句柄异常）
+	// 都不能拦住 HTTP 服务启动。这里独立兜一层，日志留栈方便定位。
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[desktop] 桌面准备 panic（已隔离，继续启动服务）: %v\n%s", r, debug.Stack())
@@ -211,8 +205,10 @@ func detachConsoleIfOwned() {
 
 // startDesktop 起托盘。注意**不在启动时自动开浏览器**：用户没点就不该弹窗，
 // 双击图标/点菜单才打开面板。
+//
+// 这是托盘 goroutine 的总入口，panic 必须在这里终结：裸 panic 会带走整个进程
+// （HTTP 服务陪葬）。内部另有 runTray/trayWndProc 两级兜底，这里保底。
 func startDesktop(ctx context.Context, stop context.CancelFunc, panelURL string, stats desktopStatsFunc, version string) {
-	// 这是托盘 goroutine 的总入口，panic 必须在这里终结：裸 panic 会带走整个进程。
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tray] 托盘 panic（已隔离，HTTP 服务继续）: %v\n%s", r, debug.Stack())
@@ -251,11 +247,18 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 		return
 	}
 	// 与创建窗口的 defer 配合：先 DestroyWindow（后注册先执行）再 UnregisterClass。
+	// 之前只有 return，早期失败路径会把窗口类/窗口句柄留到进程结束。
 	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInstance)
 
-	st := &trayState{panelURL: panelURL, version: version, stop: stop, stats: stats}
+	st := &trayState{panelURL: panelURL, version: version, stop: stop, snap: newDesktopStatsSnapshot(stats)}
 	currentTray = st
 	defer func() { currentTray = nil }()
+
+	// 统计走后台快照：3s 一次，菜单只读 atomic 值。刷新 goroutine 绑定 trayCtx，
+	// runTray 因任何原因返回都会停掉它，不会留下一个孤儿轮询。
+	trayCtx, cancelTray := context.WithCancel(ctx)
+	defer cancelTray()
+	go st.snap.run(trayCtx, trayStatsRefreshInterval)
 
 	hwnd, _, callErr := procCreateWindowExW.Call(
 		0,
@@ -308,9 +311,16 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 		procDestroyIcon.Call(uintptr(hIcon))
 	}()
 
+	// ctx 取消（Ctrl+C / 菜单退出）→ 给消息循环发退出消息。done 让本 goroutine
+	// 在 runTray 因其它原因先返回时立刻结束，不挂在 ctx 上陪进程一辈子。
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		procPostMessageW.Call(uintptr(st.hwnd), trayExitMessage, 0, 0)
+		select {
+		case <-ctx.Done():
+			procPostMessageW.Call(uintptr(st.hwnd), trayExitMessage, 0, 0)
+		case <-done:
+		}
 	}()
 
 	for {
@@ -324,8 +334,9 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 	}
 }
 
+// trayWndProc 是窗口过程。syscall 回调里 panic 会直接掀翻进程，所以整段包一层
+// recover：托盘菜单/图标出问题只丢托盘，HTTP 服务必须活着。
 func trayWndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) (ret uintptr) {
-	// syscall 回调里 panic 会直接掀翻进程：整段包一层 recover。
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tray] 窗口过程 panic（已隔离）: %v\n%s", r, debug.Stack())
@@ -384,8 +395,9 @@ func trayDebugf(format string, args ...any) {
 	}
 }
 
-// showTrayMenu 每次弹出都重新取统计：托盘不缓存、不订阅，菜单永远反映点开那一刻
-// 的真实状态（也避免后台常驻一个轮询 goroutine 去跟 pool 抢锁）。
+// showTrayMenu 每次弹出都只渲染**快照**：后台 goroutine 每 3s 刷新一次，这里读
+// 一个 atomic.Pointer，不碰 pool/usage 的锁与 IO。之前是同步调 stats()，台账大
+// 时会把消息循环冻住（点菜单没反应、图标跟着假死）。
 func showTrayMenu(st *trayState) {
 	trayDebugf("show menu")
 	hMenu, _, callErr := procCreatePopupMenu.Call()
@@ -395,33 +407,25 @@ func showTrayMenu(st *trayState) {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendItem := func(flags uintptr, id uintptr, text string) {
-		if text == "" {
-			return
+	for _, it := range trayMenuItems(st.version, st.snap) {
+		if it.Separator {
+			procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+			continue
 		}
-		ptr, err := windows.UTF16PtrFromString(text)
+		if it.Text == "" {
+			continue
+		}
+		trayDebugf("menu item id=%d disabled=%v text=%q", it.ID, it.Disabled, it.Text)
+		ptr, err := windows.UTF16PtrFromString(it.Text)
 		if err != nil {
-			return
+			continue
 		}
-		procAppendMenuW.Call(hMenu, flags, id, uintptr(unsafe.Pointer(ptr)))
-	}
-
-	if st.version != "" {
-		appendItem(mfString|mfGrayed|mfDisabled, trayIDVersion, "traework2api "+st.version)
-	}
-	if st.stats != nil {
-		s, ok := safeDesktopStats(st.stats)
-		if !ok {
-			s = desktopStats{} // 统计炸了：保留版本/打开/退出，菜单其余项照常
+		flags := uintptr(mfString)
+		if it.Disabled {
+			flags |= mfGrayed | mfDisabled
 		}
-		appendItem(mfString|mfGrayed|mfDisabled, trayIDCredits, s.CreditsLine)
-		appendItem(mfString|mfGrayed|mfDisabled, trayIDToday, s.TodayLine)
-		appendItem(mfString|mfGrayed|mfDisabled, trayIDHealth, s.HealthLine)
+		procAppendMenuW.Call(hMenu, flags, uintptr(it.ID), uintptr(unsafe.Pointer(ptr)))
 	}
-	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	appendItem(mfString, trayIDOpenPanel, "打开面板")
-	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	appendItem(mfString, trayIDExit, "退出")
 
 	var pos point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pos)))

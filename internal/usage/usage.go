@@ -488,8 +488,18 @@ func HourScope(t time.Time) string { return "h:" + t.Format(hourLayout) }
 
 // nicks 是 uid→昵称映射，仅用于展示。
 func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
+	return r.SnapshotAt(time.Now(), hours, nicks)
+}
+
+// SnapshotAt 与 Snapshot 同口径，但用调用方给定的 now 作为「当前时刻」。
+// 托盘统计需要把小时窗口、生成时间对齐到同一个时钟（测试才能固定跨零点场景）；
+// 生产路径仍走 Snapshot，一行都不变。
+func (r *Recorder) SnapshotAt(now time.Time, hours int, nicks map[string]string) Snapshot {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if r == nil {
-		return Snapshot{Generated: time.Now().Format(time.RFC3339)}
+		return Snapshot{Generated: now.Format(time.RFC3339)}
 	}
 	windowed := hours > 0
 	if windowed && hours > 24*60 {
@@ -514,7 +524,7 @@ func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 
 	var hourFrom time.Time
 	if windowed {
-		nowHour := time.Now().Truncate(time.Hour)
+		nowHour := now.Truncate(time.Hour)
 		hourFrom = nowHour.Add(-time.Duration(hours-1) * time.Hour)
 	}
 
@@ -585,7 +595,7 @@ func (r *Recorder) Snapshot(hours int, nicks map[string]string) Snapshot {
 		}),
 		ByModel:   keyed(modelAgg, func(k string) (string, string) { return k, "" }),
 		Buckets:   matched,
-		Generated: time.Now().Format(time.RFC3339),
+		Generated: now.Format(time.RFC3339),
 	}
 
 	for i := range snap.ByAccount {
