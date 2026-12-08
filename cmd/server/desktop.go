@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"traework2api/internal/pool"
@@ -47,6 +49,39 @@ type desktopStats struct {
 
 // desktopStatsFunc 每次弹菜单时调用一次，实时取值（不缓存、不订阅）。
 type desktopStatsFunc func() desktopStats
+
+// safeDesktopStats 执行统计函数并隔离 panic。托盘是附加功能：一份脏数据
+// （比如某个账号字段异常）不该把消息循环/进程带走。
+func safeDesktopStats(fn desktopStatsFunc) (st desktopStats, ok bool) {
+	if fn == nil {
+		return st, false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tray] 统计生成 panic（已隔离）: %v\n%s", r, debug.Stack())
+			ok = false
+		}
+	}()
+	return fn(), true
+}
+
+// waitDesktopShutdown 有界等待桌面/托盘 goroutine 收尾。托盘清理（NIM_DELETE、
+// DestroyWindow、UnregisterClass）都在它自己的 defer 里，进程若在清理前直接
+// os.Exit，通知区会留下「幽灵图标」（要等鼠标划过才消失）。但托盘卡死也不能
+// 拖住整个进程退出，所以给一个硬上限。
+func waitDesktopShutdown(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
 
 // desktopStatsFor 生成托盘菜单的实时统计行。三行口径全部对齐面板，避免「托盘说
 // 一套、面板说一套」：

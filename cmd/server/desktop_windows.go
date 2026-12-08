@@ -21,6 +21,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"sync"
@@ -79,7 +80,9 @@ var (
 
 	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
 	procRegisterClassExW       = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW       = user32.NewProc("UnregisterClassW")
 	procCreateWindowExW        = user32.NewProc("CreateWindowExW")
+	procDestroyWindow          = user32.NewProc("DestroyWindow")
 	procDefWindowProcW         = user32.NewProc("DefWindowProcW")
 	procGetMessageW            = user32.NewProc("GetMessageW")
 	procTranslateMessage       = user32.NewProc("TranslateMessage")
@@ -89,6 +92,7 @@ var (
 	procCreateIconFromResource = user32.NewProc("CreateIconFromResource")
 	procDestroyIcon            = user32.NewProc("DestroyIcon")
 	procCreatePopupMenu        = user32.NewProc("CreatePopupMenu")
+	procEndMenu                = user32.NewProc("EndMenu")
 	procAppendMenuW            = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu         = user32.NewProc("TrackPopupMenu")
 	procDestroyMenu            = user32.NewProc("DestroyMenu")
@@ -187,6 +191,12 @@ func setDpiAwareness() {
 // 那会把用户正在看的日志和 Ctrl+C 一起弄丢。这条判据是照搬参考实现时唯一的
 // 改动，代价是控制台里跑的形态仍然保留窗口（这正是我们想要的）。
 func prepareDesktopUI() {
+	// DPI/控制台都是「锦上添花」：任何一步 panic 都不能拦住 HTTP 服务启动。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[desktop] 桌面准备 panic（已隔离，继续启动服务）: %v\n%s", r, debug.Stack())
+		}
+	}()
 	setDpiAwareness()
 	detachConsoleIfOwned()
 }
@@ -202,10 +212,21 @@ func detachConsoleIfOwned() {
 // startDesktop 起托盘。注意**不在启动时自动开浏览器**：用户没点就不该弹窗，
 // 双击图标/点菜单才打开面板。
 func startDesktop(ctx context.Context, stop context.CancelFunc, panelURL string, stats desktopStatsFunc, version string) {
+	// 这是托盘 goroutine 的总入口，panic 必须在这里终结：裸 panic 会带走整个进程。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tray] 托盘 panic（已隔离，HTTP 服务继续）: %v\n%s", r, debug.Stack())
+		}
+	}()
 	runTray(ctx, stop, panelURL, stats, version)
 }
 
 func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stats desktopStatsFunc, version string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tray] 托盘主循环 panic（已隔离）: %v\n%s", r, debug.Stack())
+		}
+	}()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -229,6 +250,8 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 		log.Printf("WARN: 注册托盘窗口类失败: %v", callErr)
 		return
 	}
+	// 与创建窗口的 defer 配合：先 DestroyWindow（后注册先执行）再 UnregisterClass。
+	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInstance)
 
 	st := &trayState{panelURL: panelURL, version: version, stop: stop, stats: stats}
 	currentTray = st
@@ -245,11 +268,13 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 		log.Printf("WARN: 创建托盘窗口失败: %v", callErr)
 		return
 	}
+	defer procDestroyWindow.Call(hwnd) // 先于 UnregisterClass 执行（defer LIFO）
 	st.hwnd = windows.HWND(hwnd)
 
 	hIcon, err := iconFromICO(trayIcon)
 	if err != nil {
 		// 图标坏掉也要有托盘：退回系统默认图标，至少「退出」还能点。
+		// 用箭头光标冒充图标是**故意的回退**——比没有托盘强（用户仍能右键退出）。
 		log.Printf("WARN: 加载内嵌托盘图标失败（改用系统默认图标）: %v", err)
 		fallback, _, _ := procLoadCursorW.Call(0, idcArrow)
 		hIcon = windows.Handle(fallback)
@@ -291,7 +316,7 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 	for {
 		var m msg
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if ret == 0 || ret == ^uintptr(0) {
+		if ret == 0 || int32(ret) == -1 { // 0=WM_QUIT；-1=GetMessage 出错
 			return
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
@@ -299,7 +324,14 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 	}
 }
 
-func trayWndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr {
+func trayWndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) (ret uintptr) {
+	// syscall 回调里 panic 会直接掀翻进程：整段包一层 recover。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tray] 窗口过程 panic（已隔离）: %v\n%s", r, debug.Stack())
+			ret = 0
+		}
+	}()
 	st := currentTray
 	switch message {
 	case trayCallBackMessage:
@@ -331,12 +363,16 @@ func trayWndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uint
 		procPostQuitMessage.Call(0)
 		return 0
 	}
-	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+	ret, _, _ = procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
 	return ret
 }
 
 func (s *trayState) quit() {
 	s.stopOnce.Do(func() {
+		// 关停可能发生在右键菜单还开着的时候（例如外部 WM_CLOSE）：TrackPopupMenu
+		// 是模态循环，不主动收菜单的话消息循环要等用户点掉才能返回，托盘清理就只剩
+		// 2s 兜底。EndMenu 结束本线程的菜单，让 TrackPopupMenu 立刻返回。
+		procEndMenu.Call()
 		s.stop()
 		procPostMessageW.Call(uintptr(s.hwnd), trayExitMessage, 0, 0)
 	})
@@ -374,7 +410,10 @@ func showTrayMenu(st *trayState) {
 		appendItem(mfString|mfGrayed|mfDisabled, trayIDVersion, "traework2api "+st.version)
 	}
 	if st.stats != nil {
-		s := st.stats()
+		s, ok := safeDesktopStats(st.stats)
+		if !ok {
+			s = desktopStats{} // 统计炸了：保留版本/打开/退出，菜单其余项照常
+		}
 		appendItem(mfString|mfGrayed|mfDisabled, trayIDCredits, s.CreditsLine)
 		appendItem(mfString|mfGrayed|mfDisabled, trayIDToday, s.TodayLine)
 		appendItem(mfString|mfGrayed|mfDisabled, trayIDHealth, s.HealthLine)
