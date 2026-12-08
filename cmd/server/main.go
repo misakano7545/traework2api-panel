@@ -150,8 +150,15 @@ func main() {
 	cfgPath := flag.String("config", "config.json", "path to config json")
 	flag.Parse()
 
+	// 必须在创建任何窗口之前声明 DPI 感知，否则原生托盘菜单在高分屏上会被系统
+	// 按位图放大、字体发虚。非 Windows 平台是空实现（见 desktop_other.go）。
+	prepareDesktopUI()
+
 	logs := panel.NewRing(400)
-	log.SetOutput(io.MultiWriter(os.Stderr, logs))
+	// 走 desktopLogTargets 而不是裸 io.MultiWriter：Windows 双击启动时控制台会被
+	// 脱离（见 prepareDesktopUI），stderr 句柄随之失效，裸 MultiWriter 会在第一个
+	// writer 报错时连日志环一起断掉。
+	log.SetOutput(io.MultiWriter(desktopLogTargets(logs)...))
 
 	// 首次运行自动落一份推荐配置（后面改配置就有文件可编辑/可版本化）。
 	if *cfgPath != "" {
@@ -415,7 +422,14 @@ func main() {
 	if strings.HasPrefix(host, ":") {
 		host = "127.0.0.1" + host
 	}
-	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
+	panelURL := "http://" + host + "/panel/"
+	log.Printf("traework2api listening on %s (api_key=%v) panel %s", cfg.Listen, cfg.APIKey != "", panelURL)
+
+	// 系统托盘（仅 Windows，其它平台是空实现）。放在独立 goroutine：
+	// 托盘内部任何一步失败只写日志并返回，HTTP 服务不受影响；点「退出」走的是
+	// 同一个 stop()，与 Ctrl+C 完全同一条关停路径（srv.Shutdown 之后正常关池）。
+	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), appVersion)
+
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
 		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
