@@ -406,7 +406,13 @@ func main() {
 	}
 	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http: %v", err)
+		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
+		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
+		log.Printf("http: %v", err)
+		if cerr := p.Close(); cerr != nil {
+			log.Printf("[pool] 退出前关池失败: %v", cerr)
+		}
+		os.Exit(1)
 	}
 	log.Printf("bye")
 }

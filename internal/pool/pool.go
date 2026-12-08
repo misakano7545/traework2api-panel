@@ -25,9 +25,9 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"traework2api/internal/auth"
@@ -526,12 +526,16 @@ type Pool struct {
 	selPersistAt time.Time
 
 	// ── 异步落盘（pool.async_state_save，缺省关；见 async_save.go）────────
-	// asyncSaveOn 开关（持 p.mu 读写）。false = 完全旧行为：saveLocked 在锁内同步写。
-	asyncSaveOn bool
-	// aw 专职 writer（asyncSaveOn=true 时非 nil；持 p.mu 读写句柄，内部自锁）。
-	aw *asyncSaveWriter
-	// saveSeq 落盘快照的单调序号（持 p.mu 自增），用于丢弃迟到的旧快照。
-	saveSeq uint64
+	// asyncSaveOn 开关。**原子量**：overview 的健康度读取要走它，不能为读一个
+	// bool 去抢 p.mu（慢盘时 p.mu 会被同步落盘路径占住）。
+	asyncSaveOn atomic.Bool
+	// aw 专职 writer（开关打开且 state_file 非空时非 nil）。
+	// 写侧在 p.mu 内改它；读侧（overview 健康度）走 awMu 小锁，不与池锁竞争。
+	aw   *asyncSaveWriter
+	awMu sync.Mutex
+	// saveSeq 落盘快照的单调序号。**池级、跨开关不重置**（只在 p.mu 内自增），
+	// 用于丢弃迟到的旧快照；saved_seq 因此跨开关单调，运维看到的水位不会倒退。
+	saveSeq atomic.Uint64
 	// writeHook 仅测试注入：非 nil 时替代真实落盘（慢盘/失败演练）。生产恒 nil。
 	writeHook func(path string, raw []byte) error
 }
@@ -902,10 +906,10 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	if removed && p.sidecarPresent && p.sidecarWritable {
 		if err := p.saveSidecarLocked(); err != nil {
 			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
-		} else if p.aw != nil {
+		} else if w := p.loadWriter(); w != nil {
 			// 这里是绕开 writer 直接写的：把新基线交给它，否则它会拿着旧基线
 			// 误判「内容没变」而跳过写入，磁盘上留着被它以为已更新的内容。
-			p.aw.setBaseline(p.sidecarLast, p.sidecarPresent)
+			w.setBaseline(p.sidecarLast, p.sidecarPresent)
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -2759,10 +2763,11 @@ func (p *Pool) saveLocked() error {
 	if p.stateFp == "" {
 		return nil
 	}
-	if !p.asyncSaveOn || p.aw == nil {
+	w := p.loadWriter()
+	if !p.asyncSaveOn.Load() || w == nil {
 		return p.saveLockedSync()
 	}
-	p.aw.enqueueAsync(p.buildSnapshotLocked())
+	w.enqueueAsync(p.buildSnapshotLocked())
 	return nil
 }
 
@@ -2771,80 +2776,10 @@ func (p *Pool) saveLockedSync() error {
 	if p.stateFp == "" {
 		return nil
 	}
-	// 新增状态先落 sidecar。只有 sidecar 写成功后才写不含新字段的 state.json：
-	// 顺序反过来会在中途掉电时留下「state.json 已丢新字段、sidecar 还是旧值」。
-	// sidecar 不可写（版本不认识/坏文件改名失败）时不碰它，新字段回退写 state.json。
-	if p.sidecarWritable {
-		if err := p.saveSidecarLocked(); err != nil {
-			// 不继续写 state.json：两边保持上一次的一致状态，调用方按落盘失败处理
-			// （设备轮换正是靠这个错误停轮，避免内存与磁盘越走越远）。
-			log.Printf("[pool] sidecar 落盘失败，本轮 state.json 也不写（保持两边一致）: %v", err)
-			return err
-		}
-	}
-
-	sf := stateFile{Accounts: map[string]stateAccount{}}
-	for uid, e := range p.byUID {
-		sa := stateAccount{
-			Credits:       e.credits,
-			CreditsTotal:  e.creditsTotal,
-			Expire:        e.expire,
-			ExpireCredits: e.expireCredits,
-			Disabled:      e.disabled,
-			Paused:        e.paused,
-			Reason:        e.reason,
-			Until:         e.until,
-			CoolUntil:     e.coolUntil,
-			CoolReason:    e.coolReason,
-			Breaker:       e.breakerStreak,
-			Soft:          e.softStreak,
-			Degrade:       e.degradeCount,
-			SessDead:      e.sessionDeadFails,
-			Unit:          e.unit,
-			UsedUSD:       e.usedUSD,
-			LimitUSD:      e.limitUSD,
-			// 只在非空时写：10 个号全空时省下这两行，state.json 与旧版保持逐字节可比。
-			ModelCool:       e.modelCool,
-			ModelSoftStreak: e.modelSoftStreak,
-			DayKey:          e.dayKey,
-			DayReq:          e.dayReq,
-		}
-		// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
-		// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sf.SidecarFallback == nil {
-				sf.SidecarFallback = map[string]stateSidecarAccount{}
-			}
-			if s := p.sidecarAccountOf(uid, e); !s.isEmpty() {
-				sf.SidecarFallback[uid] = s
-			}
-		}
-		sf.Accounts[uid] = sa
-	}
-	for uid, s := range p.pendingSidecar {
-		if _, live := sf.Accounts[uid]; live || s.isEmpty() {
-			continue
-		}
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sf.SidecarFallback == nil {
-				sf.SidecarFallback = map[string]stateSidecarAccount{}
-			}
-			sf.SidecarFallback[uid] = s
-		}
-	}
-	raw, err := json.MarshalIndent(sf, "", "  ")
-	if err != nil {
-		return err
-	}
-	if dir := filepath.Dir(p.stateFp); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
-	}
-	// safefile.WriteKeep：上一代留成 .bak，临时文件 fsync 后才 rename（掉电不留全零文件）。
-	if err := p.writeFile(p.stateFp, raw, false); err != nil {
-		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
-		return err
-	}
-	return nil
+	// 与异步路径共用同一份快照构造：产出逐字节一致，也避免两份构造逻辑漂移
+	// （以前 sidecar 与 state.json 各写一遍循环，改字段只改一处就会静默丢字段）。
+	s := p.buildSnapshotLocked()
+	return p.writeSnapshot(s, &p.sidecarLast, &p.sidecarPresent)
 }
 
 // saveLockedNow 关键状态（运维可见）专用：**即使异步开关打开**也必须「调用返回即已落盘」。
@@ -2857,10 +2792,11 @@ func (p *Pool) saveLockedNow() error {
 	if p.stateFp == "" {
 		return nil
 	}
-	if !p.asyncSaveOn || p.aw == nil {
+	w := p.loadWriter()
+	if !p.asyncSaveOn.Load() || w == nil {
 		return p.saveLockedSync()
 	}
-	return p.aw.enqueueSync(p.buildSnapshotLocked())
+	return w.enqueueSync(p.buildSnapshotLocked())
 }
 
 // validStateFile 状态文件可用口径：能解析成「accounts 是对象」的 JSON 才算。

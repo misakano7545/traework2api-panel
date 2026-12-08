@@ -145,7 +145,8 @@ func (p *Pool) CooldownCheckinClaim(uid string, d time.Duration, reason string) 
 	}
 	e.claimUntil = until
 	e.claimReason = reason
-	p.saveLocked()
+	// claim 冷却必须同步落盘：崩溃后重启再领一次会白烧一次上游配额（9074）。
+	p.saveLockedNow()
 }
 
 // CooldownCheckinStatus 只冷 status 步骤（status 接口本身失败/超时）。
@@ -161,7 +162,8 @@ func (p *Pool) CooldownCheckinStatus(uid string, d time.Duration) {
 		return
 	}
 	e.statusUntil = until
-	p.saveLocked()
+	// status 冷却同理：同步写，不留异步窗口。
+	p.saveLockedNow()
 }
 
 // MarkCheckinPending 进入 pending：到 until 之前只查 status、不再 claim。
@@ -177,7 +179,8 @@ func (p *Pool) MarkCheckinPending(uid string, until time.Time, reason string) {
 		e.pendingUntil = until
 	}
 	e.pendingReason = reason
-	p.saveLocked()
+	// pending 窗口同步写：重启后若忘了「已待定」，同一轮会重复推进。
+	p.saveLockedNow()
 }
 
 // ClearCheckinGate 签到成功后清掉 claim/status/pending 三个新闸。
@@ -193,7 +196,8 @@ func (p *Pool) ClearCheckinGate(uid string) {
 	e.statusUntil = time.Time{}
 	e.pendingUntil = time.Time{}
 	e.pendingReason = ""
-	p.saveLocked()
+	// 清闸同步写：清了闸又没落盘，重启会把已经解除的冷却带回来。
+	p.saveLockedNow()
 }
 
 // TryBeginCheckinRotation 设备轮换闸：限频开关打开时检查「≤2 次/日、间隔 ≥1h」，

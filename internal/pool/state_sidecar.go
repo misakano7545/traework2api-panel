@@ -84,7 +84,7 @@ type stateSidecarShare struct {
 // Weight 用指针是为了区分「观测过且值为 0」（例如 remaining 表里已知无额度）
 // 与「这个键还没观测过」——float64 的 omitempty 会把两者都变成 0。
 type stateSidecarSelTable struct {
-	Weight *float64          `json:"weight,omitempty"`
+	Weight *float64           `json:"weight,omitempty"`
 	Share  *stateSidecarShare `json:"share,omitempty"`
 }
 
@@ -299,7 +299,16 @@ func writeStateSidecarRaw(path string, raw []byte) error {
 
 // sidecarAccountOf 把 entry 里属于 sidecar 的字段抽出来（含该 uid 的三张选号表）。
 // 需要 Pool 是为了读 p.sel（选号表按 uid/uid+model 存在池级，不在 entry 上）。
+//
+// 单账号路径（SaveSidecar/降级通道）用；批量构造快照请用 sidecarAccountOfLocked，
+// 它复用一次性分组的选号表，避免每个 uid 全表扫 remaining（O(n²m)）。
 func (p *Pool) sidecarAccountOf(uid string, e *entry) stateSidecarAccount {
+	return p.sidecarAccountOfLocked(uid, e, p.selectionSidecarByUIDLocked())
+}
+
+// sidecarAccountOfLocked 同上，但选号表由调用方一次性分组后传入（selByUID 可 nil）。
+// 调用方持 p.mu。
+func (p *Pool) sidecarAccountOfLocked(uid string, e *entry, selByUID map[string]*stateSidecarSelection) stateSidecarAccount {
 	s := stateSidecarAccount{
 		FailLadders:     e.failLadders,
 		ClaimUntil:      e.claimUntil,
@@ -312,7 +321,9 @@ func (p *Pool) sidecarAccountOf(uid string, e *entry) stateSidecarAccount {
 		LastRotate:      e.lastRotate,
 		RotateHaltUntil: e.rotateHaltUntil,
 	}
-	s.Selection = p.selectionSidecarOf(uid)
+	if selByUID != nil {
+		s.Selection = selByUID[uid]
+	}
 	return s
 }
 
@@ -464,8 +475,11 @@ func (p *Pool) saveSidecarLocked() error {
 		return nil
 	}
 	accounts := map[string]stateSidecarAccount{}
+	// 选号表一次性按 uid 分组（单遍）：逐 uid 调 sidecarAccountOf 会为每个号
+	// 全表扫 remaining，300 号×10 模型实测 11.7ms/op。
+	selByUID := p.selectionSidecarByUIDLocked()
 	for uid, e := range p.byUID {
-		if s := p.sidecarAccountOf(uid, e); !s.isEmpty() {
+		if s := p.sidecarAccountOfLocked(uid, e, selByUID); !s.isEmpty() {
 			accounts[uid] = s
 		}
 	}

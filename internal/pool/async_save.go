@@ -8,15 +8,18 @@ package pool
 // 没有改变「每次触发仍持锁 20ms」这件事。
 //
 // 本文件的方案（开关打开时）：
-//   1. 锁内只做**深拷贝快照**（不序列化、不写盘），耗时 µs 级；
-//   2. 锁外由**单个 writer goroutine** 串行写盘，写入顺序即快照产生顺序；
-//   3. 快照带单调 seq，写盘前若已有更大 seq 写成功，旧快照直接丢弃（防旧覆盖新）；
-//   4. 队列里**最多积压 1 个异步快照**（新的覆盖旧的），不堆积；
-//   5. 运维可见的关键状态（SetManualWeight/Remove/禁用/暂停/清冷却）**不走异步**：
-//      它们 enqueue 一个同步请求，writer 写完后才返回——语义仍是「调用返回即已落盘」；
-//   6. 写失败不静默：打日志，并把最近一次错误与时刻记进 StateSaveErrorStatus()，
-//      面板 overview 的 state_save_error 直接读它；
-//   7. Close()（进程退出）排空队列后才退出，未写完的快照不会丢。
+//  1. 锁内只做**深拷贝快照**（不序列化、不写盘），耗时 µs 级；
+//  2. 锁外由**单个 writer goroutine** 串行写盘，写入顺序即快照产生顺序；
+//  3. 快照带**池级单调 seq**（跨开关不重置），写盘前若已有更大 seq 写成功，
+//     旧快照直接丢弃（防旧覆盖新）；
+//  4. 队列里**最多积压 1 个异步快照**（新的覆盖旧的），不堆积；
+//  5. 运维可见的关键状态（人工权重/删号/禁用/暂停/清冷却/签到闸门）**不走异步**：
+//     它们 enqueue 一个同步请求，writer 写完后才返回——语义仍是「调用返回即已落盘」；
+//  6. 写失败不静默：打日志并把错误记进 StateSaveErrorStatus()；**下一次写成功会
+//     清空 error/error_at**（健康与否只看 error 是否为空，err_count 只做历史累计）；
+//  7. 开关打开时**立刻用当前内存快照入队一次**，保证「面板健康」等价于
+//     「磁盘已追上内存」（否则 off 期间的内存变更会被掩盖成假绿）；
+//  8. Close()（进程退出）先做一次**终态写**，再排空队列后才退出；终态写失败留痕。
 //
 // 开关关闭（缺省）时 saveLocked 走与改造前完全相同的同步路径，
 // 产出文件逐字节一致，行为一个字节都不变。
@@ -27,7 +30,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"traework2api/internal/safefile"
@@ -39,7 +44,7 @@ import (
 // 否则 writer 序列化时另一个 goroutine 正在改 map，轻则内容撕裂、重则 panic。
 // 所以下面的字段一律是锁内深拷贝出来的副本。
 type stateSaveSnapshot struct {
-	// seq 单调递增的落盘序号（持 p.mu 分配）。writer 用它丢弃迟到的旧快照。
+	// seq 单调递增的落盘序号（跨开关不重置）。writer 用它丢弃迟到的旧快照。
 	seq uint64
 
 	// stateFp state.json 路径（与池一致；快照自带一份，writer 不读池字段）。
@@ -65,8 +70,11 @@ type stateSaveSnapshot struct {
 
 // asyncSaveWriter 专职写盘 goroutine 的状态。
 //
-// 锁顺序约定：p.mu → w.mu（enqueue 时），writer 只取 w.mu，**从不**回头取 p.mu，
-// 因此不会与池锁形成环。
+// 锁顺序约定：p.mu → w.mu（enqueue 时），writer 只取 w.mu / w.bmu，**从不**回头取
+// p.mu，因此不会与池锁形成环。
+//
+// 对外状态读取（StateSaveErrorStatus）**不取 w.bmu**：慢盘时 w.bmu 会被整段写盘
+// 持有（实测 352ms），面板 overview 每轮都要读，必须无阻塞。
 type asyncSaveWriter struct {
 	p *Pool
 
@@ -77,23 +85,27 @@ type asyncSaveWriter struct {
 	// syncQ 同步请求队列。调用方（运维操作）持 p.mu 串行，故实际最多 1 个；
 	// 用切片是为了「同步请求绝不被异步快照挤掉」。
 	syncQ []*stateSaveSnapshot
-	stop  bool
-	done  chan struct{}
+	// inFlight 正在写盘（run 取出快照到 runOne 结束）。只由 run 改，持 w.mu。
+	inFlight bool
+	stop     bool
+	done     chan struct{}
 
 	// ── writer 私有写盘基线（不持 p.mu，免受池锁影响）──
 	// bmu 只保护下面这一组基线；**只在真正写盘时持有**，不挡 enqueue（取号热路径）。
-	// writtenSeq 已成功落盘的最大 seq；inited 表示基线已从首个快照接手。
 	bmu         sync.Mutex
-	writtenSeq  uint64
 	inited      bool
 	lastSidecar []byte
 	present     bool
 
-	// 最近一次错误 / 最近一次成功（overview 的 state_save_error 数据源）。
+	// ── 对外健康度（原子量：读侧永不阻塞）──
+	writtenSeq atomic.Uint64 // 已成功落盘的最大 seq（跨开关单调）
+	errCount   atomic.Uint64 // 累计写失败次数（只增；健康与否看 lastErr 是否为空）
+	lastOKNano atomic.Int64  // 最近一次成功写盘的 UnixNano（0 = 还没成功过）
+
+	// lastErr 当前错误（空 = 健康）。由 statusMu 保护，与写盘的 w.bmu 分开。
+	statusMu  sync.Mutex
 	lastErr   string
 	lastErrAt time.Time
-	lastOKAt  time.Time
-	errCount  uint64
 }
 
 func newAsyncSaveWriter(p *Pool) *asyncSaveWriter {
@@ -156,6 +168,9 @@ func (w *asyncSaveWriter) setBaseline(last []byte, present bool) {
 	w.bmu.Unlock()
 }
 
+// diskSeq 返回已成功落盘的最大 seq（无锁读）。
+func (w *asyncSaveWriter) diskSeq() uint64 { return w.writtenSeq.Load() }
+
 func (w *asyncSaveWriter) run() {
 	defer close(w.done)
 	for {
@@ -173,35 +188,46 @@ func (w *asyncSaveWriter) run() {
 		} else {
 			s, w.pending = w.pending, nil
 		}
+		w.inFlight = s != nil
 		w.mu.Unlock()
 		if s != nil {
 			w.runOne(s)
 		}
+		w.mu.Lock()
+		w.inFlight = false
+		w.mu.Unlock()
 	}
 }
 
 func (w *asyncSaveWriter) runOne(s *stateSaveSnapshot) {
 	err := w.write(s)
-
-	w.mu.Lock()
-	if err != nil {
-		w.lastErr = err.Error()
-		w.lastErrAt = time.Now()
-		w.errCount++
-	} else {
-		w.lastOKAt = time.Now()
-	}
-	w.mu.Unlock()
-
+	w.record(err)
 	if s.done != nil {
 		s.done <- err
 	}
 }
 
+// record 记账：成功即**清空当前错误**（否则一次失败后永久红），失败记时刻与次数。
+func (w *asyncSaveWriter) record(err error) {
+	if err == nil {
+		w.statusMu.Lock()
+		w.lastErr = ""
+		w.lastErrAt = time.Time{}
+		w.statusMu.Unlock()
+		w.lastOKNano.Store(time.Now().UnixNano())
+		return
+	}
+	w.statusMu.Lock()
+	w.lastErr = err.Error()
+	w.lastErrAt = time.Now()
+	w.statusMu.Unlock()
+	w.errCount.Add(1)
+}
+
 // write 把快照写盘。过期快照（已被更新的快照先落盘）直接丢弃。
 //
-// 基线（inited/lastSidecar/present/writtenSeq）由 bmu 保护，且**只在写盘时持有**：
-// enqueue 走的是 w.mu，与这里互不相干，所以取号热路径不会被 20ms 的磁盘 IO 挡住。
+// 基线（inited/lastSidecar/present）由 bmu 保护，且**只在写盘时持有**：
+// enqueue 走的是 w.mu，与这里互不相干，所以取号热路径不会被磁盘 IO 挡住。
 func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
 	w.bmu.Lock()
 	defer w.bmu.Unlock()
@@ -211,13 +237,13 @@ func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
 		w.lastSidecar = s.baseSidecarLast
 		w.present = s.baseSidecarPresent
 	}
-	if s.seq <= w.writtenSeq {
-		return nil
+	if s.seq <= w.writtenSeq.Load() {
+		return nil // 已有更新的内容落盘：这份是迟到的旧快照
 	}
 	if err := w.p.writeSnapshot(s, &w.lastSidecar, &w.present); err != nil {
 		return err
 	}
-	w.writtenSeq = s.seq
+	w.writtenSeq.Store(s.seq)
 	return nil
 }
 
@@ -225,41 +251,59 @@ func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
 // 快照构建（锁内，只深拷贝、不序列化、不写盘）
 // ---------------------------------------------------------------------------
 
+// nextSaveSeq 分配下一个落盘序号。**池级**且跨开关不重置：开关关掉再打开，
+// saved_seq 仍然单调，运维看到的进度不会倒退（否则"磁盘追上内存"的判据会失真）。
+// 调用方持 p.mu。
+func (p *Pool) nextSaveSeq() uint64 {
+	return p.saveSeq.Add(1)
+}
+
 // buildSnapshotLocked 生成一份完整的落盘快照（调用方持 p.mu）。
+//
+// 只做一遍深拷贝：sidecar 与 state.json 用同一份「已拷贝好的 sidecar 条目」，
+// 避免对每个 uid 重复扫描选号表（旧实现 selectionSidecarOf 对每个 uid 全表扫
+// remaining，300 号 × 10 模型实测 11.7ms/op 且整段在锁内）。
 func (p *Pool) buildSnapshotLocked() *stateSaveSnapshot {
-	p.saveSeq++
 	s := &stateSaveSnapshot{
-		seq:                p.saveSeq,
+		seq:                p.nextSaveSeq(),
 		stateFp:            p.stateFp,
 		sidecarFp:          p.sidecarFp,
 		sidecarWritable:    p.sidecarWritable,
 		baseSidecarLast:    p.sidecarLast,
 		baseSidecarPresent: p.sidecarPresent,
 	}
-	if p.sidecarWritable {
-		s.sidecarAccounts = make(map[string]stateSidecarAccount, len(p.byUID))
-		for uid, e := range p.byUID {
-			if sc := cloneSidecarAccount(p.sidecarAccountOf(uid, e)); !sc.isEmpty() {
-				s.sidecarAccounts[uid] = sc
-			}
-		}
-		// 迁移暂存：state.json 里暂时没有、但 sidecar 有的账号保留原值，等账号回来。
-		for uid, sc := range p.pendingSidecar {
-			if _, live := s.sidecarAccounts[uid]; live || sc.isEmpty() {
-				continue
-			}
-			s.sidecarAccounts[uid] = cloneSidecarAccount(sc)
+	// 选号表一次性按 uid 分组（O(键数)），供所有账号复用。
+	selByUID := p.selectionSidecarByUIDLocked()
+
+	sidecar := make(map[string]stateSidecarAccount, len(p.byUID))
+	for uid, e := range p.byUID {
+		if sc := cloneSidecarAccount(p.sidecarAccountOfLocked(uid, e, selByUID)); !sc.isEmpty() {
+			sidecar[uid] = sc
 		}
 	}
-	s.sf = p.buildStateFileLocked()
+	// 迁移暂存：state.json 里暂时没有、但 sidecar 有的账号保留原值，等账号回来。
+	for uid, sc := range p.pendingSidecar {
+		if _, live := sidecar[uid]; live || sc.isEmpty() {
+			continue
+		}
+		sidecar[uid] = cloneSidecarAccount(sc)
+	}
+	if p.sidecarWritable {
+		s.sidecarAccounts = sidecar
+	}
+
+	s.sf = p.buildStateFileLocked(sidecar)
 	return s
 }
 
 // buildStateFileLocked 生成 state.json 的内存结构（深拷贝；调用方持 p.mu）。
-func (p *Pool) buildStateFileLocked() stateFile {
+//
+// sidecar 参数是 buildSnapshotLocked 已经拷好的条目：降级路径（sidecar 不可写）
+// 要把它塞进 state.json 的 sidecar_fallback，直接复用同一份拷贝，不再重复扫描。
+func (p *Pool) buildStateFileLocked(sidecar map[string]stateSidecarAccount) stateFile {
 	sf := stateFile{Accounts: make(map[string]stateAccount, len(p.byUID))}
 	for uid, e := range p.byUID {
-		sa := stateAccount{
+		sf.Accounts[uid] = stateAccount{
 			Credits:         e.credits,
 			CreditsTotal:    e.creditsTotal,
 			Expire:          e.expire,
@@ -282,27 +326,13 @@ func (p *Pool) buildStateFileLocked() stateFile {
 			DayKey:          e.dayKey,
 			DayReq:          e.dayReq,
 		}
-		// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
-		// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sc := p.sidecarAccountOf(uid, e); !sc.isEmpty() {
-				if sf.SidecarFallback == nil {
-					sf.SidecarFallback = map[string]stateSidecarAccount{}
-				}
-				sf.SidecarFallback[uid] = cloneSidecarAccount(sc)
-			}
-		}
-		sf.Accounts[uid] = sa
 	}
-	for uid, sc := range p.pendingSidecar {
-		if _, live := sf.Accounts[uid]; live || sc.isEmpty() {
-			continue
-		}
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sf.SidecarFallback == nil {
-				sf.SidecarFallback = map[string]stateSidecarAccount{}
-			}
-			sf.SidecarFallback[uid] = cloneSidecarAccount(sc)
+	// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
+	// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
+	if !p.sidecarWritable && p.sidecarFallback && len(sidecar) > 0 {
+		sf.SidecarFallback = make(map[string]stateSidecarAccount, len(sidecar))
+		for uid, sc := range sidecar {
+			sf.SidecarFallback[uid] = sc
 		}
 	}
 	return sf
@@ -384,35 +414,62 @@ func (p *Pool) writeFile(path string, raw []byte, keep bool) error {
 // 与 DeferredBlame/FailLadder/QueuePerModel 同口径：bool 两态，不进 ApplyLimits
 // （零值 ≠ 不改）；调用点只有启动装配与面板保存。
 //
-// 打开：起专职 writer goroutine，选号热路径改为「锁内快照 + 锁外写」。
-// 关闭：**持 p.mu 排空队列**后才切回同步路径——否则排队中的旧快照可能晚于
-// 关开关之后发生的同步写落盘，把更新的状态覆盖回旧的（实测会真的丢状态）。
+// 打开：起专职 writer goroutine，**并立刻用当前内存快照入队一次**——否则 off 期间
+// 累积的内存变更不会被写盘，「面板健康」就成了假绿（磁盘落后于内存却报绿）。
+// 同时把池内 sidecar 基线交给 writer，避免它按旧基线误判「内容没变」。
+//
+// 关闭：**持 p.mu 排空队列 + 做一次终态写**后才切回同步路径——否则排队中的旧快照
+// 可能晚于关开关之后发生的同步写落盘，把更新的状态覆盖回旧的；终态写保证
+// 「最后一次成功写之后的变更」不会因为写失败而随开关关闭一起丢。
 // writer 自己不取 p.mu，所以持锁 drain 不会死锁。
 func (p *Pool) SetAsyncStateSave(on bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.asyncSaveOn == on {
+	if p.asyncSaveOn.Load() == on {
 		return
 	}
 	if on {
-		p.asyncSaveOn = true
-		if p.stateFp != "" && p.aw == nil {
-			p.aw = newAsyncSaveWriter(p)
+		p.asyncSaveOn.Store(true)
+		if p.stateFp != "" && p.loadWriter() == nil {
+			w := newAsyncSaveWriter(p)
+			w.setBaseline(p.sidecarLast, p.sidecarPresent)
+			p.awMu.Lock()
+			p.aw = w
+			p.awMu.Unlock()
+			// 补写一次当前内存：让 writtenSeq 从「磁盘实际内容」起步。
+			// 用同步请求（等它写完）而不是异步入队：开关返回后必须已经对齐，
+			// 否则紧接着读 StateSaveErrorStatus 仍会看到假绿窗口。
+			if err := w.enqueueSync(p.buildSnapshotLocked()); err != nil {
+				log.Printf("[pool] 异步落盘开启时的首次补写失败（磁盘落后于内存）: %v", err)
+			}
 		}
 		log.Printf("[pool] 异步落盘已开启（锁内只取快照，写盘由专职 goroutine 串行；state=%s）", p.stateFp)
 		return
 	}
-	// 关闭：先排空，再放开写路径。顺序反了就会让旧快照覆盖新状态。
-	if w := p.aw; w != nil {
+	// 关闭：先终态写 + 排空，再放开写路径。顺序反了就会让旧快照覆盖新状态。
+	if w := p.loadWriter(); w != nil {
+		// 终态写：把「最后一次成功写之后的变更」补上（失败由 writer 记进健康度，
+		// 这里再打一条日志，因为接下来要切回同步路径，面板可能不再看这个字段）。
+		if p.stateFp != "" {
+			if err := w.enqueueSync(p.buildSnapshotLocked()); err != nil {
+				log.Printf("[pool] 关闭异步落盘时的终态写失败（状态可能停在旧值）: %v", err)
+			}
+		}
 		w.flushAndStop()
 		// 交还 sidecar 去重基线：否则切回同步后会把内容没变的 sidecar 再写一遍。
 		if last, present := w.baseline(); last != nil {
 			p.sidecarLast = last
 			p.sidecarPresent = present
 		}
+		// 记下最后一次错误（同步路径没有健康度字段，至少让日志说清楚）。
+		if st := w.status(); st.Error != "" {
+			log.Printf("[pool] 异步落盘关闭前最后一次写失败: %s (%s)", st.Error, st.ErrorAt.Format(time.RFC3339))
+		}
 	}
+	p.awMu.Lock()
 	p.aw = nil
-	p.asyncSaveOn = false
+	p.awMu.Unlock()
+	p.asyncSaveOn.Store(false)
 	log.Printf("[pool] 异步落盘已关闭（回到同步写路径，产出与旧行为逐字节一致）")
 }
 
@@ -425,11 +482,20 @@ func (p *Pool) Close() error {
 
 // StateSaveErrorStatus 异步落盘的健康摘要（面板 overview 的 state_save_error）。
 //
+// 语义约定（前端/外部监控按此判读）：
+//   - error 非空 = **当前**不健康（最近一次写盘失败且之后还没成功过）；
+//   - error 为空 = 当前健康；err_count 只是历史累计失败次数，不代表现在有病；
+//   - saved_seq 跨开关单调递增（只在成功落盘后推进）；
+//   - pending 包含「排队中」与「正在写」两种。
+//
 // Enabled=false 表示当前走旧同步路径（此时 Error 恒为空——同步写的失败仍走
 // 原有日志，且调用方能拿到返回值）。
 type StateSaveErrorStatus struct {
 	Enabled  bool      `json:"enabled"`
 	Pending  bool      `json:"pending"`
+	Writing  bool      `json:"writing"`
+	Healthy  bool      `json:"healthy"`
+	Lagging  bool      `json:"lagging"`
 	Error    string    `json:"error,omitempty"`
 	ErrorAt  time.Time `json:"error_at,omitempty"`
 	LastOKAt time.Time `json:"last_ok_at,omitempty"`
@@ -437,34 +503,159 @@ type StateSaveErrorStatus struct {
 	SavedSeq uint64    `json:"saved_seq,omitempty"`
 }
 
-// StateSaveErrorStatus 读异步落盘的最近一次错误与时间（没有错误时 Error 为空）。
+// fillDerived 由 saved_seq / 内存最新 seq 推出「磁盘是否已追上内存」。
+// lagging 是外部监控真正该看的那一位：只读 error 会把「还没写到的正常落后」
+// 误判成健康，也会把「写失败但队列空」漏掉（那要看 error）。
+func (s *StateSaveErrorStatus) fillDerived(memSeq uint64) {
+	s.Healthy = s.Error == ""
+	s.Lagging = memSeq > s.SavedSeq
+}
+
+// StateSaveErrorStatus 读异步落盘的健康摘要。**无阻塞**：不取写盘锁（w.bmu），
+// 慢盘时也不会拖住 overview（旧实现在 20ms 慢盘下实测阻塞 352ms）。
 //
 // Enabled 报的是**开关状态**而不是「writer 是否存在」：内存池（state_file 为空）
 // 打开开关也不会有 writer（没有文件可写），但面板应当如实显示现在走的是异步语义。
 func (p *Pool) StateSaveErrorStatus() StateSaveErrorStatus {
-	p.mu.Lock()
-	on, w := p.asyncSaveOn, p.aw
-	p.mu.Unlock()
-	if !on {
+	if !p.asyncSaveOn.Load() {
 		return StateSaveErrorStatus{}
 	}
+	w := p.loadWriter()
 	if w == nil {
 		return StateSaveErrorStatus{Enabled: true}
 	}
-	w.mu.Lock()
-	st := StateSaveErrorStatus{
-		Enabled:  true,
-		Pending:  w.pending != nil || len(w.syncQ) > 0,
-		Error:    w.lastErr,
-		ErrorAt:  w.lastErrAt,
-		LastOKAt: w.lastOKAt,
-		ErrCount: w.errCount,
-	}
-	w.mu.Unlock()
-	w.bmu.Lock()
-	st.SavedSeq = w.writtenSeq
-	w.bmu.Unlock()
+	st := w.status()
+	st.Enabled = true
+	st.fillDerived(p.saveSeq.Load())
 	return st
+}
+
+// loadWriter 读 writer 句柄。用单独的小锁而不是 p.mu：开关切换是低频人工动作，
+// 读侧（overview 每轮轮询）不该被落盘路径占住的池锁连坐。
+func (p *Pool) loadWriter() *asyncSaveWriter {
+	p.awMu.Lock()
+	w := p.aw
+	p.awMu.Unlock()
+	return w
+}
+
+// status 读 writer 的健康度（无写盘锁）。调用方自行补 Enabled。
+func (w *asyncSaveWriter) status() StateSaveErrorStatus {
+	w.mu.Lock()
+	writing := w.inFlight
+	pending := w.pending != nil || len(w.syncQ) > 0 || writing
+	w.mu.Unlock()
+
+	w.statusMu.Lock()
+	errStr, errAt := w.lastErr, w.lastErrAt
+	w.statusMu.Unlock()
+
+	st := StateSaveErrorStatus{
+		Pending:  pending,
+		Writing:  writing,
+		Error:    errStr,
+		ErrorAt:  errAt,
+		ErrCount: w.errCount.Load(),
+		SavedSeq: w.writtenSeq.Load(),
+	}
+	if ns := w.lastOKNano.Load(); ns != 0 {
+		st.LastOKAt = time.Unix(0, ns)
+	}
+	return st
+}
+
+// ---------------------------------------------------------------------------
+// 选号表快照（单遍分组，避免「每个 uid 全表扫 remaining」的 O(n²m)）
+// ---------------------------------------------------------------------------
+
+// selectionSidecarByUIDLocked 一次性把三张选号表按 uid 分组（调用方持 p.mu）。
+//
+// 旧实现 selectionSidecarOf(uid) 对每个 uid 扫一遍 remaining 的全部键，
+// 300 号 × 10 模型实测 11.7ms/op 且整段在锁内——异步落盘锁内成本被它吃光。
+// 这里改成单遍：manual/expiry 直接按 uid 取，remaining 扫一次键、按 "uid\x00model"
+// 拆开归到各自 uid，总复杂度 O(键数)。
+func (p *Pool) selectionSidecarByUIDLocked() map[string]*stateSidecarSelection {
+	if p.sel == nil {
+		return nil
+	}
+	out := make(map[string]*stateSidecarSelection, len(p.byUID))
+
+	get := func(uid string) *stateSidecarSelection {
+		s := out[uid]
+		if s == nil {
+			s = &stateSidecarSelection{}
+			out[uid] = s
+		}
+		return s
+	}
+
+	if p.sel.manual != nil {
+		for uid := range p.byUID {
+			if ent := selTableSidecarOf(p.sel.manual, uid); ent != nil {
+				get(uid).Manual = ent
+			}
+		}
+	}
+	if p.sel.expiry != nil {
+		for uid := range p.byUID {
+			if ent := selTableSidecarOf(p.sel.expiry, uid); ent != nil {
+				get(uid).Expiry = ent
+			}
+		}
+	}
+	if p.sel.remaining != nil {
+		// 只遍历一次键：remaining 的键是 uid+"\x00"+model。
+		for key := range p.sel.remaining.weight {
+			uid, model, ok := splitRemainingKey(key)
+			if !ok {
+				continue
+			}
+			if ent := selTableSidecarOf(p.sel.remaining, key); ent != nil {
+				s := get(uid)
+				if s.Remaining == nil {
+					s.Remaining = map[string]*stateSidecarSelTable{}
+				}
+				s.Remaining[model] = ent
+			}
+		}
+		for key := range p.sel.remaining.share {
+			uid, model, ok := splitRemainingKey(key)
+			if !ok {
+				continue
+			}
+			s := get(uid)
+			if s.Remaining != nil {
+				if _, has := s.Remaining[model]; has {
+					continue // weight 那轮已经收进来了
+				}
+			}
+			if ent := selTableSidecarOf(p.sel.remaining, key); ent != nil {
+				if s.Remaining == nil {
+					s.Remaining = map[string]*stateSidecarSelTable{}
+				}
+				s.Remaining[model] = ent
+			}
+		}
+	}
+	// 空条目一律去掉（沿用 isEmpty 口径：没观测过就不写键）。
+	for uid, s := range out {
+		if s.Manual == nil && s.Expiry == nil && len(s.Remaining) == 0 {
+			delete(out, uid)
+		}
+	}
+	return out
+}
+
+// splitRemainingKey 拆 "uid\x00model"。
+//
+// model 允许为空串（显式取号/健康检查没有模型维度，键就是 "uid\x00"）——
+// 这一档必须保留：旧实现按前缀切分，空模型键是能存下来的，漏了等于重启丢权重。
+func splitRemainingKey(key string) (uid, model string, ok bool) {
+	i := strings.IndexByte(key, '\x00')
+	if i <= 0 {
+		return "", "", false
+	}
+	return key[:i], key[i+1:], true
 }
 
 // ---------------------------------------------------------------------------

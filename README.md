@@ -248,6 +248,34 @@ git tag "v$VERSION" && git push origin "v$VERSION"
 
 ## 运维
 
+### 落盘健康度（`pool.async_state_save` / overview 的 `state_save_error`）
+
+`pool.async_state_save` 缺省 `false`（锁内同步写，与旧版逐字节一致）。设为 `true` 后，
+取号热路径只做「锁内深拷贝快照」，写盘交给单个 goroutine 串行执行：`state.json` 的
+mtime 不再随每次取号刷新，取号也不再被磁盘 20ms 串行化。
+
+代价与边界：
+
+- 快照最多积压 **1** 个（新的覆盖旧的），崩溃最多丢「最后一次成功写之后」的约一次写盘；
+- **关键状态仍同步落盘**：人工权重、删号、禁用/启用、暂停、清冷却、签到 claim/status/pending
+  闸门、设备轮换计数——这些调用返回时值已经在盘上；
+- 退出（含 `SIGINT`/`SIGTERM` 与 `ListenAndServe` 异常）都会先 flush 队列再退出。
+
+**监控口径（必须外部消费）**：`GET /panel/api/overview` 的 `state_save_error` 是异步落盘的
+健康摘要，前端目前**不渲染**它，需要外部监控/告警读取：
+
+```json
+{"enabled": true, "pending": false, "error": "", "error_at": "0001-01-01T00:00:00Z",
+ "last_ok_at": "2026-12-08T10:00:00+08:00", "err_count": 0, "saved_seq": 42,
+ "healthy": true, "lagging": false, "writing": false}
+```
+
+- `error != ""` = **当前**写盘失败（成功一次即自动清空，`err_count` 是累计失败次数）；
+- `pending`/`writing` = 队列里还有快照 / 正在写盘，此刻磁盘可能略落后于内存；
+- `lagging` = `saved_seq` 落后于内存最新快照序号（等价于「磁盘还没追上内存」）。
+
+建议告警：`error != ""` 持续 1 分钟，或 `lagging && pending` 持续 5 分钟。
+
 ```bash
 ./signin.sh             # 批量签到（全账号，自动 refresh 过期 token）
 ./credit.sh             # 积分日报（美化）
