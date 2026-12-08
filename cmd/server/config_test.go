@@ -307,3 +307,39 @@ func TestPoolStrategySwitchesDefaultOff(t *testing.T) {
 		t.Fatalf("显式 true 未生效：%+v", c2.Pool)
 	}
 }
+
+// idle_ttl 是热项：保存回调已经把新的 IdleTTL 交给 Router（sess.Apply），
+// 新时长立即生效。它**不能**出现在 RestartFields 里——否则面板会让用户重启一次，
+// 重启完行为一个字都没变。这条用例是防回归：谁把 idle_ttl 加回清单，这里就红。
+// 对照：gc_interval 才是真需重启（Apply 不收它，gcLoop 的 ticker 启动时定死）。
+func TestRestartFieldsExcludesHotIdleTTL(t *testing.T) {
+	base := Default()
+	next, err := ParseBody(base, []byte(`{"session_sticky":{"idle_ttl":"7m"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.SessionIdleTTL == base.SessionIdleTTL {
+		t.Fatal("夹具没生效：idle_ttl 没被改到，这条用例就白测了")
+	}
+	for _, f := range RestartFields(base, next) {
+		if f == "session_sticky.idle_ttl" {
+			t.Fatalf("idle_ttl 是热项，不该报重启：%v", RestartFields(base, next))
+		}
+	}
+	// 反过来：gc_interval 改了必须报重启，证明这个清单没被一刀切空。
+	// 注意：Default() 里 gc_interval 本身就是 "5m"，这里必须换一个不同的值，
+	// 否则「同值不报」这条既有规则会让断言恒真——测不到任何东西。
+	gc, err := ParseBody(base, []byte(`{"session_sticky":{"gc_interval":"10m"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range RestartFields(base, gc) {
+		if f == "session_sticky.gc_interval" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("gc_interval 改了却没报重启：真需重启的项被误删了")
+	}
+}
