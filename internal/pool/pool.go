@@ -512,6 +512,16 @@ type Pool struct {
 	// 选号是每请求都推进的热路径，无节流会让每次 Pick 都写两个文件
 	// （实测 pipelineOn 22.6ms/op vs 2.6µs/op，且整段持锁）。
 	selPersistAt time.Time
+
+	// ── 异步落盘（pool.async_state_save，缺省关；见 async_save.go）────────
+	// asyncSaveOn 开关（持 p.mu 读写）。false = 完全旧行为：saveLocked 在锁内同步写。
+	asyncSaveOn bool
+	// aw 专职 writer（asyncSaveOn=true 时非 nil；持 p.mu 读写句柄，内部自锁）。
+	aw *asyncSaveWriter
+	// saveSeq 落盘快照的单调序号（持 p.mu 自增），用于丢弃迟到的旧快照。
+	saveSeq uint64
+	// writeHook 仅测试注入：非 nil 时替代真实落盘（慢盘/失败演练）。生产恒 nil。
+	writeHook func(path string, raw []byte) error
 }
 
 // selPersistEvery 选号三表的落盘间隔：稳态下最多每 2 秒写一次。
@@ -739,14 +749,14 @@ func (p *Pool) SetManualWeight(uid string, w float64) bool {
 	if w <= 0 {
 		p.sel.manual.forget(uid)
 		// 人工权重是运维配置：立刻落盘，重启后不能回到「没配过」。
-		p.saveLocked()
+		p.saveLockedNow()
 		return true
 	}
 	if w > manualWeightCap {
 		w = manualWeightCap
 	}
 	p.sel.manual.weight[uid] = w
-	p.saveLocked()
+	p.saveLockedNow()
 	return true
 }
 
@@ -877,6 +887,10 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	if removed && p.sidecarPresent && p.sidecarWritable {
 		if err := p.saveSidecarLocked(); err != nil {
 			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+		} else if p.aw != nil {
+			// 这里是绕开 writer 直接写的：把新基线交给它，否则它会拿着旧基线
+			// 误判「内容没变」而跳过写入，磁盘上留着被它以为已更新的内容。
+			p.aw.setBaseline(p.sidecarLast, p.sidecarPresent)
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -1933,7 +1947,7 @@ func (p *Pool) Pause(uid, reason string) bool {
 	if reason != "" {
 		e.reason = reason
 	}
-	p.saveLocked()
+	p.saveLockedNow()
 	return true
 }
 
@@ -1946,7 +1960,7 @@ func (p *Pool) Unpause(uid string) bool {
 		return false
 	}
 	e.paused = false
-	p.saveLocked()
+	p.saveLockedNow()
 	return true
 }
 
@@ -1958,7 +1972,7 @@ func (p *Pool) Disable(uid, reason string) {
 		e.disabled = true
 		e.reason = reason
 	}
-	p.saveLocked()
+	p.saveLockedNow()
 }
 
 // sessionDeadThreshold 连续 session 失效（ErrSessionDead）达到该次数才永久禁用。
@@ -2000,7 +2014,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 		return
 	}
 	e.sessionDeadFails = 0
-	p.saveLocked()
+	p.saveLockedNow()
 }
 
 // Enable 重新启用被禁用的账号：清禁用标记、连续失效计数与冷却，让它下一轮就能被选中。
@@ -2022,7 +2036,7 @@ func (p *Pool) Enable(uid string) bool {
 	e.sessionDeadFails = 0
 	// 人工/自动解除 = 认定该号已恢复：阶梯档位一并清，否则下一次失败直接跳回高档位。
 	e.failLadders = nil
-	p.saveLocked()
+	p.saveLockedNow()
 	return true
 }
 
@@ -2041,7 +2055,7 @@ func (p *Pool) ClearCooldown(uid string) bool {
 	e.breakerStreak = 0
 	e.softStreak = 0
 	e.failLadders = nil
-	p.saveLocked()
+	p.saveLockedNow()
 	return true
 }
 
@@ -2064,7 +2078,7 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
 	p.sel.forget(uid)
-	p.saveLocked()
+	p.saveLockedNow()
 	// 删号腾出了容量：唤醒排队者，否则他们要等到超时才走。
 	p.wakeLocked()
 	return e.a, true
@@ -2100,7 +2114,7 @@ func (p *Pool) ClearCheckinCooldown(uid string) {
 		e.coolUntil = time.Time{}
 		e.coolReason = ""
 	}
-	p.saveLocked()
+	p.saveLockedNow()
 }
 
 // CheckinCooling 报告账号是否处于签到域冷却中（自动签到轮次据此跳过）。
@@ -2694,7 +2708,26 @@ func (p *Pool) loadSidecar() {
 
 // saveLocked 把状态写盘，返回落盘错误（调用方多半忽略；设备轮换要靠它判断
 // 「换了指纹但没写进 auth 文件」——那种情况下继续换只会让内存与磁盘越走越远）。
+//
+// 分派（pool.async_state_save）：
+//   - 关闭（缺省）：saveLockedSync —— 与改造前逐字节相同的同步路径。
+//   - 打开：锁内只取深拷贝快照，交给专职 writer 串行写盘；本函数立刻返回，
+//     不占池锁等磁盘。写入失败由 writer 记进 StateSaveErrorStatus()（overview 可见）。
+//
+// 调用方持 p.mu（全部 27 个调用点都是）。
 func (p *Pool) saveLocked() error {
+	if p.stateFp == "" {
+		return nil
+	}
+	if !p.asyncSaveOn || p.aw == nil {
+		return p.saveLockedSync()
+	}
+	p.aw.enqueueAsync(p.buildSnapshotLocked())
+	return nil
+}
+
+// saveLockedSync 旧路径：持锁直接写 sidecar + state.json。
+func (p *Pool) saveLockedSync() error {
 	if p.stateFp == "" {
 		return nil
 	}
@@ -2767,11 +2800,27 @@ func (p *Pool) saveLocked() error {
 		_ = os.MkdirAll(dir, 0o755)
 	}
 	// safefile.WriteKeep：上一代留成 .bak，临时文件 fsync 后才 rename（掉电不留全零文件）。
-	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
+	if err := p.writeFile(p.stateFp, raw, false); err != nil {
 		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
 		return err
 	}
 	return nil
+}
+
+// saveLockedNow 关键状态（运维可见）专用：**即使异步开关打开**也必须「调用返回即已落盘」。
+//
+// 打开时把一个带 done 通道的快照交给 writer 并等它写完——写盘仍由 writer 串行
+// （不会与排队中的异步快照交错），只是本调用会在 p.mu 内等到落盘完成。
+// 这些操作本来就是低频人工动作，等 20ms 与旧行为一致。
+// 关闭时就是旧的同步写，逐字节相同。调用方持 p.mu。
+func (p *Pool) saveLockedNow() error {
+	if p.stateFp == "" {
+		return nil
+	}
+	if !p.asyncSaveOn || p.aw == nil {
+		return p.saveLockedSync()
+	}
+	return p.aw.enqueueSync(p.buildSnapshotLocked())
 }
 
 // validStateFile 状态文件可用口径：能解析成「accounts 是对象」的 JSON 才算。

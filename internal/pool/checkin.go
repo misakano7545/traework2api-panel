@@ -228,11 +228,13 @@ func (p *Pool) TryBeginCheckinRotation(uid string, now time.Time) (bool, string)
 	}
 	e.rotateCount++
 	e.lastRotate = now
-	if err := p.saveLocked(); err != nil {
+	// 这里必须**同步**落盘：计数写不进去就不能继续轮换（重启后限频会失效）。
+	// 异步开关打开时也走同步写（saveLockedNow），不能用「返回 nil 但还在排队」的语义。
+	if err := p.saveLockedNow(); err != nil {
 		// 计数落盘失败：内存里已经预占，但重启后限频会失效。当天停轮换，
 		// 不拿「内存里记住的」次数去赌。
 		e.rotateHaltUntil = NextLocalMidnight(now)
-		if serr := p.saveLocked(); serr != nil {
+		if serr := p.saveLockedNow(); serr != nil {
 			log.Printf("[pool] 轮换计数落盘失败且停轮标记也未写盘 uid=%s: %v / %v", uid, err, serr)
 		}
 		return false, "轮换计数落盘失败，今日停轮换"
@@ -254,7 +256,7 @@ func (p *Pool) FinishCheckinRotation(uid string, now time.Time, bumpErr error) e
 		return nil
 	}
 	e.rotateHaltUntil = NextLocalMidnight(now)
-	if err := p.saveLocked(); err != nil {
+	if err := p.saveLockedNow(); err != nil {
 		log.Printf("[pool] 设备轮换停轮标记落盘失败 uid=%s: %v", uid, err)
 		return err
 	}

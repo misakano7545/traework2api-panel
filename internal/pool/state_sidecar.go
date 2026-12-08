@@ -488,7 +488,7 @@ func (p *Pool) saveSidecarLocked() error {
 	if p.sidecarLast != nil && bytes.Equal(raw, p.sidecarLast) {
 		return nil
 	}
-	if err := writeStateSidecarRaw(p.sidecarFp, raw); err != nil {
+	if err := p.writeFile(p.sidecarFp, raw, true); err != nil {
 		return err
 	}
 	p.sidecarLast = raw
