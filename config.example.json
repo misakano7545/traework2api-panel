@@ -20,6 +20,10 @@
   "upstream": {
     "timeout_seconds": 120,
     "header_timeout_seconds": 120,
+    "model_header_timeout_seconds": {
+      "glm-5.3-flash": 240,
+      "glm-5.3": 300
+    },
     "idle_timeout_seconds": 300,
     "user_agent": "",
     "client_version": "",

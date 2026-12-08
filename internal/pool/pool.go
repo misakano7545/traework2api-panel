@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,6 +78,13 @@ type Status struct {
 	ErrCount int  `json:"err_count,omitempty"`     // 熔断连败计数
 	Degraded int  `json:"degrade_count,omitempty"` // 降权连败计数
 	InFlight int  `json:"in_flight,omitempty"`     // 当前在途请求数
+	// SessionDeadFails 连续 401/会话失效计数（离禁用还差几次）。
+	SessionDeadFails int `json:"session_dead_fails"`
+	// AuthState 机器可读认证状态：ok / session_dead / reauth / restricted / disabled。
+	// 与 reason 文案解耦，监控/告警不再靠字符串匹配（面板仍保留 reason 原文）。
+	AuthState string `json:"auth_state"`
+	// AccessExpires access token 到期时刻（Unix 秒，0 = 未知）。
+	AccessExpires int64 `json:"access_expires,omitempty"`
 
 	// 额度口径：上游两份计费体系字段不同名也不可换算（见 upstream.entUsagePack）。
 	//   CreditUnit="credit"（国内，默认）：看 Credits/CreditsTotal
@@ -1051,6 +1059,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ErrCount:      e.errCount,
 		Degraded:      e.degradeCount,
 		InFlight:      e.inFlight,
+		SessionDeadFails: e.sessionDeadFails,
+		AuthState:        authStateOf(e),
+		AccessExpires:    e.a.ExpiresAtValue(),
 
 		CheckinCooling: !e.coolUntil.IsZero() && now.Before(e.coolUntil),
 		CheckinUntil:   e.coolUntil,
@@ -1150,4 +1161,88 @@ func (p *Pool) saveLocked() {
 func validStateFile(b []byte) bool {
 	var sf stateFile
 	return json.Unmarshal(b, &sf) == nil
+}
+
+// authStateOf 把 disabled/reason/sessionDeadFails 归一成监控可用的枚举。
+// 判据与 WB 侧保持一致：reason 只是人看的原文，策略不再依赖它。
+func authStateOf(e *entry) string {
+	if e.disabled {
+		r := strings.ToLower(e.reason)
+		switch {
+		case strings.Contains(r, "11140"),
+			strings.Contains(r, "restricted"),
+			strings.Contains(r, "forbidden"),
+			strings.Contains(r, "ban"),
+			strings.Contains(r, "unusual activity"),
+			strings.Contains(r, "风控"),
+			strings.Contains(r, "违规"),
+			strings.Contains(r, "封禁"):
+			return "restricted"
+		case strings.Contains(r, "session"),
+			strings.Contains(r, "dead"),
+			strings.Contains(r, "refresh"),
+			strings.Contains(r, "登录"),
+			strings.Contains(r, "token"),
+			strings.Contains(r, "授权"):
+			return "reauth"
+		default:
+			return "disabled"
+		}
+	}
+	if e.sessionDeadFails > 0 {
+		return "session_dead"
+	}
+	return "ok"
+}
+
+// AuthSummary 认证债务快照（/healthz 与审计共用）。
+//
+// access_expiring_7d/3d 统计的是**所有启用号**的 access token 寿命：Trae 会每天
+// 保活刷新，正常情况下不会触发；一旦出现，说明 refresh 链路已经有问题，是比
+// 「已禁用」更早的预警。低分阈值 300 是给人看的运营口径（当前单号 1931 分）。
+type AuthSummary struct {
+	ReauthRequired   int `json:"reauth_required"`
+	Restricted       int `json:"restricted"`
+	SessionDead      int `json:"session_dead"`
+	AccessExpiring7d int `json:"access_expiring_7d"`
+	AccessExpiring3d int `json:"access_expiring_3d"`
+	ZeroCredit       int `json:"zero_credit"`
+	LowCredit        int `json:"low_credit"`
+}
+
+func (p *Pool) AuthSummary() AuthSummary {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out AuthSummary
+	now := time.Now().Unix()
+	for _, e := range p.byUID {
+		state := authStateOf(e)
+		switch state {
+		case "reauth":
+			out.ReauthRequired++
+		case "restricted":
+			out.Restricted++
+		}
+		if e.disabled {
+			continue
+		}
+		if e.sessionDeadFails > 0 {
+			out.SessionDead++
+		}
+		if e.credits <= 0 {
+			out.ZeroCredit++
+		} else if e.credits < 300 {
+			out.LowCredit++
+		}
+		if exp := e.a.ExpiresAtValue(); exp > 0 {
+			d := exp - now
+			if d <= int64((7 * 24 * time.Hour).Seconds()) {
+				out.AccessExpiring7d++
+			}
+			if d <= int64((3 * 24 * time.Hour).Seconds()) {
+				out.AccessExpiring3d++
+			}
+		}
+	}
+	return out
 }
