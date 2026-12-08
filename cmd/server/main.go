@@ -426,14 +426,28 @@ func main() {
 	log.Printf("traework2api listening on %s (api_key=%v) panel %s", cfg.Listen, cfg.APIKey != "", panelURL)
 
 	// 系统托盘（仅 Windows，其它平台是空实现）。放在独立 goroutine：
-	// 托盘内部任何一步失败只写日志并返回，HTTP 服务不受影响；点「退出」走的是
-	// 同一个 stop()，与 Ctrl+C 完全同一条关停路径（srv.Shutdown 之后正常关池）。
-	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), appVersion)
+	// 托盘内部任何一步失败/panic 只写日志并返回，HTTP 服务不受影响。
+	// WaitGroup 让退出路径能**有界等待**托盘清理（NIM_DELETE/DestroyWindow/
+	// UnregisterClass）跑完——否则通知区会残留图标。
+	var trayWG sync.WaitGroup
+	trayWG.Add(1)
+	go func() {
+		defer trayWG.Done()
+		startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), appVersion)
+	}()
 
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	serveErr := srv.ListenAndServe()
+	// 无论是信号关停还是监听失败，都先确保 ctx 已取消（幂等），再给托盘最多 2s
+	// 收尾；托盘卡死不能拖住整个进程退出。
+	stop()
+	if !waitDesktopShutdown(&trayWG, 2*time.Second) {
+		log.Printf("WARN: 托盘退出超时（2s），继续退出")
+	}
+
+	if serveErr != nil && serveErr != http.ErrServerClosed {
 		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
 		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
-		log.Printf("http: %v", err)
+		log.Printf("http: %v", serveErr)
 		if cerr := p.Close(); cerr != nil {
 			log.Printf("[pool] 退出前关池失败: %v", cerr)
 		}
