@@ -71,6 +71,30 @@ type Scheduler struct {
 	// claimMu/lastClaimAt 全局 claim 节流：即便不同账号，也不背靠背打 claim。
 	claimMu     sync.Mutex
 	lastClaimAt time.Time
+
+	// nowFn 可注入时钟：pending 窗口这类「到点前后行为不同」的判断要用同一个时刻，
+	// 否则测试只能靠真实等待（或把窗口设成毫秒级），验不到真实调度链路。
+	// nil = time.Now，生产默认行为逐字节不变。
+	nowFn func() time.Time
+}
+
+// now 当前时刻（测试可注入；默认 time.Now）。
+func (s *Scheduler) now() time.Time {
+	s.mu.RLock()
+	f := s.nowFn
+	s.mu.RUnlock()
+	if f != nil {
+		return f()
+	}
+	return time.Now()
+}
+
+// SetNowFunc 注入可控时钟（测试用）。传 nil 还原 time.Now。
+// 只影响调度器自己取的「现在」，pool 的冷却/闸门仍按各自记录的绝对时刻比较。
+func (s *Scheduler) SetNowFunc(f func() time.Time) {
+	s.mu.Lock()
+	s.nowFn = f
+	s.mu.Unlock()
 }
 
 // checkinClaimGap 两次 claim 之间的最小全局间隔（变量供测试置 0）。
@@ -475,6 +499,9 @@ func (s *Scheduler) byUrgency() []string {
 		expire int64
 	}
 	rows := make([]row, 0)
+	// 一轮只取一次「现在」：跳过判断与 CheckinUID 里的闸门判断用同一时刻，
+	// 否则跨过冷却边界时会出现「这一轮跳过、下一轮又立刻进来」的抖动。
+	now := s.now()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			continue
@@ -482,7 +509,7 @@ func (s *Scheduler) byUrgency() []string {
 		// 签到域冷却中的账号跳过本轮：上游拥塞时反复重试只会更堵。
 		// 双冷却打开时只有「status 与 claim 都被闸住」才跳过——claim 冷却中的号
 		// 仍值得查一次 status（claim 可能其实已落账）。
-		if s.cfg.Pool.CheckinRoundSkip(st.UID, time.Now()) {
+		if s.cfg.Pool.CheckinRoundSkip(st.UID, now) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -593,7 +620,9 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 	// 期间**不持 p.mu**（pool 的所有状态锁都是短临界区）。
 	unlockUID := s.lockUID(uid)
 	defer unlockUID()
-	now := time.Now()
+	// 一次取「现在」：闸门判断与 pending 到期时刻必须基于同一时刻，否则跨过边界时
+	// 会出现「判定未到期、算出来的 until 却已过期」这种自相矛盾的状态。
+	now := s.now()
 	gate, _ := s.cfg.Pool.CheckinGate(uid, now)
 	if gate.Dual {
 		// status 闸：上一轮查状态失败/超时，到点前不再打上游。

@@ -62,6 +62,42 @@ type fakeUpstream struct {
 	// statusFailAt > 0：第 N 次及以后的 status 调用回 500（模拟复核超时/失败）。
 	// 既有用例不设（0），行为不变。
 	statusFailAt atomic.Int32
+	// reqMu/reqs：按到达顺序记录请求类别（status/claim/ent_usage/grant/refresh/other）。
+	// 用来断言「请求序列里没有 claim」——比只数 claim 次数抗并发假阴性：
+	// 计数为 0 说不出「这一轮到底走了哪条路」，序列能。
+	reqMu sync.Mutex
+	reqs  []string
+}
+
+// note 记录一条请求类别（server handler 调用）。
+func (f *fakeUpstream) note(kind string) {
+	f.reqMu.Lock()
+	f.reqs = append(f.reqs, kind)
+	f.reqMu.Unlock()
+}
+
+// reqSeq 返回请求类别序列的副本（并发安全）。
+func (f *fakeUpstream) reqSeq() []string {
+	f.reqMu.Lock()
+	defer f.reqMu.Unlock()
+	return append([]string(nil), f.reqs...)
+}
+
+// reqSeqSince 返回从第 n 条开始的请求类别序列。
+func (f *fakeUpstream) reqSeqSince(n int) []string {
+	f.reqMu.Lock()
+	defer f.reqMu.Unlock()
+	if n < 0 || n > len(f.reqs) {
+		n = len(f.reqs)
+	}
+	return append([]string(nil), f.reqs[n:]...)
+}
+
+// reqCount 返回总共收到的请求条数（作序列切片的游标用）。
+func (f *fakeUpstream) reqCount() int {
+	f.reqMu.Lock()
+	defer f.reqMu.Unlock()
+	return len(f.reqs)
 }
 
 func (f *fakeUpstream) markClaimed(auth string) {
@@ -83,6 +119,7 @@ func (f *fakeUpstream) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/checkin_credits/status"):
+			f.note("status")
 			n := f.checkinCalls.Add(1)
 			if lim := f.statusFailAt.Load(); lim > 0 && n >= lim {
 				http.Error(w, "status boom", http.StatusInternalServerError)
@@ -94,6 +131,7 @@ func (f *fakeUpstream) server() *httptest.Server {
 			}
 			w.Write([]byte(`{"checked_in":` + checked + `,"credits":200,"enable":true}`))
 		case strings.HasSuffix(r.URL.Path, "/checkin_credits/claim"):
+			f.note("claim")
 			f.claimCalls.Add(1)
 			body := f.claimResponse
 			if body == "" {
