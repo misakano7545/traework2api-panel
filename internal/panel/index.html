@@ -1325,6 +1325,24 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   </div>
 </div>
 
+<!-- 账号诊断（方案 B 第三段）：三族退避阶梯 + 模型级冷却 + 选号摘要 + 签到三闸。
+     只在点「诊断」时打开并拉一次（GET .../diagnostics，纯读），首屏不渲染任何阶梯。 -->
+<div class="veil" id="diagVeil">
+  <div class="dlg" style="width:560px">
+    <header>
+      <h3>账号诊断</h3>
+      <div class="hint" id="diagWho"></div>
+    </header>
+    <div class="body" id="diagBody">
+      <div class="state" id="diagLoad">读取中…</div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnDiagClose">关闭</button>
+    </footer>
+  </div>
+</div>
+
 <!-- 密钥 -->
 <div class="veil" id="keyVeil">
   <div class="dlg" style="width:420px">
@@ -1344,6 +1362,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 </div>
 
 <div id="toasts"></div>
+<script src="api.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
