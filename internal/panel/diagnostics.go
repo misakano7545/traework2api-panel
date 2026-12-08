@@ -25,6 +25,7 @@ func (p *Panel) accountDiagnostics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"uid":          diag.UID,
+		"account_cool": diag.AccountCool,
 		"fail_ladders": diag.FailLadders,
 		"model_cool":   diag.ModelCool,
 		"selection":    diag.Selection,

@@ -434,11 +434,28 @@ function renderDiagnostics(d) {
   const ladders = Array.isArray(d.fail_ladders) ? d.fail_ladders : [];
   const out = [];
 
-  // ① 三族阶梯：按族分组，组内保持后端给的 until 升序。
+  // ① 账号级冷却 + 三族阶梯。
+  // 账号级 e.until 不一定来自阶梯表：fail_ladder 关闭时的旧退避、CooldownPlan（1005
+  // 权益不足 12h）、以及 NoteSuccess 后残留的 until 都只写它。只渲染阶梯表会把
+  // 「正在冷却」显示成「无冷却」，所以先单独铺一行账号级。
+  const ac = d.account_cool || {};
+  const acSet = diagSet(ac.until);
   out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin-bottom:6px">退避阶梯</div>');
+  if (acSet) {
+    const left = diagLeft(ac.until, nowMs);
+    // cooling 由服务端算：until 在过去的残留条目显示「已到期」，不能说成还在冷却。
+    out.push('<div style="padding:5px 0;border-bottom:1px solid var(--line-soft)">' +
+      '<span class="tag" title="账号级冷却：Pick 直接挡住，与哪一族触发无关">账号级</span> ' +
+      (ac.cooling
+        ? '<span class="tag bad">剩 ' + left + '</span>'
+        : '<span class="tag ok">已到期</span>') +
+      (ac.reason ? ' <span class="hint">' + esc(ac.reason) + '</span>' : '') +
+      '</div>');
+  }
   if (!ladders.length) {
     // 明确写「无冷却」而不是留空：空白会被误读成「接口没返回」。
-    out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
+    // 只有账号级也没有残留 until 时才叫「无冷却」。
+    if (!acSet) out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
   } else {
     const groups = {};
     for (const l of ladders) (groups[l.family] = groups[l.family] || []).push(l);

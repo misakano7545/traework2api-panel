@@ -71,16 +71,35 @@ type SelectionDiagnostic struct {
 	Layers SelectionSnapshot `json:"layers"`
 }
 
+// AccountCoolDiagnostic 账号级冷却（entry.until），**不是阶梯表的派生值**。
+//
+// 为什么必须单列：账号级 e.until 有三条路径根本不写阶梯表——
+//
+//	① fail_ladder=false（代码注释里的升级后默认）时，NoteError/NoteDegrade/CooldownSoft
+//	   走旧实现，只写 e.until，failLadders 恒空；
+//	② CooldownPlan（1005 权益不足，默认 12h）只走 cooldownLocked；
+//	③ NoteSuccess 清空 failLadders 但**不清** e.until——成功一次后号仍被 Pick 挡在
+//	   未来时刻，阶梯表却已经空了。
+//
+// 只读阶梯表会把这三条路径全显示成「无冷却」，等于把「读不到」误报成「没有」。
+// cooling 用服务端 now 与 until 比出来：过期残留的 until 必须显示「已到期」而不是「冷却中」。
+type AccountCoolDiagnostic struct {
+	Until   time.Time `json:"until,omitempty"`
+	Reason  string    `json:"reason,omitempty"`
+	Cooling bool      `json:"cooling"`
+}
+
 // AccountDiagnostics 单账号诊断快照。
 //
 // fail_ladders 永远是数组（无数据时是 []，不是 null）：前端据此区分
 // 「接口成功但确实没有冷却」和「接口失败/没这个号」。
 type AccountDiagnostics struct {
-	UID         string               `json:"uid"`
-	FailLadders []LadderDiagnostic   `json:"fail_ladders"`
-	ModelCool   map[string]time.Time `json:"model_cool"`
-	Selection   SelectionDiagnostic  `json:"selection"`
-	Checkin     CheckinDiagnostic    `json:"checkin"`
+	UID         string                `json:"uid"`
+	AccountCool AccountCoolDiagnostic `json:"account_cool"`
+	FailLadders []LadderDiagnostic    `json:"fail_ladders"`
+	ModelCool   map[string]time.Time  `json:"model_cool"`
+	Selection   SelectionDiagnostic   `json:"selection"`
+	Checkin     CheckinDiagnostic     `json:"checkin"`
 	// Now 服务端当前时刻。前端按它算倒计时，避免客户端时钟偏差把
 	// 「还剩 3 分钟」显示成「已到期」。
 	Now time.Time `json:"now"`
@@ -98,6 +117,12 @@ func (p *Pool) Diagnostics(uid string) (AccountDiagnostics, bool) {
 		return AccountDiagnostics{}, false
 	}
 	now := p.now()
+	// 账号级冷却：必须在锁内读（ApplyLimits/Pick/NoteSuccess 都持写锁改这些字段）。
+	accountCool := AccountCoolDiagnostic{
+		Until:   e.until,
+		Reason:  e.reason,
+		Cooling: now.Before(e.until),
+	}
 	ladders := diagnosticsLadders(e.failLadders)
 	modelCool := liveModelCool(e.modelCool, now)
 	checkin := CheckinDiagnostic{
@@ -106,6 +131,8 @@ func (p *Pool) Diagnostics(uid string) (AccountDiagnostics, bool) {
 		Pending: CheckinLegDiagnostic{Until: e.pendingUntil, Reason: e.pendingReason},
 	}
 	checkin.Cooling = now.Before(e.claimUntil) || now.Before(e.statusUntil) || now.Before(e.pendingUntil)
+	// P2-D：这个字段以前在锁外读。ApplyLimits 是持锁整结构体写入，锁外读即数据竞争。
+	pipelineOn := p.lim.SelectionPipeline
 	p.mu.RUnlock()
 
 	// SelectionSnapshot 自己会拿 RLock：必须在上面释放之后再调，否则
@@ -116,7 +143,7 @@ func (p *Pool) Diagnostics(uid string) (AccountDiagnostics, bool) {
 		WindowCount:  sel.Manual.WindowCount,
 		UnderService: sel.Manual.UnderService,
 		EMA:          sel.Manual.EMA,
-		PipelineOn:   p.lim.SelectionPipeline,
+		PipelineOn:   pipelineOn,
 		Layers:       sel,
 	}
 
@@ -126,6 +153,7 @@ func (p *Pool) Diagnostics(uid string) (AccountDiagnostics, bool) {
 	}
 	return AccountDiagnostics{
 		UID:         uid,
+		AccountCool: accountCool,
 		FailLadders: ladders,
 		ModelCool:   modelCool,
 		Selection:   selDiag,
