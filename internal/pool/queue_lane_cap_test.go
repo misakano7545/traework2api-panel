@@ -148,7 +148,11 @@ func TestQueueLaneCapStillBoundedByQueueCap(t *testing.T) {
 }
 
 // TestQueueLaneCapShrinkDoesNotEvict —— 热改调小不驱逐已排队的等待者，
-// 只是不再接纳这条车道的新等待者；显式 0 立刻恢复不限。
+// 只是不再接纳这条车道的新等待者。
+//
+// 关键点（旧版这里靠「调回 0」才把队伍放干净，等于没验证小上限持续生效）：
+// **上限始终保持 1**，把队列完整排空——已排队的旧等待者必须逐个拿到租约，
+// 同时它们还在队里时，同车道的新请求继续被拒。
 func TestQueueLaneCapShrinkDoesNotEvict(t *testing.T) {
 	p := queuePool(t)
 	p.ApplyLimits(laneLimits(8, 0))
@@ -165,14 +169,27 @@ func TestQueueLaneCapShrinkDoesNotEvict(t *testing.T) {
 	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"}); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("调小后新请求应被车道上限拒绝，got %v", err)
 	}
-	// 冷模型不受影响。
+	// 冷模型不受影响（自己的车道空着）。
 	c := queueAt(t, p, "m2", 3)
 
-	// 热关（0 = 不限）后立刻恢复接纳。
-	p.ApplyLimits(laneLimits(8, 0))
-	d := queueAt(t, p, "m1", 4)
+	// 上限保持 1 不变，排空队列：调小只拦新来的，不饿死在队的。
+	p.ReleaseLease(held)
+	p.ReleaseLease(awaitLease(t, a))
+	// a 出队后车道上限仍是 1：b 在队（1 个等待者 = 上限），新请求依旧被拒。
+	if n := p.Waiters(); n != 2 { // b + c
+		t.Fatalf("a 拿到租约后应剩 2 个等待者（b、c），got %d", n)
+	}
+	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("小上限持续生效时新请求仍应被拒，got %v", err)
+	}
+	p.ReleaseLease(awaitLease(t, b))
+	p.ReleaseLease(awaitLease(t, c))
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 0 })
 
-	releaseChain(t, p, held, a, b, c, d)
+	// 全程没把上限改回 0：队列排空靠的是旧等待者放行，不是「关掉闸门」。
+	if got := p.Limits().QueueLaneCap; got != 1 {
+		t.Fatalf("排空过程中上限应一直是 1，got %d", got)
+	}
 }
 
 // TestQueueLaneCapPerModelMode —— 分道模式下就是该模型那条车道封顶，
@@ -201,6 +218,43 @@ func TestQueueLaneCapPerModelMode(t *testing.T) {
 
 	p.ReleaseLease(held)
 	p.ReleaseLease(awaitLease(t, hot))
+	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 0 })
+}
+
+// TestQueueLaneCapPerModelColdQueueAndGlobalCap —— 分道模式的组合面：
+// 冷模型要能进自己的车道排队并按时放行（不能被热模型车道满连坐），
+// 同时 queue_cap 的总闸仍然封顶（第三条车道的新请求也要拒）。
+//
+// 旧版只测了「冷模型走快路径直接拿租约」，没测它真的入队、也没测总闸。
+func TestQueueLaneCapPerModelColdQueueAndGlobalCap(t *testing.T) {
+	p := queuePool(t)
+	p.SetQueuePerModel(true)
+	p.ApplyLimits(laneLimits(2, 1)) // 总闸 2 人、每车道 1 人
+
+	heldHot := holdLane(t, p, "m1")
+	heldCold := holdLane(t, p, "m2")
+	heldOther := holdLane(t, p, "m3")
+
+	hot := queueAt(t, p, "m1", 1)
+	// 冷模型自己车道空，但 m2 的账号×模型名额被占：必须排队，不是 429 也不是直接租约。
+	cold := queueAt(t, p, "m2", 2)
+
+	// 总闸封顶：m3 车道上一个人都没有，但总人数已到 queue_cap → 一律 ErrQueueFull。
+	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m3"}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("总闸满时任何车道的新请求都应 ErrQueueFull，got %v", err)
+	}
+
+	// 放行冷模型：他拿到租约，热模型那条车道不受影响（各走各的）。
+	p.ReleaseLease(heldCold)
+	coldLease := awaitLease(t, cold)
+	if n := p.Waiters(); n != 1 {
+		t.Fatalf("冷模型出队后应只剩热车道 1 个等待者，got %d", n)
+	}
+	p.ReleaseLease(coldLease)
+
+	p.ReleaseLease(heldHot)
+	p.ReleaseLease(awaitLease(t, hot))
+	p.ReleaseLease(heldOther)
 	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 0 })
 }
 
