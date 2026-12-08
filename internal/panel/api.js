@@ -2,8 +2,9 @@
 /* ── 传输层：面板所有 HTTP 请求的唯一出口 ─────────────────────────────
    这个文件不依赖 app.js（DOM、密钥门、端点分级超时都留在 app.js），只负责：
      1) 拼 URL / 请求头，发 fetch；
-     2) 超时与外部取消统一走 AbortController——计时器覆盖「等响应头 + 读 body」
-        全程，只包 fetch 的话响应头到了 body 停住仍会挂死；
+     2) 超时统一走 AbortController——计时器覆盖「等响应头 + 读 body」全程，只包
+        fetch 的话响应头到了 body 停住仍会挂死。外部取消是 opt-in（honorSignal），
+        默认与拆分前一致：内部 signal 覆盖调用方的 signal，请求照发；
      3) 把 HTTP / 解析 / 形状 / 网络错误归一成带 kind 字段的 Error，**message 文案
         与拆分前逐字一致**（api_timeout_test.go / key_storage_runtime_test.go 钉住）；
      4) 可选的 dedupeKey：同一 key 的在途请求复用同一个 Promise。
@@ -21,6 +22,14 @@
 
   var DEFAULT_TIMEOUT_MS = 15000;
   var DEFAULT_BASE_PATH = '/panel/api/';
+
+  // 传输层自己的字段：拼 URL/密钥/超时/去重/401 回调/外部取消开关。它们不属于
+  // RequestInit，绝不能漏进 fetch 的第二个参数（浏览器会忽略未知键，但「拦截面」
+  // 必须能被单测钉住）。headers/method/body 也列在这里，由下面显式赋值。
+  var TRANSPORT_KEYS = [
+    'token', 'timeoutMs', 'signal', 'honorSignal', 'dedupeKey',
+    'basePath', 'onUnauthorized', 'headers', 'method', 'body'
+  ];
 
   // mkErr 造一个「看起来和原生 Error 完全一样」的错误，额外挂 kind。
   // extra 里的字段只在有值时挂，避免给不存在的语义留 undefined。
@@ -69,7 +78,7 @@
     var timedOut = false;
     var ctrl = new AbortController();
     var timer = setTimeout(function () { timedOut = true; ctrl.abort(); }, budget);
-    var ext = opts.signal || null;
+    var ext = (opts.honorSignal === true && opts.signal) ? opts.signal : null;
     var onExtAbort = function () { ctrl.abort(); };
     if (ext) {
       if (ext.aborted) ctrl.abort();
@@ -80,7 +89,19 @@
     };
 
     try {
-      var init = { headers: h, signal: ctrl.signal };
+      // 除传输层专用字段外，其余 opts 原样作为 RequestInit 透传（credentials/
+      // cache/redirect/mode/referrerPolicy/keepalive/integrity…）——与拆分前
+      // fetch(url, Object.assign({}, opts, {...})) 的行为一致，不能静默丢弃。
+      // signal 恒用内部控制器：默认覆盖调用方的 signal（与拆分前同语义），
+      // honorSignal:true 时外部 signal 才通过 onExtAbort 参与中止。
+      var init = {};
+      for (var tk in opts) {
+        if (!Object.prototype.hasOwnProperty.call(opts, tk)) continue;
+        if (TRANSPORT_KEYS.indexOf(tk) >= 0) continue;
+        init[tk] = opts[tk];
+      }
+      init.headers = h;
+      init.signal = ctrl.signal;
       if (opts.method !== undefined) init.method = opts.method;
       if (opts.body !== undefined) init.body = opts.body;
 
@@ -131,8 +152,12 @@
 
   var inflight = Object.create(null);
 
-  // request(path, {method, body, timeoutMs, signal, headers, token, onUnauthorized,
-  //                dedupeKey, basePath})
+  // request(path, {method, body, timeoutMs, signal, honorSignal, headers, token,
+  //                onUnauthorized, dedupeKey, basePath, ...其它 RequestInit 字段})
+  // 除上面这些传输层字段外，其余 opts（credentials/cache/redirect/mode/
+  // referrerPolicy/keepalive/integrity…）原样透传给 fetch，与拆分前一致。
+  // signal 默认被内部 AbortController 覆盖（请求照发）；honorSignal:true 才是
+  // opt-in 的外部取消：调用方的 signal 中止时同时中止本次请求。
   // dedupeKey 可选：同一 key 的在途请求复用同一个 Promise（首次调用的超时/取消
   // 语义就是整组的语义）。现有调用方（loadOverview）用的是自己的序号闸，不需要它。
   function request(path, opts) {
