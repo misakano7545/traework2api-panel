@@ -203,6 +203,14 @@ type Config struct {
 		CheckinPendingWindow  string `json:"checkin_pending_window"`
 		CheckinDualCooldown   bool   `json:"checkin_dual_cooldown"`
 		CheckinDeviceRotation bool   `json:"checkin_device_rotation"`
+		// AsyncStateSave 异步落盘（**缺省 false**）：开启后取号热路径只做
+		// 锁内深拷贝快照，写盘交给专职 goroutine 串行执行（state.json 的 mtime
+		// 不再随每次取号刷新，取号也不再被磁盘 20ms 串行化）。
+		//
+		// 发布门槛同其它 bool 开关：键缺席 = 旧行为（锁内同步写，逐字节不变），
+		// 显式 true 才启用；热项，走 SetAsyncStateSave 两态设置（不进 ApplyLimits）。
+		// 关键状态（人工权重/删号/禁用/暂停/清冷却）在开启后仍同步落盘。
+		AsyncStateSave bool `json:"async_state_save"`
 	} `json:"pool"`
 
 	// Egress 出口回退有向图（方案 E，2026-12-07）。

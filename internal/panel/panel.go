@@ -419,6 +419,10 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 		// 面板热改后下一轮轮询立即反映（不用重启）。
 		"pressure": p.pressure(),
 	}
+	// 异步落盘健康度：开关打开时这里给出最近一次写失败（含时刻）与最近成功时刻。
+	// 写失败绝不能静默——磁盘满/权限坏时状态会停在旧值，运维必须看得见。
+	// 开关关闭时这个对象只有 enabled=false 一项（同步写的错误仍由调用方日志体现）。
+	body["state_save_error"] = p.cfg.Pool.StateSaveErrorStatus()
 	for k, v := range hostInfo {
 		body[k] = v
 	}

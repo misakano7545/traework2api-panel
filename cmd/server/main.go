@@ -183,7 +183,10 @@ func main() {
 	p.SetQueuePerModel(cfg.Pool.QueuePerModel)                 // 有界排队按模型分道（缺省关）
 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
 	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
+	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)               // 异步落盘（缺省关）
 	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
+	defer p.Close()
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)
@@ -353,6 +356,7 @@ func main() {
 			p.SetQueuePerModel(next.Pool.QueuePerModel)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
+			p.SetAsyncStateSave(next.Pool.AsyncStateSave) // 异步落盘（两态；关闭时持锁排空队列）
 			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
