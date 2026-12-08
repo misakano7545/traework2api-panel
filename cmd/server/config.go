@@ -687,6 +687,11 @@ func (c *Config) normalize() error {
 		} else {
 			c.CheckinPendingWindowDur = d
 		}
+	} else {
+		// 清空配置必须复位解析结果。CheckinPendingWindowDur 是 `json:"-"` 的派生字段，
+		// Clone/ParseBody 会原样从上一份配置带过来：只清原始串而不复位，面板保存后
+		// 显示的是空（旧行为），调度器却仍按旧窗口跑——热更新静默失效。
+		c.CheckinPendingWindowDur = 0
 	}
 
 	// 出口回退（方案 E）：缺省关闭；空图 = 关闭。非法边/映射 fail fast——写错地区名的

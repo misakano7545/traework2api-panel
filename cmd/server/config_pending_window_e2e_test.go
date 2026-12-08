@@ -81,6 +81,13 @@ func schedFromConfigJSON(t *testing.T, f *pendingFakeUpstream, body string, now 
 	if err != nil {
 		t.Fatalf("配置解析失败：%v", err)
 	}
+	return schedFromConfig(t, f, cfg, now)
+}
+
+// schedFromConfig 用一份**已解析**的配置建调度器。单独抽出来，是为了让「上一份
+// 配置 → 面板合并出下一份 → 热应用」这条真实链路可以在测试里走完（见清空用例）。
+func schedFromConfig(t *testing.T, f *pendingFakeUpstream, cfg *Config, now time.Time) (*scheduler.Scheduler, *pool.Pool) {
+	t.Helper()
 	srv := f.server()
 	t.Cleanup(srv.Close)
 	p := pool.New("")
@@ -240,5 +247,46 @@ func TestPendingWindowE2ENonPositiveFallsBack(t *testing.T) {
 				t.Fatalf("%q 不能变成已过期的窗口：%v", raw, g.PendingUntil)
 			}
 		})
+	}
+}
+
+// 不变量（P1，2026-12-08 复审）：从 "12h" 清空后，热应用必须真的回到旧行为。
+//
+// 走的是与面板保存同一条链路：ParseBody(上一份已生效的配置, 清空 body) → 拿到 next
+// → main.go 里那行 sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)。
+// 只断言 next.CheckinPendingWindowDur==0 不够——那只是解析结果，调度器有没有跟着
+// 回到 0 点才是用户能看到的行为。
+func TestPendingWindowE2EClearResetsSchedulerToLegacy(t *testing.T) {
+	now := time.Date(2026, 7, 27, 22, 0, 0, 0, time.Local) // 22:00，12h 窗口与 0 点可区分
+
+	// 第一份：12h 已生效。
+	cfg12h, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`))
+	if err != nil {
+		t.Fatalf("前置配置解析失败：%v", err)
+	}
+	f := &pendingFakeUpstream{}
+	sch, p := schedFromConfig(t, f, cfg12h, now)
+
+	// 面板把窗口清空（dual 保持开着，这是运维最自然的动作）。
+	cfgOff, err := ParseBody(cfg12h, []byte(`{"pool":{"checkin_pending_window":""}}`))
+	if err != nil {
+		t.Fatalf("清空窗口应成功：%v", err)
+	}
+	if cfgOff.CheckinPendingWindowDur != 0 {
+		t.Fatalf("清空后 Dur 应为 0，实得 %v", cfgOff.CheckinPendingWindowDur)
+	}
+	// main.go SaveConfig 里的那一行。
+	sch.SetCheckinPendingWindow(cfgOff.CheckinPendingWindowDur)
+
+	if res, err := sch.CheckinUID("u1"); err != nil || res.Status != "pending" {
+		t.Fatalf("应进 pending，实得 %q / %v", res.Status, err)
+	}
+	g, _ := p.CheckinGate("u1", now)
+	if !g.PendingUntil.Equal(pool.NextLocalMidnight(now)) {
+		t.Fatalf("清空窗口后应回到本地次日 00:00：got %v want %v（旧 12h 残留？）",
+			g.PendingUntil, pool.NextLocalMidnight(now))
+	}
+	if g.PendingUntil.Equal(now.Add(12 * time.Hour)) {
+		t.Fatalf("清空后仍按 12h 落点：热更新静默失效")
 	}
 }
