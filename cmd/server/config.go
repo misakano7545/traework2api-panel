@@ -173,7 +173,7 @@ type Config struct {
 		// 与 queue_cap 是「与」关系（两个条件都满足才能进队）。热生效（走
 		// ApplyLimits）；调小不驱逐已排队的等待者，只是不再接纳这条车道的新等待者。
 		// 两种排队模式都生效（分道时是该模型车道；不分道时按队列里同模型人数计数）。
-		QueueLaneCap int `json:"queue_lane_cap"`
+		QueueLaneCap int `json:"queue_lane_cap,omitempty"`
 		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
 		//
 		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
