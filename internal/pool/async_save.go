@@ -106,6 +106,9 @@ type asyncSaveWriter struct {
 	statusMu  sync.Mutex
 	lastErr   string
 	lastErrAt time.Time
+	// errSeq 失败水位：最近一次写失败那个快照的 seq。只有「写成功且 seq >= errSeq」
+	// 才允许清错——否则队列里更旧的快照陆续写成功会把错误刷掉，而磁盘仍是失败前的内容。
+	errSeq uint64
 }
 
 func newAsyncSaveWriter(p *Pool) *asyncSaveWriter {
@@ -200,35 +203,60 @@ func (w *asyncSaveWriter) run() {
 }
 
 func (w *asyncSaveWriter) runOne(s *stateSaveSnapshot) {
-	err := w.write(s)
-	w.record(err)
+	wrote, err := w.write(s)
+	switch {
+	case err != nil:
+		w.recordFailure(s.seq, err)
+	case wrote:
+		w.recordSuccess(s.seq)
+		// wrote=false 且 err=nil = 这份快照已被更新的内容覆盖（迟到旧快照）：
+		// 它既不是成功写盘也不是失败，**不能**拿它去清错误水位。
+	}
 	if s.done != nil {
 		s.done <- err
 	}
 }
 
-// record 记账：成功即**清空当前错误**（否则一次失败后永久红），失败记时刻与次数。
-func (w *asyncSaveWriter) record(err error) {
-	if err == nil {
-		w.statusMu.Lock()
-		w.lastErr = ""
-		w.lastErrAt = time.Time{}
-		w.statusMu.Unlock()
-		w.lastOKNano.Store(time.Now().UnixNano())
-		return
-	}
+// recordFailure 记一次写失败，并把「失败水位」推到该快照的 seq。
+func (w *asyncSaveWriter) recordFailure(seq uint64, err error) {
 	w.statusMu.Lock()
 	w.lastErr = err.Error()
 	w.lastErrAt = time.Now()
+	if seq > w.errSeq {
+		w.errSeq = seq
+	}
 	w.statusMu.Unlock()
 	w.errCount.Add(1)
 }
 
-// write 把快照写盘。过期快照（已被更新的快照先落盘）直接丢弃。
+// recordSuccess 记一次**真的写进磁盘**的成功。
+//
+// 只有 seq 不小于「失败水位」时才清错：一次失败之后，队列里那些**更旧**的快照
+// 陆续写成功是常态（同步请求插队、积压快照逐个落盘），它们成功并不代表
+// 「失败那一次的内容」已经落盘——那时磁盘上仍是失败前的旧内容。
+// 无条件 record(nil) 清错会造成短暂假绿：面板 healthy=true，但盘上还留着
+// 已经删掉的账号，要等下一轮才纠正。
+//
+// seq >= errSeq 才清：seq 是池级单调序号、与内存状态一一对应，写盘顺序虽可能
+// 乱（同步插队），但「写成功且序号追平失败点」才等价于「失败的内容已落盘」。
+func (w *asyncSaveWriter) recordSuccess(seq uint64) {
+	w.statusMu.Lock()
+	if seq >= w.errSeq {
+		w.lastErr = ""
+		w.lastErrAt = time.Time{}
+	}
+	w.statusMu.Unlock()
+	w.lastOKNano.Store(time.Now().UnixNano())
+}
+
+// write 把快照写盘。返回 (是否真的写了, 错误)。
+//
+// 返回值第一个分量是给 record 用的：迟到旧快照被丢弃时**不是**成功写盘，
+// 不能拿来清错误水位（见 recordSuccess 的注释）。
 //
 // 基线（inited/lastSidecar/present）由 bmu 保护，且**只在写盘时持有**：
 // enqueue 走的是 w.mu，与这里互不相干，所以取号热路径不会被磁盘 IO 挡住。
-func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
+func (w *asyncSaveWriter) write(s *stateSaveSnapshot) (bool, error) {
 	w.bmu.Lock()
 	defer w.bmu.Unlock()
 	if !w.inited {
@@ -238,13 +266,13 @@ func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
 		w.present = s.baseSidecarPresent
 	}
 	if s.seq <= w.writtenSeq.Load() {
-		return nil // 已有更新的内容落盘：这份是迟到的旧快照
+		return false, nil // 已有更新的内容落盘：这份是迟到的旧快照
 	}
 	if err := w.p.writeSnapshot(s, &w.lastSidecar, &w.present); err != nil {
-		return err
+		return false, err
 	}
 	w.writtenSeq.Store(s.seq)
-	return nil
+	return true, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +529,11 @@ type StateSaveErrorStatus struct {
 	LastOKAt time.Time `json:"last_ok_at,omitempty"`
 	ErrCount uint64    `json:"err_count,omitempty"`
 	SavedSeq uint64    `json:"saved_seq,omitempty"`
+	// ErrSeq 失败水位（最近一次写失败的快照序号，0 = 没失败过）。
+	// SavedSeq < ErrSeq 且 Error != "" → 磁盘仍停在失败前的内容。
+	ErrSeq uint64 `json:"err_seq,omitempty"`
+	// CatchingUp：最近一次写盘成功、但序号还没追平失败点（正在自愈，尚不可信）。
+	CatchingUp bool `json:"catching_up,omitempty"`
 }
 
 // fillDerived 由 saved_seq / 内存最新 seq 推出「磁盘是否已追上内存」。
@@ -509,6 +542,9 @@ type StateSaveErrorStatus struct {
 func (s *StateSaveErrorStatus) fillDerived(memSeq uint64) {
 	s.Healthy = s.Error == ""
 	s.Lagging = memSeq > s.SavedSeq
+	// catching_up：最近写盘是成功的，但内容还落后于失败点（磁盘仍停在失败前状态）。
+	// 与「纯失败」区分开：前者是正在自愈的路上，后者是压根没写进去。
+	s.CatchingUp = s.Error != "" && s.ErrSeq != 0 && s.SavedSeq < s.ErrSeq
 }
 
 // StateSaveErrorStatus 读异步落盘的健康摘要。**无阻塞**：不取写盘锁（w.bmu），
@@ -547,7 +583,7 @@ func (w *asyncSaveWriter) status() StateSaveErrorStatus {
 	w.mu.Unlock()
 
 	w.statusMu.Lock()
-	errStr, errAt := w.lastErr, w.lastErrAt
+	errStr, errAt, errSeq := w.lastErr, w.lastErrAt, w.errSeq
 	w.statusMu.Unlock()
 
 	st := StateSaveErrorStatus{
@@ -557,6 +593,7 @@ func (w *asyncSaveWriter) status() StateSaveErrorStatus {
 		ErrorAt:  errAt,
 		ErrCount: w.errCount.Load(),
 		SavedSeq: w.writtenSeq.Load(),
+		ErrSeq:   errSeq,
 	}
 	if ns := w.lastOKNano.Load(); ns != 0 {
 		st.LastOKAt = time.Unix(0, ns)
