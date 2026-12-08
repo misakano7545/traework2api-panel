@@ -522,21 +522,44 @@ function renderDiagnostics(d) {
   return out.join('');
 }
 
+// 诊断弹窗请求序号：菜单里连点两个账号时，两个 GET 并发在飞。没有序号时
+// 「先发的后到」会把后点的账号内容覆盖成前一个（diagWho 也一起错），用户看到的
+// 是 A 的标题配 B 的数据或反之。每次 open/close 都推进序号，响应回来只认自己那一版。
+let diagSeq = 0;
+
+// closeDiag 收起诊断弹窗，并让所有在飞的诊断响应作废（序号推进）：
+// 否则点开→立刻关掉→响应回来仍会写进隐藏弹窗，下次打开先闪一下上一账号的数据。
+function closeDiag() {
+  const veil = $('diagVeil');
+  if (!veil) return;
+  veil.dataset.seq = String(++diagSeq);
+  veil.classList.remove('on');
+}
+
 async function openDiag(uid) {
   const veil = $('diagVeil');
   if (!veil) return;
   const body = $('diagBody');
+  const seq = ++diagSeq;
+  // 序号写到弹窗上：关闭动作（closeDiag）只需推进这个值即可让在飞的响应作废，
+  // 不必去追踪每一个 pending promise。
+  veil.dataset.seq = String(seq);
   veil.dataset.uid = uid;
   $('diagWho').textContent = uid;
   body.innerHTML = '<div class="state">读取中…</div>';
   veil.classList.add('on');
   try {
     const d = await api('accounts/' + encodeURIComponent(uid) + '/diagnostics');
+    // 期间又点开了别的账号（或关掉了弹窗）：这份响应已过期，**整段丢弃**——
+    // 包括 diagWho，否则标题会显示旧账号、正文是新账号，比不刷新更难排查。
+    if (veil.dataset.seq !== String(seq)) return;
     // 形状闸：200 但拿不到 uid 说明不是我们认识的响应（代理/旧后端），按失败报。
     if (!d || !d.uid) throw new Error('诊断响应形状不对');
     $('diagWho').textContent = uid + ' · ' + new Date(d.now || Date.now()).toLocaleTimeString();
     body.innerHTML = renderDiagnostics(d);
   } catch (e) {
+    // 过期响应连错误也不写：它描述的不是当前这个账号。
+    if (veil.dataset.seq !== String(seq)) return;
     // 失败态必须与「空数据」视觉上分开：错误色 + 明确文案。
     body.innerHTML = '<div class="state err">诊断读取失败：' + esc(e.message) + '</div>';
   }
@@ -2655,7 +2678,6 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
   }
   // 诊断弹窗：只读，点开时拉一次；关闭只收起，不缓存（冷却状态随时在变）。
   const diagVeil = $('diagVeil');
-  const closeDiag = () => { if (diagVeil) diagVeil.classList.remove('on'); };
   if ($('btnDiagClose')) $('btnDiagClose').onclick = closeDiag;
   if (diagVeil) diagVeil.addEventListener('click', ev => { if (ev.target === diagVeil) closeDiag(); });
   // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
