@@ -785,7 +785,10 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	p.cfg.Pool.Disable(uid, "disabled from panel")
+	if err := p.cfg.Pool.Disable(uid, "disabled from panel"); err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
 	log.Printf("panel: disabled uid=%s", uid)
 	st, _ := p.cfg.Pool.Status(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
@@ -806,7 +809,12 @@ func (p *Panel) accountEnable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account not disabled")
 		return
 	}
-	if !p.cfg.Pool.Enable(uid) {
+	ok, err := p.cfg.Pool.Enable(uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -825,7 +833,12 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if !p.cfg.Pool.Pause(uid, "paused from panel") {
+	ok, err := p.cfg.Pool.Pause(uid, "paused from panel")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -849,7 +862,10 @@ func (p *Panel) accountUnpause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account not paused")
 		return
 	}
-	p.cfg.Pool.Unpause(uid)
+	if _, err := p.cfg.Pool.Unpause(uid); err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
 	log.Printf("panel: unpaused uid=%s", uid)
 	st, _ := p.cfg.Pool.Status(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
@@ -869,7 +885,12 @@ func (p *Panel) accountClear(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account disabled")
 		return
 	}
-	if !p.cfg.Pool.ClearCooldown(uid) {
+	ok, err := p.cfg.Pool.ClearCooldown(uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusConflict, "not cooling")
 		return
 	}
@@ -905,7 +926,12 @@ func (p *Panel) accountWeight(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !p.cfg.Pool.SetManualWeight(uid, wgt) {
+	ok, err = p.cfg.Pool.SetManualWeight(uid, wgt)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -1060,7 +1086,8 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad uid")
 		return
 	}
-	if _, found := p.cfg.Pool.Remove(uid); !found {
+	_, found, saveErr := p.cfg.Pool.Remove(uid)
+	if !found {
 		if _, statErr := os.Stat(path); statErr != nil {
 			writeErr(w, http.StatusNotFound, "account not found")
 			return
@@ -1074,6 +1101,12 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	// Remove 内部失败只记日志，不影响删除本身（凭证已经删掉，资料残留最多是脏数据）。
 	if p.cfg.Profile != nil {
 		p.cfg.Profile.Remove(uid)
+	}
+	if saveErr != nil {
+		// 文件已删（重启按目录重建，账号不会回来），但状态文件没写上：
+		// 仍然报错，让运维知道运行期状态与磁盘不一致。
+		writeErr(w, http.StatusInternalServerError, "账号已删除，但状态落盘失败: "+publicErr(saveErr))
+		return
 	}
 	log.Printf("panel: removed uid=%s", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -14,7 +14,7 @@ func TestPauseOnlyBlocksPick(t *testing.T) {
 	p.SetCredits("u1", 100)
 	p.SetCredits("u2", 100)
 
-	if !p.Pause("u1", "test") {
+	if ok, err := p.Pause("u1", "test"); !ok || err != nil {
 		t.Fatal("Pause 应成功")
 	}
 	// 选号应只返回 u2（u1 已暂停）
@@ -30,7 +30,7 @@ func TestPauseOnlyBlocksPick(t *testing.T) {
 	if !ok || !st.Paused {
 		t.Fatalf("Status.Paused=%v ok=%v", st.Paused, ok)
 	}
-	if !p.Unpause("u1") {
+	if ok, err := p.Unpause("u1"); !ok || err != nil {
 		t.Fatal("Unpause 应成功")
 	}
 	// 恢复后能被选中

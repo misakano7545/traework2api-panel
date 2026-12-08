@@ -19,7 +19,7 @@ func TestLeaseSurvivesRemove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("取号失败: %v", err)
 	}
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove 应成功")
 	}
 	p.ReleaseLease(res.Lease)

@@ -91,7 +91,7 @@ func TestRemoveClearsSelectionTables(t *testing.T) {
 	p.sel.remaining.notePick(remainingKey("u1", "m1"), p.now())
 	p.mu.Unlock()
 
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove 应成功")
 	}
 	p.mu.Lock()
@@ -216,16 +216,16 @@ func TestPipelineToggleHot(t *testing.T) {
 func TestManualWeightCapApplied(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
-	if !p.SetManualWeight("u1", 1e9) {
+	if ok, err := p.SetManualWeight("u1", 1e9); !ok || err != nil {
 		t.Fatal("SetManualWeight 应成功")
 	}
 	if got := p.ManualWeight("u1"); got != manualWeightCap {
 		t.Fatalf("人工权重应夹到 %v，got %v", manualWeightCap, got)
 	}
-	if !p.SetManualWeight("u1", 0) || p.ManualWeight("u1") != 0 {
+	if ok, err := p.SetManualWeight("u1", 0); !ok || err != nil || p.ManualWeight("u1") != 0 {
 		t.Fatal("权重置 0 应取消配置")
 	}
-	if p.SetManualWeight("nobody", 1) {
+	if ok, _ := p.SetManualWeight("nobody", 1); ok {
 		t.Fatal("不在池里的 uid 应返回 false")
 	}
 }

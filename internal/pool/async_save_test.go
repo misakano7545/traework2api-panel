@@ -285,7 +285,7 @@ func TestAsyncSaveManualWeightIsSynchronous(t *testing.T) {
 	p, h, fp := newAsyncTestPool(t, true)
 	h.delay = 20 * time.Millisecond // 若走异步「只入队」，这里就不会阻塞
 
-	if !p.SetManualWeight("u1", 0.25) {
+	if ok, err := p.SetManualWeight("u1", 0.25); !ok || err != nil {
 		t.Fatal("设置人工权重应成功")
 	}
 	// 人工权重属于 sidecar 字段（不在 state.json 里）。

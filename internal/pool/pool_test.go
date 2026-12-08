@@ -153,7 +153,7 @@ func TestEnableRevivesDisabled(t *testing.T) {
 	if p.Pick() != nil {
 		t.Fatal("禁用号不该被选中")
 	}
-	if !p.Enable("u1") {
+	if ok, err := p.Enable("u1"); !ok || err != nil {
 		t.Fatal("Enable 应返回 true")
 	}
 	if got := p.Pick(); got == nil || got.UID != "u1" {
@@ -350,7 +350,7 @@ func TestClearCooldownAndRemove(t *testing.T) {
 	p := New(filepath.Join(t.TempDir(), "state.json"))
 	p.Add(&auth.Auth{UID: "u1", Nickname: "n"})
 	p.Cooldown("u1", CoolSoft, time.Hour, "429")
-	if !p.ClearCooldown("u1") {
+	if ok, err := p.ClearCooldown("u1"); !ok || err != nil {
 		t.Fatal("clear")
 	}
 	st, _ := p.Status("u1")
@@ -358,16 +358,16 @@ func TestClearCooldownAndRemove(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 	p.Disable("u1", "nope")
-	if p.ClearCooldown("u1") {
+	if ok, _ := p.ClearCooldown("u1"); ok {
 		t.Fatal("disabled account must stay disabled")
 	}
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("remove")
 	}
 	if _, ok := p.Status("u1"); ok {
 		t.Fatal("u1 still present")
 	}
-	if _, ok := p.Remove("missing"); ok {
+	if _, ok, _ := p.Remove("missing"); ok {
 		t.Fatal("missing uid removed")
 	}
 }

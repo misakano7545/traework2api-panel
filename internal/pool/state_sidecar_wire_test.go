@@ -189,7 +189,7 @@ func TestSidecarEntriesPrunedOnRemoveAndSync(t *testing.T) {
 
 	p := New(fp)
 	seed(p)
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove u1 应成功")
 	}
 	sc := readStateSidecar(SidecarPath(fp))

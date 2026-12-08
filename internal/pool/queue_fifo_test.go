@@ -668,7 +668,7 @@ func TestQueuePerModelEarlyExitsLeaveNoLeak(t *testing.T) {
 		waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 1 })
 
 		// 删号：清号腾出容量并唤醒等待者；池里已经没有号了 → ErrNoHealthy。
-		if _, ok := p.Remove("u1"); !ok {
+		if _, ok, err := p.Remove("u1"); !ok || err != nil {
 			t.Fatal("Remove u1 应成功")
 		}
 		select {

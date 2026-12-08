@@ -756,11 +756,14 @@ func (p *Pool) SetSelectionPipeline(on bool) {
 //
 // 只影响「同样通过硬闸的候选之间怎么分」：被禁用/冷却/日上限/模型冷却/容量闸
 // 挡掉的号即使配了权重也进不了候选集。
-func (p *Pool) SetManualWeight(uid string, w float64) bool {
+// 返回值：(是否找到该 uid, 落盘错误)。第二个返回值是 P1 修复的一部分：
+// 关键状态承诺「返回即已落盘」，写失败必须让调用方（panel handler）看得见，
+// 否则内存改了、磁盘没改，重启就静默回退。
+func (p *Pool) SetManualWeight(uid string, w float64) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.byUID[uid]; !ok {
-		return false
+		return false, nil
 	}
 	if p.sel == nil {
 		p.sel = newSelectionState()
@@ -768,15 +771,13 @@ func (p *Pool) SetManualWeight(uid string, w float64) bool {
 	if w <= 0 {
 		p.sel.manual.forget(uid)
 		// 人工权重是运维配置：立刻落盘，重启后不能回到「没配过」。
-		p.saveLockedNow()
-		return true
+		return true, p.saveLockedNow()
 	}
 	if w > manualWeightCap {
 		w = manualWeightCap
 	}
 	p.sel.manual.weight[uid] = w
-	p.saveLockedNow()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // ManualWeight 读回人工权重（0 = 未配置）。
@@ -903,13 +904,23 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		}
 	}
 	// 只有真的删过号才重写 sidecar：正常启动不碰文件（减少写盘与旧版并发窗口）。
-	if removed && p.sidecarPresent && p.sidecarWritable {
-		if err := p.saveSidecarLocked(); err != nil {
-			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
-		} else if w := p.loadWriter(); w != nil {
-			// 这里是绕开 writer 直接写的：把新基线交给它，否则它会拿着旧基线
-			// 误判「内容没变」而跳过写入，磁盘上留着被它以为已更新的内容。
-			w.setBaseline(p.sidecarLast, p.sidecarPresent)
+	//
+	// 异步开关打开时必须走同一条 writer 队列（saveLockedNow 在打开时就是
+	// enqueueSync）：直接写文件会与在写的旧快照并发——旧快照随后落盘把目录对齐
+	// 结果覆盖回去，而 writer 的基线已按新内容更新，之后同内容快照被「没变」
+	// 跳过，磁盘状态就永久错了。交给 writer 后，写盘与基线更新在同一序列完成，
+	// seq 也保证排在队里的旧快照被丢弃。
+	if removed {
+		if w := p.loadWriter(); w != nil && p.asyncSaveOn.Load() {
+			// 异步模式：sidecar 的唯一写者是 writer。这里不能直接写文件，否则
+			// 会与在写的旧快照并发，且基线更新不在同一序列。
+			if err := w.enqueueSync(p.buildSnapshotLocked()); err != nil {
+				log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+			}
+		} else if p.sidecarPresent && p.sidecarWritable {
+			if err := p.saveSidecarLocked(); err != nil {
+				log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+			}
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -1980,43 +1991,41 @@ func (e *entry) setCooldownLocked(until time.Time, reason string) {
 // Pause 暂停选号（人工操作）：不挡调度器（签到/保活/余额刷新），只挡 Pick。
 // 与 Disable 的区别：Disable 是全下线（调度器也跳过），Pause 只是不上对话流量。
 // 两个状态可叠加：disabled+paused 的号既不上流量也不签到。
-func (p *Pool) Pause(uid, reason string) bool {
+func (p *Pool) Pause(uid, reason string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.paused = true
 	if reason != "" {
 		e.reason = reason
 	}
-	p.saveLockedNow()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Unpause 恢复选号。只清 paused，不动冷却/禁用——该号若有未过冷却仍不会被选。
-func (p *Pool) Unpause(uid string) bool {
+func (p *Pool) Unpause(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.paused = false
-	p.saveLockedNow()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Disable 永久禁用（session 失效），需人工重登后手工恢复或文件替换。
-func (p *Pool) Disable(uid, reason string) {
+func (p *Pool) Disable(uid, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.disabled = true
 		e.reason = reason
 	}
-	p.saveLockedNow()
+	return p.saveLockedNow()
 }
 
 // sessionDeadThreshold 连续 session 失效（ErrSessionDead）达到该次数才永久禁用。
@@ -2050,25 +2059,25 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 
 // ClearSessionDead 清零连续失效计数（刷新/调用成功即调用）。
 // 计数本来为 0 时不写状态文件，避免热路径每请求落盘。
-func (p *Pool) ClearSessionDead(uid string) {
+func (p *Pool) ClearSessionDead(uid string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok || e.sessionDeadFails == 0 {
-		return
+		return nil
 	}
 	e.sessionDeadFails = 0
-	p.saveLockedNow()
+	return p.saveLockedNow()
 }
 
 // Enable 重新启用被禁用的账号：清禁用标记、连续失效计数与冷却，让它下一轮就能被选中。
 // 没有它，被误判禁用的号只能「移除 + 重登」（Add 对已知 uid 保留旧状态，不会自己解禁）。
-func (p *Pool) Enable(uid string) bool {
+func (p *Pool) Enable(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.disabled = false
 	e.reason = ""
@@ -2080,17 +2089,16 @@ func (p *Pool) Enable(uid string) bool {
 	e.sessionDeadFails = 0
 	// 人工/自动解除 = 认定该号已恢复：阶梯档位一并清，否则下一次失败直接跳回高档位。
 	e.failLadders = nil
-	p.saveLockedNow()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // ClearCooldown 解除冷却。禁用账号保持原状。
-func (p *Pool) ClearCooldown(uid string) bool {
+func (p *Pool) ClearCooldown(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok || e.disabled {
-		return false
+		return false, nil
 	}
 	e.until = time.Time{}
 	e.reason = ""
@@ -2099,17 +2107,16 @@ func (p *Pool) ClearCooldown(uid string) bool {
 	e.breakerStreak = 0
 	e.softStreak = 0
 	e.failLadders = nil
-	p.saveLockedNow()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Remove 从池中删除账号。文件由调用方删除。
-func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
+func (p *Pool) Remove(uid string) (*auth.Auth, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	// 删号前主动结清在途：调用方 Remove 之后可能把 lease 丢掉（不再 Release），
 	// 若依赖迟到的 ReleaseLease 才减 p.total，全池名额会被「幽灵在途」永久占住。
@@ -2122,10 +2129,10 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
 	p.sel.forget(uid)
-	p.saveLockedNow()
+	err := p.saveLockedNow()
 	// 删号腾出了容量：唤醒排队者，否则他们要等到超时才走。
 	p.wakeLocked()
-	return e.a, true
+	return e.a, true, err
 }
 
 // CooldownCheckin 签到失败后记一次签到域冷却，避免下一轮对拥塞的上游反复重试。
@@ -2151,14 +2158,14 @@ func (p *Pool) CooldownCheckin(uid string, d time.Duration, reason string) {
 }
 
 // ClearCheckinCooldown 签到成功后清掉签到域冷却。
-func (p *Pool) ClearCheckinCooldown(uid string) {
+func (p *Pool) ClearCheckinCooldown(uid string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.coolUntil = time.Time{}
 		e.coolReason = ""
 	}
-	p.saveLockedNow()
+	return p.saveLockedNow()
 }
 
 // CheckinCooling 报告账号是否处于签到域冷却中（自动签到轮次据此跳过）。
