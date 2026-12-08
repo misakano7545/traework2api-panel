@@ -258,6 +258,15 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 	// runTray 因任何原因返回都会停掉它，不会留下一个孤儿轮询。
 	trayCtx, cancelTray := context.WithCancel(ctx)
 	defer cancelTray()
+	// 关停时不能只 cancel 就走人：refresh 里可能要等 pool/usage 的锁，
+	// 取消信号插不进去。这里把「取消 + 等它真的返回」放进同一个有界预算，
+	// 超时就打日志（清理未确认完成），绝不无限期挂住进程退出。
+	defer func() {
+		cancelTray()
+		if !st.snap.waitDone(trayShutdownBudget) {
+			log.Printf("[tray] 统计刷新 goroutine 在 %s 内未退出（清理未确认完成）", trayShutdownBudget)
+		}
+	}()
 	go st.snap.run(trayCtx, trayStatsRefreshInterval)
 
 	hwnd, _, callErr := procCreateWindowExW.Call(
@@ -316,6 +325,13 @@ func runTray(ctx context.Context, stop context.CancelFunc, panelURL string, stat
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
+		// 就地隔离：goroutine 里的 panic 不会被调用方的 recover 兜住，
+		// 一个 PostMessageW 的意外失败就能把整个网关带走。托盘只是附加功能。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[tray] 退出通知 goroutine panic（已隔离）: %v\n%s", r, debug.Stack())
+			}
+		}()
 		select {
 		case <-ctx.Done():
 			procPostMessageW.Call(uintptr(st.hwnd), trayExitMessage, 0, 0)
@@ -371,6 +387,10 @@ func trayWndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) (ret
 		}
 		return 0
 	case trayExitMessage, wmDestroy:
+		// Ctrl+C 走 ctx.Done → PostMessage(trayExitMessage)，不经过 quit()，
+		// 所以这里也必须收菜单：否则 TrackPopupMenu 的模态循环还在等用户点击，
+		// 消息循环退不出去，托盘清理只能吃满 2s 兜底（真机实测 0.03s vs 2s）。
+		procEndMenu.Call()
 		procPostQuitMessage.Call(0)
 		return 0
 	}
