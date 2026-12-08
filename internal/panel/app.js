@@ -384,6 +384,147 @@ function untilText(t) {
   return h + 'h' + (m ? String(m).padStart(2, '0') + 'm' : '');
 }
 
+// ── 账号诊断（方案 B 第三段）──────────────────────────────────────────
+// 只在点「诊断」时拉一次 GET accounts/<uid>/diagnostics。三族阶梯不铺在首屏：
+// 档位/到期时间只在判断「何时恢复、要不要手动处理」时才有用，常驻列就是噪声。
+//
+// 倒计时一律用**服务端**的 now 作基准（d.now），避免客户端时钟快/慢把
+// 「还剩 3 分钟」显示成「已到期」，反过来也会把已恢复的说成还在冷却。
+function diagLeft(until, nowMs) {
+  if (!until) return '';
+  const ms = new Date(until).getTime() - nowMs;
+  if (!(ms > 0)) return '已到期';
+  const mins = Math.ceil(ms / 60000);
+  if (mins < 60) return mins + 'm';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h + 'h' + (m ? String(m).padStart(2, '0') + 'm' : '');
+}
+
+// go 的 time.Time 零值会序列化成 "0001-01-01T00:00:00Z"（omitempty 对结构体无效），
+// 直接 new Date() 会得到「已到期」——事实上是「这一族没有冷却」。必须单独判零值，
+// 否则空数据页会满屏「已到期」，把「没有冷却」误报成「冷却刚结束」。
+function diagSet(t) {
+  if (!t) return false;
+  const y = new Date(t).getFullYear();
+  return y > 1;
+}
+
+// 族名 → 展示文案。顺序固定，先讲账号级熔断（最影响可用性），再降权、再模型软限流。
+const DIAG_FAMILY = {
+  breaker: '熔断（5xx/传输层）',
+  degrade: '降权（4xx 业务失败）',
+  soft: '模型软限流（429/404）',
+};
+
+function diagLadderRow(l, nowMs) {
+  const left = diagLeft(l.until, nowMs);
+  const who = l.model ? '<span class="tag mute">' + esc(l.model) + '</span> ' : '';
+  // 档位 0 = 还在攒失败没出池；档位 ≥1 = 已出池 n 次，冷却按 base×2^(n-1)。
+  const tier = l.tier > 0 ? '<span class="tag warn">档位 ' + l.tier + '</span> ' : '';
+  const cnt = l.count ? '<span class="xs" style="color:var(--ink-3)">失败 ' + l.count + '</span> ' : '';
+  const st = diagSet(l.until)
+    ? (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag bad">剩 ' + left + '</span>')
+    : '<span class="tag mute">无冷却</span>';
+  const why = l.reason ? '<div class="hint">' + esc(l.reason) + '</div>' : '';
+  return '<div style="padding:5px 0;border-bottom:1px solid var(--line-soft)">' + who + tier + cnt + st + why + '</div>';
+}
+
+function renderDiagnostics(d) {
+  const nowMs = d.now ? new Date(d.now).getTime() : Date.now();
+  const ladders = Array.isArray(d.fail_ladders) ? d.fail_ladders : [];
+  const out = [];
+
+  // ① 三族阶梯：按族分组，组内保持后端给的 until 升序。
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin-bottom:6px">退避阶梯</div>');
+  if (!ladders.length) {
+    // 明确写「无冷却」而不是留空：空白会被误读成「接口没返回」。
+    out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
+  } else {
+    const groups = {};
+    for (const l of ladders) (groups[l.family] = groups[l.family] || []).push(l);
+    for (const fam of Object.keys(DIAG_FAMILY)) {
+      const items = groups[fam];
+      if (!items || !items.length) continue;
+      out.push('<div style="margin:8px 0 2px;font-size:12.5px;font-weight:600">' + esc(DIAG_FAMILY[fam]) + '</div>');
+      out.push(items.map(l => diagLadderRow(l, nowMs)).join(''));
+    }
+    // 后端以后加了新族：原样列出，不吞掉（诊断页宁可多一行也别看不见）。
+    for (const fam of Object.keys(groups)) {
+      if (DIAG_FAMILY[fam]) continue;
+      out.push('<div style="margin:8px 0 2px;font-size:12.5px;font-weight:600">' + esc(fam) + '</div>');
+      out.push(groups[fam].map(l => diagLadderRow(l, nowMs)).join(''));
+    }
+  }
+
+  // ② 模型级冷却（Status.model_cool_until 同源）。
+  const mc = d.model_cool && typeof d.model_cool === 'object' ? d.model_cool : {};
+  const mcKeys = Object.keys(mc);
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">模型级冷却</div>');
+  if (!mcKeys.length) {
+    out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
+  } else {
+    out.push(mcKeys.map(m => {
+      const left = diagLeft(mc[m], nowMs);
+      return '<div style="padding:4px 0"><span class="tag mute">' + esc(m) + '</span> ' +
+        (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag bad">剩 ' + left + '</span>') + '</div>';
+    }).join(''));
+  }
+
+  // ③ 选号摘要：管线关闭时四字段恒 0，必须说清楚「没开」而不是「权重是 0」。
+  const sel = d.selection || {};
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">选号管线</div>');
+  if (!sel.pipeline_on) {
+    out.push('<div class="state" style="color:var(--ink-3)">管线未开启（人工权重不参与选号）</div>');
+  } else {
+    const ema = Number(sel.ema || 0);
+    const under = Number(sel.under_service || 0);
+    out.push('<div class="state" style="flex-wrap:wrap">' +
+      '<span class="tag">人工权重 ' + (sel.manual_weight || 0) + '</span>' +
+      '<span class="tag mute">60s 份额 ' + (sel.window_count || 0) + ' 次</span>' +
+      '<span class="tag mute">平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—') + '</span>' +
+      '<span class="tag mute">欠服务度 ' + (ema > 0 ? under.toFixed(3) : '—') + '</span>' +
+      '</div>');
+  }
+
+  // ④ 签到三闸：claim/status/pending 各自独立，卡在哪一段要能一眼看出。
+  const ck = d.checkin || {};
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">签到闸</div>');
+  const legs = [['claim', '领取'], ['status', '复核'], ['pending', '待翻转']];
+  const legRows = legs.map(([k, name]) => {
+    const g = ck[k] || {};
+    const left = diagLeft(g.until, nowMs);
+    const st = diagSet(g.until)
+      ? (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag warn">剩 ' + left + '</span>')
+      : '<span class="tag mute">无</span>';
+    const why = g.reason ? ' <span class="hint">' + esc(g.reason) + '</span>' : '';
+    return '<div style="padding:3px 0">' + esc(name) + ' ' + st + why + '</div>';
+  }).join('');
+  // 三闸都没设时不重复列三行「无」：一句话说清，行只在有闸时展开。
+  out.push(ck.cooling ? legRows : '<div class="state" style="color:var(--ink-3)">三闸均无冷却</div>');
+
+  return out.join('');
+}
+
+async function openDiag(uid) {
+  const veil = $('diagVeil');
+  if (!veil) return;
+  const body = $('diagBody');
+  veil.dataset.uid = uid;
+  $('diagWho').textContent = uid;
+  body.innerHTML = '<div class="state">读取中…</div>';
+  veil.classList.add('on');
+  try {
+    const d = await api('accounts/' + encodeURIComponent(uid) + '/diagnostics');
+    // 形状闸：200 但拿不到 uid 说明不是我们认识的响应（代理/旧后端），按失败报。
+    if (!d || !d.uid) throw new Error('诊断响应形状不对');
+    $('diagWho').textContent = uid + ' · ' + new Date(d.now || Date.now()).toLocaleTimeString();
+    body.innerHTML = renderDiagnostics(d);
+  } catch (e) {
+    // 失败态必须与「空数据」视觉上分开：错误色 + 明确文案。
+    body.innerHTML = '<div class="state err">诊断读取失败：' + esc(e.message) + '</div>';
+  }
+}
+
 // 选号管线是否开启（overview.pipeline_enabled）：关闭时人工权重配了也不参与选号，
 // 所以整块控件都不渲染，避免「配了却没生效」的误解。
 let pipelineOn = false;
@@ -452,6 +593,10 @@ function renderAccounts(raw) {
       // 凭证预览：只回 token 前缀与长度，用来确认「盘上这份是谁、什么时候过期」。
       '<button class="xs" data-a="cred" data-u="' + esc(a.uid) +
         '" title="看盘上这份凭证（脱敏）">凭证</button>',
+      // 诊断：三族退避阶梯/模型冷却/签到三闸只在点开时拉一次（纯读 GET）。
+      // 刻意不做常驻列——档位与到期时间只有「要不要手动处理」时才有用。
+      '<button class="xs" data-a="diag" data-u="' + esc(a.uid) +
+        '" title="按需查看退避阶梯、模型冷却、签到三闸（只读）">诊断</button>',
       // 换指纹 = 手动解 9074（设备维度风控）。设备号直接挂 tooltip：排障时要看得见当前值。
       '<button class="xs" data-a="rotate-device" data-u="' + esc(a.uid) +
         '" title="换一套签到/积分用的设备指纹；当前 ' + esc(a.device_id || '—') +
@@ -2491,6 +2636,11 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
   const pc = $('pressureCard');
   if (pc) pc.addEventListener('click', () => togglePressure());
   }
+  // 诊断弹窗：只读，点开时拉一次；关闭只收起，不缓存（冷却状态随时在变）。
+  const diagVeil = $('diagVeil');
+  const closeDiag = () => { if (diagVeil) diagVeil.classList.remove('on'); };
+  if ($('btnDiagClose')) $('btnDiagClose').onclick = closeDiag;
+  if (diagVeil) diagVeil.addEventListener('click', ev => { if (ev.target === diagVeil) closeDiag(); });
   // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
   const profVeil = $('profVeil');
   const closeProf = () => { if (profVeil) profVeil.classList.remove('on'); };
@@ -2634,6 +2784,8 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
       } catch (e) { toast(e.message, 'err'); }
       return;
     }
+    // 诊断同样是只读 GET，而且**按需**：每次点都重新拉一份（冷却随时间变化）。
+    if (a === 'diag') { await openDiag(u); return; }
     b.disabled = true;
     try {
       const r = await api('accounts/' + encodeURIComponent(u) + '/' + a, { method: 'POST', body: '{}' });
