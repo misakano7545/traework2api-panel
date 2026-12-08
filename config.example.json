@@ -45,8 +45,10 @@
     "global_max_in_flight": 0,
     "model_max_in_flight": 0,
     "queue_cap": 0,
+    "queue_lane_cap": 0,
     "queue_wait": "0s",
-    "queue_per_model": false
+    "queue_per_model": false,
+    "async_state_save": false
   },
   "session_sticky": {
     "enabled": true,

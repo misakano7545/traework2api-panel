@@ -145,7 +145,8 @@ func (p *Pool) CooldownCheckinClaim(uid string, d time.Duration, reason string) 
 	}
 	e.claimUntil = until
 	e.claimReason = reason
-	p.saveLocked()
+	// claim 冷却必须同步落盘：崩溃后重启再领一次会白烧一次上游配额（9074）。
+	p.saveLockedNow()
 }
 
 // CooldownCheckinStatus 只冷 status 步骤（status 接口本身失败/超时）。
@@ -161,7 +162,8 @@ func (p *Pool) CooldownCheckinStatus(uid string, d time.Duration) {
 		return
 	}
 	e.statusUntil = until
-	p.saveLocked()
+	// status 冷却同理：同步写，不留异步窗口。
+	p.saveLockedNow()
 }
 
 // MarkCheckinPending 进入 pending：到 until 之前只查 status、不再 claim。
@@ -177,7 +179,8 @@ func (p *Pool) MarkCheckinPending(uid string, until time.Time, reason string) {
 		e.pendingUntil = until
 	}
 	e.pendingReason = reason
-	p.saveLocked()
+	// pending 窗口同步写：重启后若忘了「已待定」，同一轮会重复推进。
+	p.saveLockedNow()
 }
 
 // ClearCheckinGate 签到成功后清掉 claim/status/pending 三个新闸。
@@ -193,7 +196,8 @@ func (p *Pool) ClearCheckinGate(uid string) {
 	e.statusUntil = time.Time{}
 	e.pendingUntil = time.Time{}
 	e.pendingReason = ""
-	p.saveLocked()
+	// 清闸同步写：清了闸又没落盘，重启会把已经解除的冷却带回来。
+	p.saveLockedNow()
 }
 
 // TryBeginCheckinRotation 设备轮换闸：限频开关打开时检查「≤2 次/日、间隔 ≥1h」，
@@ -228,11 +232,13 @@ func (p *Pool) TryBeginCheckinRotation(uid string, now time.Time) (bool, string)
 	}
 	e.rotateCount++
 	e.lastRotate = now
-	if err := p.saveLocked(); err != nil {
+	// 这里必须**同步**落盘：计数写不进去就不能继续轮换（重启后限频会失效）。
+	// 异步开关打开时也走同步写（saveLockedNow），不能用「返回 nil 但还在排队」的语义。
+	if err := p.saveLockedNow(); err != nil {
 		// 计数落盘失败：内存里已经预占，但重启后限频会失效。当天停轮换，
 		// 不拿「内存里记住的」次数去赌。
 		e.rotateHaltUntil = NextLocalMidnight(now)
-		if serr := p.saveLocked(); serr != nil {
+		if serr := p.saveLockedNow(); serr != nil {
 			log.Printf("[pool] 轮换计数落盘失败且停轮标记也未写盘 uid=%s: %v / %v", uid, err, serr)
 		}
 		return false, "轮换计数落盘失败，今日停轮换"
@@ -254,7 +260,7 @@ func (p *Pool) FinishCheckinRotation(uid string, now time.Time, bumpErr error) e
 		return nil
 	}
 	e.rotateHaltUntil = NextLocalMidnight(now)
-	if err := p.saveLocked(); err != nil {
+	if err := p.saveLockedNow(); err != nil {
 		log.Printf("[pool] 设备轮换停轮标记落盘失败 uid=%s: %v", uid, err)
 		return err
 	}

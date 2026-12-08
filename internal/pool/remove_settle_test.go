@@ -51,7 +51,7 @@ func TestRemoveSettlesInFlight(t *testing.T) {
 	if n := p.TotalInFlight(); n != 2 {
 		t.Fatalf("前置：应有两个在途，got %d", n)
 	}
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove u1 应成功")
 	}
 	if n := p.TotalInFlight(); n != 0 {
@@ -79,7 +79,7 @@ func TestRemoveOnlySettlesRemovedAccount(t *testing.T) {
 	if n := p.TotalInFlight(); n != 2 {
 		t.Fatalf("前置：应有两个在途，got %d", n)
 	}
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove u1 应成功")
 	}
 	// 不该拦的别乱减：u2 的在途仍然存在，全池计数应为 1。
@@ -113,7 +113,7 @@ func TestRemoveFreesSlotForNewAccount(t *testing.T) {
 		t.Fatal("名额被占满时不该发出第二个租约")
 	}
 	// 删掉占着名额的号：不 Release 也应当释放容量。
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("Remove u1 应成功")
 	}
 	if n := p.TotalInFlight(); n != 0 {

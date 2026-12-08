@@ -25,9 +25,9 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"traework2api/internal/auth"
@@ -270,6 +270,18 @@ type Limits struct {
 	QueueCap int
 	// QueueWait 单次排队等待上限。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
 	QueueWait time.Duration
+	// QueueLaneCap 单条模型车道的排队人数上限（0 = 不限，默认）。
+	//
+	// QueueCap 是**所有车道合计**的总闸；只靠它时，一个热门模型可以把全部排队位
+	// 吃光，冷模型即使有空闲名额也排不进来。这一档按「上游模型」给每条车道单独
+	// 限额：本模型等待者已达上限 → 新请求立刻 ErrQueueFull（429），不占排队位；
+	// 别的模型仍有空位。
+	//
+	// 与 QueueCap 是「与」关系：能进队 = 总人数 < QueueCap 且本车道 < QueueLaneCap。
+	// 热改调小**不驱逐**已排队的等待者，只是不再接纳这条车道的新等待者。
+	// 两种排队模式都生效：分道模式就是该模型那条车道；不分道模式按队列里同模型的
+	// 等待者计数（同一把总队列里给热门模型封顶，把空位留给冷模型）。
+	QueueLaneCap int
 	// ── 延迟归因（2026-12-07，方案 B 第一段）──────────────────────
 	// DeferredBlame 打开后，5xx/传输层与其余 4xx 不再"一试即罚"：失败先记进
 	// 请求内的 blame 账本，只有「同一出口同一模型换号后完整成功」才一次性结算；
@@ -512,6 +524,20 @@ type Pool struct {
 	// 选号是每请求都推进的热路径，无节流会让每次 Pick 都写两个文件
 	// （实测 pipelineOn 22.6ms/op vs 2.6µs/op，且整段持锁）。
 	selPersistAt time.Time
+
+	// ── 异步落盘（pool.async_state_save，缺省关；见 async_save.go）────────
+	// asyncSaveOn 开关。**原子量**：overview 的健康度读取要走它，不能为读一个
+	// bool 去抢 p.mu（慢盘时 p.mu 会被同步落盘路径占住）。
+	asyncSaveOn atomic.Bool
+	// aw 专职 writer（开关打开且 state_file 非空时非 nil）。
+	// 写侧在 p.mu 内改它；读侧（overview 健康度）走 awMu 小锁，不与池锁竞争。
+	aw   *asyncSaveWriter
+	awMu sync.Mutex
+	// saveSeq 落盘快照的单调序号。**池级、跨开关不重置**（只在 p.mu 内自增），
+	// 用于丢弃迟到的旧快照；saved_seq 因此跨开关单调，运维看到的水位不会倒退。
+	saveSeq atomic.Uint64
+	// writeHook 仅测试注入：非 nil 时替代真实落盘（慢盘/失败演练）。生产恒 nil。
+	writeHook func(path string, raw []byte) error
 }
 
 // selPersistEvery 选号三表的落盘间隔：稳态下最多每 2 秒写一次。
@@ -636,6 +662,9 @@ func (p *Pool) ApplyLimits(l Limits) {
 	if l.QueueWait >= 0 {
 		cur.QueueWait = l.QueueWait
 	}
+	if l.QueueLaneCap >= 0 {
+		cur.QueueLaneCap = l.QueueLaneCap
+	}
 	p.lim = cur
 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
 	p.wakeLocked()
@@ -727,11 +756,14 @@ func (p *Pool) SetSelectionPipeline(on bool) {
 //
 // 只影响「同样通过硬闸的候选之间怎么分」：被禁用/冷却/日上限/模型冷却/容量闸
 // 挡掉的号即使配了权重也进不了候选集。
-func (p *Pool) SetManualWeight(uid string, w float64) bool {
+// 返回值：(是否找到该 uid, 落盘错误)。第二个返回值是 P1 修复的一部分：
+// 关键状态承诺「返回即已落盘」，写失败必须让调用方（panel handler）看得见，
+// 否则内存改了、磁盘没改，重启就静默回退。
+func (p *Pool) SetManualWeight(uid string, w float64) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.byUID[uid]; !ok {
-		return false
+		return false, nil
 	}
 	if p.sel == nil {
 		p.sel = newSelectionState()
@@ -739,15 +771,13 @@ func (p *Pool) SetManualWeight(uid string, w float64) bool {
 	if w <= 0 {
 		p.sel.manual.forget(uid)
 		// 人工权重是运维配置：立刻落盘，重启后不能回到「没配过」。
-		p.saveLocked()
-		return true
+		return true, p.saveLockedNow()
 	}
 	if w > manualWeightCap {
 		w = manualWeightCap
 	}
 	p.sel.manual.weight[uid] = w
-	p.saveLocked()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // ManualWeight 读回人工权重（0 = 未配置）。
@@ -874,9 +904,23 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		}
 	}
 	// 只有真的删过号才重写 sidecar：正常启动不碰文件（减少写盘与旧版并发窗口）。
-	if removed && p.sidecarPresent && p.sidecarWritable {
-		if err := p.saveSidecarLocked(); err != nil {
-			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+	//
+	// 异步开关打开时必须走同一条 writer 队列（saveLockedNow 在打开时就是
+	// enqueueSync）：直接写文件会与在写的旧快照并发——旧快照随后落盘把目录对齐
+	// 结果覆盖回去，而 writer 的基线已按新内容更新，之后同内容快照被「没变」
+	// 跳过，磁盘状态就永久错了。交给 writer 后，写盘与基线更新在同一序列完成，
+	// seq 也保证排在队里的旧快照被丢弃。
+	if removed {
+		if w := p.loadWriter(); w != nil && p.asyncSaveOn.Load() {
+			// 异步模式：sidecar 的唯一写者是 writer。这里不能直接写文件，否则
+			// 会与在写的旧快照并发，且基线更新不在同一序列。
+			if err := w.enqueueSync(p.buildSnapshotLocked()); err != nil {
+				log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+			}
+		} else if p.sidecarPresent && p.sidecarWritable {
+			if err := p.saveSidecarLocked(); err != nil {
+				log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
+			}
 		}
 	}
 	// 增删号改变了可用容量 → 唤醒排队者。
@@ -1237,9 +1281,16 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrCapacity
 	}
-	// QueueCap 是**总人数**口径（所有车道合计），不按车道分别限额：它是保护
-	// 进程内存/上游压力的总闸，不是公平性工具。
+	// QueueCap 是**总人数**口径（所有车道合计）：它是保护进程内存/上游压力的总闸，
+	// 不是公平性工具。公平性由可选的 QueueLaneCap 单独负责（缺省 0 = 不限）。
 	if p.waitersLocked() >= p.lim.QueueCap {
+		p.mu.Unlock()
+		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
+	}
+	// 单条模型车道上限（QueueLaneCap > 0 才生效）：本模型的等待者已满 → 立刻
+	// 队满，不占位也不排队，把空位留给冷门模型。只拦「新的等待者」——上限被热改
+	// 调小时，已经排队的请求继续按原顺序等号，不被驱逐。
+	if p.lim.QueueLaneCap > 0 && p.laneWaitersLocked(req.Model) >= p.lim.QueueLaneCap {
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
 	}
@@ -1359,6 +1410,24 @@ func (p *Pool) waitersLocked() int {
 	n := 0
 	for _, q := range p.waitQByModel {
 		n += len(q)
+	}
+	return n
+}
+
+// laneWaitersLocked 某条模型车道当前的等待者数（持锁）。QueueLaneCap 的判据。
+//
+// 两种模式同口径：分道时就是该模型那条 FIFO 的长度；不分道时数全局队列里
+// 同模型的等待者（waitModel 两条路径都在维护）。空模型名（无模型维度）也算
+// 一条独立车道，与选号/在途的键口径一致。
+func (p *Pool) laneWaitersLocked(model string) int {
+	if p.queuePerModel {
+		return len(p.waitQByModel[model])
+	}
+	n := 0
+	for _, m := range p.waitModel {
+		if m == model {
+			n++
+		}
 	}
 	return n
 }
@@ -1922,43 +1991,41 @@ func (e *entry) setCooldownLocked(until time.Time, reason string) {
 // Pause 暂停选号（人工操作）：不挡调度器（签到/保活/余额刷新），只挡 Pick。
 // 与 Disable 的区别：Disable 是全下线（调度器也跳过），Pause 只是不上对话流量。
 // 两个状态可叠加：disabled+paused 的号既不上流量也不签到。
-func (p *Pool) Pause(uid, reason string) bool {
+func (p *Pool) Pause(uid, reason string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.paused = true
 	if reason != "" {
 		e.reason = reason
 	}
-	p.saveLocked()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Unpause 恢复选号。只清 paused，不动冷却/禁用——该号若有未过冷却仍不会被选。
-func (p *Pool) Unpause(uid string) bool {
+func (p *Pool) Unpause(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.paused = false
-	p.saveLocked()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Disable 永久禁用（session 失效），需人工重登后手工恢复或文件替换。
-func (p *Pool) Disable(uid, reason string) {
+func (p *Pool) Disable(uid, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.disabled = true
 		e.reason = reason
 	}
-	p.saveLocked()
+	return p.saveLockedNow()
 }
 
 // sessionDeadThreshold 连续 session 失效（ErrSessionDead）达到该次数才永久禁用。
@@ -1992,25 +2059,25 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 
 // ClearSessionDead 清零连续失效计数（刷新/调用成功即调用）。
 // 计数本来为 0 时不写状态文件，避免热路径每请求落盘。
-func (p *Pool) ClearSessionDead(uid string) {
+func (p *Pool) ClearSessionDead(uid string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok || e.sessionDeadFails == 0 {
-		return
+		return nil
 	}
 	e.sessionDeadFails = 0
-	p.saveLocked()
+	return p.saveLockedNow()
 }
 
 // Enable 重新启用被禁用的账号：清禁用标记、连续失效计数与冷却，让它下一轮就能被选中。
 // 没有它，被误判禁用的号只能「移除 + 重登」（Add 对已知 uid 保留旧状态，不会自己解禁）。
-func (p *Pool) Enable(uid string) bool {
+func (p *Pool) Enable(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return false
+		return false, nil
 	}
 	e.disabled = false
 	e.reason = ""
@@ -2022,17 +2089,16 @@ func (p *Pool) Enable(uid string) bool {
 	e.sessionDeadFails = 0
 	// 人工/自动解除 = 认定该号已恢复：阶梯档位一并清，否则下一次失败直接跳回高档位。
 	e.failLadders = nil
-	p.saveLocked()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // ClearCooldown 解除冷却。禁用账号保持原状。
-func (p *Pool) ClearCooldown(uid string) bool {
+func (p *Pool) ClearCooldown(uid string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok || e.disabled {
-		return false
+		return false, nil
 	}
 	e.until = time.Time{}
 	e.reason = ""
@@ -2041,17 +2107,16 @@ func (p *Pool) ClearCooldown(uid string) bool {
 	e.breakerStreak = 0
 	e.softStreak = 0
 	e.failLadders = nil
-	p.saveLocked()
-	return true
+	return true, p.saveLockedNow()
 }
 
 // Remove 从池中删除账号。文件由调用方删除。
-func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
+func (p *Pool) Remove(uid string) (*auth.Auth, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	// 删号前主动结清在途：调用方 Remove 之后可能把 lease 丢掉（不再 Release），
 	// 若依赖迟到的 ReleaseLease 才减 p.total，全池名额会被「幽灵在途」永久占住。
@@ -2064,10 +2129,10 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
 	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
 	p.sel.forget(uid)
-	p.saveLocked()
+	err := p.saveLockedNow()
 	// 删号腾出了容量：唤醒排队者，否则他们要等到超时才走。
 	p.wakeLocked()
-	return e.a, true
+	return e.a, true, err
 }
 
 // CooldownCheckin 签到失败后记一次签到域冷却，避免下一轮对拥塞的上游反复重试。
@@ -2093,14 +2158,14 @@ func (p *Pool) CooldownCheckin(uid string, d time.Duration, reason string) {
 }
 
 // ClearCheckinCooldown 签到成功后清掉签到域冷却。
-func (p *Pool) ClearCheckinCooldown(uid string) {
+func (p *Pool) ClearCheckinCooldown(uid string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.coolUntil = time.Time{}
 		e.coolReason = ""
 	}
-	p.saveLocked()
+	return p.saveLockedNow()
 }
 
 // CheckinCooling 报告账号是否处于签到域冷却中（自动签到轮次据此跳过）。
@@ -2694,84 +2759,51 @@ func (p *Pool) loadSidecar() {
 
 // saveLocked 把状态写盘，返回落盘错误（调用方多半忽略；设备轮换要靠它判断
 // 「换了指纹但没写进 auth 文件」——那种情况下继续换只会让内存与磁盘越走越远）。
+//
+// 分派（pool.async_state_save）：
+//   - 关闭（缺省）：saveLockedSync —— 与改造前逐字节相同的同步路径。
+//   - 打开：锁内只取深拷贝快照，交给专职 writer 串行写盘；本函数立刻返回，
+//     不占池锁等磁盘。写入失败由 writer 记进 StateSaveErrorStatus()（overview 可见）。
+//
+// 调用方持 p.mu（全部 27 个调用点都是）。
 func (p *Pool) saveLocked() error {
 	if p.stateFp == "" {
 		return nil
 	}
-	// 新增状态先落 sidecar。只有 sidecar 写成功后才写不含新字段的 state.json：
-	// 顺序反过来会在中途掉电时留下「state.json 已丢新字段、sidecar 还是旧值」。
-	// sidecar 不可写（版本不认识/坏文件改名失败）时不碰它，新字段回退写 state.json。
-	if p.sidecarWritable {
-		if err := p.saveSidecarLocked(); err != nil {
-			// 不继续写 state.json：两边保持上一次的一致状态，调用方按落盘失败处理
-			// （设备轮换正是靠这个错误停轮，避免内存与磁盘越走越远）。
-			log.Printf("[pool] sidecar 落盘失败，本轮 state.json 也不写（保持两边一致）: %v", err)
-			return err
-		}
+	w := p.loadWriter()
+	if !p.asyncSaveOn.Load() || w == nil {
+		return p.saveLockedSync()
 	}
-
-	sf := stateFile{Accounts: map[string]stateAccount{}}
-	for uid, e := range p.byUID {
-		sa := stateAccount{
-			Credits:       e.credits,
-			CreditsTotal:  e.creditsTotal,
-			Expire:        e.expire,
-			ExpireCredits: e.expireCredits,
-			Disabled:      e.disabled,
-			Paused:        e.paused,
-			Reason:        e.reason,
-			Until:         e.until,
-			CoolUntil:     e.coolUntil,
-			CoolReason:    e.coolReason,
-			Breaker:       e.breakerStreak,
-			Soft:          e.softStreak,
-			Degrade:       e.degradeCount,
-			SessDead:      e.sessionDeadFails,
-			Unit:          e.unit,
-			UsedUSD:       e.usedUSD,
-			LimitUSD:      e.limitUSD,
-			// 只在非空时写：10 个号全空时省下这两行，state.json 与旧版保持逐字节可比。
-			ModelCool:       e.modelCool,
-			ModelSoftStreak: e.modelSoftStreak,
-			DayKey:          e.dayKey,
-			DayReq:          e.dayReq,
-		}
-		// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
-		// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sf.SidecarFallback == nil {
-				sf.SidecarFallback = map[string]stateSidecarAccount{}
-			}
-			if s := p.sidecarAccountOf(uid, e); !s.isEmpty() {
-				sf.SidecarFallback[uid] = s
-			}
-		}
-		sf.Accounts[uid] = sa
-	}
-	for uid, s := range p.pendingSidecar {
-		if _, live := sf.Accounts[uid]; live || s.isEmpty() {
-			continue
-		}
-		if !p.sidecarWritable && p.sidecarFallback {
-			if sf.SidecarFallback == nil {
-				sf.SidecarFallback = map[string]stateSidecarAccount{}
-			}
-			sf.SidecarFallback[uid] = s
-		}
-	}
-	raw, err := json.MarshalIndent(sf, "", "  ")
-	if err != nil {
-		return err
-	}
-	if dir := filepath.Dir(p.stateFp); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
-	}
-	// safefile.WriteKeep：上一代留成 .bak，临时文件 fsync 后才 rename（掉电不留全零文件）。
-	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
-		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
-		return err
-	}
+	w.enqueueAsync(p.buildSnapshotLocked())
 	return nil
+}
+
+// saveLockedSync 旧路径：持锁直接写 sidecar + state.json。
+func (p *Pool) saveLockedSync() error {
+	if p.stateFp == "" {
+		return nil
+	}
+	// 与异步路径共用同一份快照构造：产出逐字节一致，也避免两份构造逻辑漂移
+	// （以前 sidecar 与 state.json 各写一遍循环，改字段只改一处就会静默丢字段）。
+	s := p.buildSnapshotLocked()
+	return p.writeSnapshot(s, &p.sidecarLast, &p.sidecarPresent)
+}
+
+// saveLockedNow 关键状态（运维可见）专用：**即使异步开关打开**也必须「调用返回即已落盘」。
+//
+// 打开时把一个带 done 通道的快照交给 writer 并等它写完——写盘仍由 writer 串行
+// （不会与排队中的异步快照交错），只是本调用会在 p.mu 内等到落盘完成。
+// 这些操作本来就是低频人工动作，等 20ms 与旧行为一致。
+// 关闭时就是旧的同步写，逐字节相同。调用方持 p.mu。
+func (p *Pool) saveLockedNow() error {
+	if p.stateFp == "" {
+		return nil
+	}
+	w := p.loadWriter()
+	if !p.asyncSaveOn.Load() || w == nil {
+		return p.saveLockedSync()
+	}
+	return w.enqueueSync(p.buildSnapshotLocked())
 }
 
 // validStateFile 状态文件可用口径：能解析成「accounts 是对象」的 JSON 才算。

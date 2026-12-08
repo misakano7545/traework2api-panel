@@ -80,6 +80,7 @@ func limitsOf(c *Config) pool.Limits {
 		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
 		QueueCap:          c.Pool.QueueCap,
+		QueueLaneCap:      c.Pool.QueueLaneCap,
 		QueueWait:         c.QueueWaitDur,
 		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
 		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false
@@ -183,7 +184,10 @@ func main() {
 	p.SetQueuePerModel(cfg.Pool.QueuePerModel)                 // 有界排队按模型分道（缺省关）
 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
 	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
+	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)               // 异步落盘（缺省关）
 	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
+	defer p.Close()
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)
@@ -353,6 +357,7 @@ func main() {
 			p.SetQueuePerModel(next.Pool.QueuePerModel)
 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
+			p.SetAsyncStateSave(next.Pool.AsyncStateSave) // 异步落盘（两态；关闭时持锁排空队列）
 			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
@@ -401,7 +406,13 @@ func main() {
 	}
 	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http: %v", err)
+		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
+		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
+		log.Printf("http: %v", err)
+		if cerr := p.Close(); cerr != nil {
+			log.Printf("[pool] 退出前关池失败: %v", cerr)
+		}
+		os.Exit(1)
 	}
 	log.Printf("bye")
 }

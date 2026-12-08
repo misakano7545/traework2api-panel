@@ -30,12 +30,12 @@ func TestConcurrencyGatesDefaultOff(t *testing.T) {
 		t.Fatalf("空 pool 段应能加载: %v", err)
 	}
 	if c.Pool.GlobalMaxInFlight != 0 || c.Pool.ModelMaxInFlight != 0 ||
-		c.Pool.QueueCap != 0 || c.QueueWaitDur != 0 {
-		t.Fatalf("缺省应为全 0（关闭），got global=%d model=%d queue_cap=%d queue_wait=%v",
-			c.Pool.GlobalMaxInFlight, c.Pool.ModelMaxInFlight, c.Pool.QueueCap, c.QueueWaitDur)
+		c.Pool.QueueCap != 0 || c.Pool.QueueLaneCap != 0 || c.QueueWaitDur != 0 {
+		t.Fatalf("缺省应为全 0（关闭/不限），got global=%d model=%d queue_cap=%d queue_lane_cap=%d queue_wait=%v",
+			c.Pool.GlobalMaxInFlight, c.Pool.ModelMaxInFlight, c.Pool.QueueCap, c.Pool.QueueLaneCap, c.QueueWaitDur)
 	}
 	l := limitsOf(c)
-	if l.GlobalMaxInFlight != 0 || l.ModelMaxInFlight != 0 || l.QueueCap != 0 || l.QueueWait != 0 {
+	if l.GlobalMaxInFlight != 0 || l.ModelMaxInFlight != 0 || l.QueueCap != 0 || l.QueueLaneCap != 0 || l.QueueWait != 0 {
 		t.Fatalf("limitsOf 未如实透传关闭态: %+v", l)
 	}
 }
@@ -55,12 +55,12 @@ func TestConcurrencyGatesExplicitZeroIsOff(t *testing.T) {
 // TestConcurrencyGatesAppliedWhenSet —— 配了就生效并如实透传到 pool.Limits。
 func TestConcurrencyGatesAppliedWhenSet(t *testing.T) {
 	c, err := Load(writePoolConfig(t,
-		`{"global_max_in_flight":8,"model_max_in_flight":2,"queue_cap":16,"queue_wait":"3s"}`))
+		`{"global_max_in_flight":8,"model_max_in_flight":2,"queue_cap":16,"queue_lane_cap":4,"queue_wait":"3s"}`))
 	if err != nil {
 		t.Fatalf("合法值应被接受: %v", err)
 	}
 	l := limitsOf(c)
-	if l.GlobalMaxInFlight != 8 || l.ModelMaxInFlight != 2 || l.QueueCap != 16 {
+	if l.GlobalMaxInFlight != 8 || l.ModelMaxInFlight != 2 || l.QueueCap != 16 || l.QueueLaneCap != 4 {
 		t.Fatalf("透传不一致: %+v", l)
 	}
 	if l.QueueWait.Seconds() != 3 {
@@ -74,6 +74,7 @@ func TestConcurrencyGatesRejectNegative(t *testing.T) {
 		"global_max_in_flight": `{"global_max_in_flight":-1}`,
 		"model_max_in_flight":  `{"model_max_in_flight":-1}`,
 		"queue_cap":            `{"queue_cap":-1}`,
+		"queue_lane_cap":       `{"queue_lane_cap":-1}`,
 		"queue_wait":           `{"queue_wait":"-1s"}`,
 	}
 	for name, body := range cases {
@@ -93,13 +94,14 @@ func TestConcurrencyGatesAreHotReloadable(t *testing.T) {
 	next.Pool.GlobalMaxInFlight = 4
 	next.Pool.ModelMaxInFlight = 2
 	next.Pool.QueueCap = 10
+	next.Pool.QueueLaneCap = 4
 	next.Pool.QueueWait = "5s"
 	if err := next.normalize(); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range RestartFields(bound, next) {
 		switch f {
-		case "pool.global_max_in_flight", "pool.model_max_in_flight", "pool.queue_cap", "pool.queue_wait":
+		case "pool.global_max_in_flight", "pool.model_max_in_flight", "pool.queue_cap", "pool.queue_lane_cap", "pool.queue_wait":
 			t.Fatalf("%s 被当成重启项了（要求可热改）", f)
 		}
 	}
