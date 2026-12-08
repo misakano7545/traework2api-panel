@@ -86,6 +86,7 @@ func New(cfg Config) *Panel {
 		logins:  map[string]loginSession{},
 	}
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
+	p.mux.HandleFunc("GET /panel/api.js", p.apiScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
