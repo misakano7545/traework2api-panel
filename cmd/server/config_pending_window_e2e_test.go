@@ -71,16 +71,20 @@ func (f *pendingFakeUpstream) server() *httptest.Server {
 }
 
 // schedFromConfigJSON 走真实配置链路建调度器（base 用 Default，等价于启动时读文件）。
+//
+// 与 main.go 同源：dual/rotation 走 applyCheckinToggles(cfg)（同一个函数），
+// 不再硬编码 SetCheckinDualCooldown(true)——那样会把「配置没接上」这类缺陷
+// 挡在测试之外（复核 M7 变异就是靠这一点漏过去的）。
 func schedFromConfigJSON(t *testing.T, f *pendingFakeUpstream, body string, now time.Time) (*scheduler.Scheduler, *pool.Pool) {
 	t.Helper()
 	cfg, err := ParseBody(Default(), []byte(body))
 	if err != nil {
-		t.Fatalf("配置解析失败（非法窗口值不该报错，应 fail-closed 回落）：%v", err)
+		t.Fatalf("配置解析失败：%v", err)
 	}
 	srv := f.server()
 	t.Cleanup(srv.Close)
 	p := pool.New("")
-	p.SetCheckinDualCooldown(true)
+	applyCheckinToggles(p, cfg) // 与 main.go 同一份接线
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	up := &upstream.Client{
 		HTTP:      srv.Client(),
@@ -107,7 +111,7 @@ func schedFromConfigJSON(t *testing.T, f *pendingFakeUpstream, body string, now 
 func TestPendingWindowE2EDefaultIsNextLocalMidnight(t *testing.T) {
 	now := time.Date(2026, 7, 27, 10, 30, 0, 0, time.Local)
 	f := &pendingFakeUpstream{}
-	sch, p := schedFromConfigJSON(t, f, `{"pool":{}}`, now)
+	sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_dual_cooldown":true}}`, now)
 
 	res, err := sch.CheckinUID("u1")
 	if err != nil {
@@ -140,7 +144,7 @@ func TestPendingWindowE2EDefaultIsNextLocalMidnight(t *testing.T) {
 func TestPendingWindowE2EConfigured12h(t *testing.T) {
 	now := time.Date(2026, 7, 27, 22, 0, 0, 0, time.Local) // 22:00 起算，跨天
 	f := &pendingFakeUpstream{}
-	sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"12h"}}`, now)
+	sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`, now)
 
 	if res, err := sch.CheckinUID("u1"); err != nil || res.Status != "pending" {
 		t.Fatalf("应进 pending，实得 %q / %v", res.Status, err)
@@ -166,7 +170,7 @@ func TestPendingWindowE2EInvalidFallsBackAndLogs(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(old) })
 
 	f := &pendingFakeUpstream{}
-	sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"1d12h"}}`, now)
+	sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"1d12h","checkin_dual_cooldown":true}}`, now)
 
 	out := buf.String()
 	if !strings.Contains(out, "checkin_pending_window") {
@@ -216,13 +220,14 @@ func TestPendingWindowE2EWarnsWhenDualCooldownOff(t *testing.T) {
 		t.Fatalf("dual 已开时不该再提示：%q", buf.String())
 	}
 }
+
 // 不变量：负值/0s 这类「能解析但语义非法」的写法同样回落（不是 now-1h 那种立刻过期）。
 func TestPendingWindowE2ENonPositiveFallsBack(t *testing.T) {
 	now := time.Date(2026, 7, 27, 10, 30, 0, 0, time.Local)
 	for _, raw := range []string{"-3h", "0s"} {
 		t.Run(raw, func(t *testing.T) {
 			f := &pendingFakeUpstream{}
-			sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"`+raw+`"}}`, now)
+			sch, p := schedFromConfigJSON(t, f, `{"pool":{"checkin_pending_window":"`+raw+`","checkin_dual_cooldown":true}}`, now)
 			if res, err := sch.CheckinUID("u1"); err != nil || res.Status != "pending" {
 				t.Fatalf("应进 pending，实得 %q / %v", res.Status, err)
 			}

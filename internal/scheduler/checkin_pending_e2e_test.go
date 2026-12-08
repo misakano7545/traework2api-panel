@@ -3,6 +3,7 @@ package scheduler
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -353,5 +354,113 @@ func TestPendingE2EBatchEntryOnlyStatus(t *testing.T) {
 	}
 	if got := f.claimCalls.Load(); got != 1 {
 		t.Errorf("批量轮不该重复 claim，claim 总数实得 %d", got)
+	}
+}
+
+// kindSeq 只保留给定类别的请求，其余（ent_usage/grant/refresh…）滤掉。
+func kindSeq(seq []string, kinds ...string) []string {
+	out := make([]string, 0, len(seq))
+	for _, k := range seq {
+		for _, want := range kinds {
+			if k == want {
+				out = append(out, k)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// 不变量（复核 M6 指出的假绿缺口）：9095 只是**设备维度**信息，claim 之后必须
+// 再查一次 status 定论——只有 status 说 checked_in 才算签上。这条如果被删（claim
+// 之后直接 MarkCheckinPending），表面上也是 pending，肉眼看不出来，所以这里用
+// **请求序列**钉死：必须是 status → claim → status，且第二次 status 的结论直接
+// 决定 ok 还是 pending（两种结论各钉一遍，删掉复核段两条都会红）。
+func TestPendingE2E9095VerifiesWithStatusAfterClaim(t *testing.T) {
+	base := time.Date(2026, 7, 27, 10, 30, 0, 0, time.Local)
+
+	cases := []struct {
+		name        string
+		verify      bool
+		wantStatus  string
+		wantPending bool
+	}{
+		// 复核仍报未签 → 只能进 pending（9095 不能当已签）。
+		{"复核false进pending", false, "pending", true},
+		// 复核说签上了 → 立刻收口 ok，不能被 pending 拖住。
+		{"复核true直接ok", true, "ok", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var statusCalls atomic.Int32
+			f := &fakeUpstream{
+				claim9095:      true,
+				resourceRemain: 500,
+				checkinStatusFn: func(bool) bool {
+					if statusCalls.Add(1) == 1 {
+						return false // 签到前那次 status：本账号未签
+					}
+					return tc.verify // claim 之后的复核结论
+				},
+			}
+			s, p, _ := newPendingE2E(t, f, 12*time.Hour, base)
+
+			res, err := s.CheckinUID("u1")
+			if err != nil {
+				t.Fatalf("checkin: %v", err)
+			}
+			if res.Status != tc.wantStatus {
+				t.Fatalf("复核结论应直接决定收口：want %q got %q（%s）",
+					tc.wantStatus, res.Status, res.Reason)
+			}
+
+			seq := kindSeq(f.reqSeq(), "status", "claim")
+			if len(seq) != 3 || seq[0] != "status" || seq[1] != "claim" || seq[2] != "status" {
+				t.Fatalf("9095 必须先 status、再 claim、**再查一次 status** 定论，实得序列 %v", seq)
+			}
+			if got := f.claimCalls.Load(); got != 1 {
+				t.Errorf("claim 只该发生 1 次，实得 %d", got)
+			}
+
+			g, _ := p.CheckinGate("u1", base)
+			if tc.wantPending {
+				if !g.Pending(base) {
+					t.Error("复核 false 后应进 pending")
+				}
+				return
+			}
+			// 复核通过：pending 必须被清掉，否则下一轮还会被窗口挡住。
+			if g.Pending(base) {
+				t.Errorf("复核已通过却仍留 pending：until=%v", g.PendingUntil)
+			}
+		})
+	}
+}
+
+// 不变量：claim 回 code 0 也必须复核（上游偶发只回执不落账）。
+// 与 9095 用例成对：只有 9095 被复核、code 0 不复核，同样会造成「面板报已签、
+// 上游其实没落账」的假成功。
+func TestPendingE2EClaimOKStillReVerifies(t *testing.T) {
+	base := time.Date(2026, 7, 27, 10, 30, 0, 0, time.Local)
+	f := &fakeUpstream{
+		resourceRemain: 500,
+		// claim 回 code 0 也没真落账：两次 status 都说未签。
+		checkinStatusFn: func(bool) bool { return false },
+	}
+	s, p, _ := newPendingE2E(t, f, 12*time.Hour, base)
+
+	res, err := s.CheckinUID("u1")
+	if err != nil {
+		t.Fatalf("checkin: %v", err)
+	}
+	if res.Status != "pending" {
+		t.Fatalf("claim code 0 但复核未翻转 → 必须 pending，实得 %q", res.Status)
+	}
+	seq := kindSeq(f.reqSeq(), "status", "claim")
+	if len(seq) != 3 || seq[0] != "status" || seq[1] != "claim" || seq[2] != "status" {
+		t.Fatalf("claim 之后必须再查一次 status，实得序列 %v", seq)
+	}
+	if g, _ := p.CheckinGate("u1", base); !g.Pending(base) {
+		t.Error("复核未通过应进 pending")
 	}
 }

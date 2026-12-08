@@ -62,6 +62,14 @@ type fakeUpstream struct {
 	// statusFailAt > 0：第 N 次及以后的 status 调用回 500（模拟复核超时/失败）。
 	// 既有用例不设（0），行为不变。
 	statusFailAt atomic.Int32
+	// claim9095：claim 一律回 code 9095「今日已签到」（设备维度已签）。设了它就不会
+	// 顺带 markClaimed——9095 的语义正是「本账号其实没签」，靠后面的 status 复核定论。
+	claim9095 bool
+	// checkinStatusFn 覆盖 status 的 checked_in 结论（参数是当前 isClaimed 的默认值）。
+	// 用来钉「claim 之后那次复核 status 的结论直接决定 ok / pending」：
+	// 默认的 markClaimed 会让 claim 成功路径的复核自动为 true，反而掩盖复核段被删。
+	// nil = 用默认（按 claimedFor 判断），既有用例行为不变。
+	checkinStatusFn func(defaultChecked bool) bool
 	// reqMu/reqs：按到达顺序记录请求类别（status/claim/ent_usage/grant/refresh/other）。
 	// 用来断言「请求序列里没有 claim」——比只数 claim 次数抗并发假阴性：
 	// 计数为 0 说不出「这一轮到底走了哪条路」，序列能。
@@ -125,15 +133,22 @@ func (f *fakeUpstream) server() *httptest.Server {
 				http.Error(w, "status boom", http.StatusInternalServerError)
 				return
 			}
-			checked := "false"
-			if f.isClaimed(r.Header.Get("Authorization")) {
-				checked = "true"
+			checked := f.isClaimed(r.Header.Get("Authorization"))
+			if f.checkinStatusFn != nil {
+				checked = f.checkinStatusFn(checked)
 			}
-			w.Write([]byte(`{"checked_in":` + checked + `,"credits":200,"enable":true}`))
+			flag := "false"
+			if checked {
+				flag = "true"
+			}
+			w.Write([]byte(`{"checked_in":` + flag + `,"credits":200,"enable":true}`))
 		case strings.HasSuffix(r.URL.Path, "/checkin_credits/claim"):
 			f.note("claim")
 			f.claimCalls.Add(1)
 			body := f.claimResponse
+			if f.claim9095 {
+				body = `{"code":9095,"message":"今日已签到"}`
+			}
 			if body == "" {
 				body = `{"code":0,"message":"success"}`
 			}
