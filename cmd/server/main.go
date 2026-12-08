@@ -20,6 +20,7 @@ import (
 	"traework2api/internal/billing"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
+	"traework2api/internal/profile"
 	"traework2api/internal/reqlog"
 	"traework2api/internal/scheduler"
 	"traework2api/internal/server"
@@ -216,12 +217,28 @@ func main() {
 
 		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
 	})
+	// 账号资料（备注名/分组）：独立文件，与凭证/池状态互不干扰。
+	// 落点跟 state_file 同目录：改 state_file 就是改整个数据目录。
+	prof := profile.New(filepath.Join(filepath.Dir(cfg.StateFile), "profiles.json"))
+	// 启动时对齐一次：账号文件被手工删掉的，资料不应该永远留着（否则 UID 被复用时
+	// 会挂上一个陌生人的备注）。只删不在池里的，不新增也不改已有条目。
+	{
+		live := make(map[string]bool, len(p.List()))
+		for _, st := range p.List() {
+			live[st.UID] = true
+		}
+		if dropped := prof.Prune(live); dropped > 0 {
+			log.Printf("[profile] 启动清理：%d 条资料对应的账号已不在池中", dropped)
+		}
+	}
+
 	var pn *panel.Panel // 先声明：SaveConfig 闭包里要调 pn.ApplyAPIKey，赋值在这之后
 	pn = panel.New(panel.Config{
 		Pool:       p,
 		Upstream:   up,
 		Scheduler:  sch,
 		AuthDir:    cfg.AuthDir,
+		Profile:    prof,
 		APIKey:     cfg.APIKey,
 		BindAll:    bindsAllInterfaces(cfg.Listen),
 		Version:    appVersion,
