@@ -185,6 +185,37 @@ func TestPendingWindowE2EInvalidFallsBackAndLogs(t *testing.T) {
 	}
 }
 
+// 不变量（2026-12-08 补测发现的真实缺陷）：pending 窗口只在双冷却打开时被调度器读取
+// （scheduler.CheckinUID 的 `if gate.Dual` 分支才是唯一写 pending 的地方）。而
+// pool.checkin_dual_cooldown 缺省 false —— 只配 window、不配 dual 时，窗口**完全不生效**，
+// 且旧行为会「每轮重新 claim」。这种「配了等于没配」必须留痕，否则运维以为窗口在起作用。
+// 只钉日志不钉行为：默认行为一个字都不改（dual 仍缺省 false）。
+func TestPendingWindowE2EWarnsWhenDualCooldownOff(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	if _, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h"}}`)); err != nil {
+		t.Fatalf("解析不该失败：%v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "checkin_pending_window") {
+		t.Fatalf("只配窗口不配 dual 时应留痕（日志里没有 checkin_pending_window）：%q", out)
+	}
+	if !strings.Contains(out, "checkin_dual_cooldown") {
+		t.Fatalf("提示必须点出真正的前置开关：%q", out)
+	}
+
+	// 两面：两个都配上时不该再报这条提示（否则正常配置天天刷日志）。
+	buf.Reset()
+	if _, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`)); err != nil {
+		t.Fatalf("解析不该失败：%v", err)
+	}
+	if strings.Contains(buf.String(), "checkin_pending_window") {
+		t.Fatalf("dual 已开时不该再提示：%q", buf.String())
+	}
+}
 // 不变量：负值/0s 这类「能解析但语义非法」的写法同样回落（不是 now-1h 那种立刻过期）。
 func TestPendingWindowE2ENonPositiveFallsBack(t *testing.T) {
 	now := time.Date(2026, 7, 27, 10, 30, 0, 0, time.Local)

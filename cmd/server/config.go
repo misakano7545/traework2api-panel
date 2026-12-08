@@ -653,6 +653,15 @@ func (c *Config) normalize() error {
 			c.CheckinPendingWindowDur = 0
 		} else {
 			c.CheckinPendingWindowDur = d
+			// 真实缺陷（2026-12-08 补端到端测试时发现）：调度器只在双冷却打开时才读写
+			// pending（scheduler.CheckinUID 的 `if gate.Dual` 是唯一写入点），而
+			// pool.checkin_dual_cooldown 缺省 false。只配窗口 = 配了等于没配，
+			// 且旧行为下每轮还会重新 claim。不能静默：运维会以为窗口在起作用。
+			// 只提示不改行为——dual 仍缺省 false（回滚门槛是旧行为逐字节不变）。
+			if !c.Pool.CheckinDualCooldown {
+				log.Printf("config: pool.checkin_pending_window=%q 已配置，但 pool.checkin_dual_cooldown 未开——"+
+					"pending 窗口只在双冷却下生效，当前仍按旧行为每轮重新 claim。要让它生效请同时设 checkin_dual_cooldown=true", v)
+			}
 		}
 	}
 
