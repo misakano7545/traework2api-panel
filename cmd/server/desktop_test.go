@@ -287,13 +287,31 @@ func TestSnapshotWaitDoneReturnsAfterCancel(t *testing.T) {
 
 func TestSnapshotWaitDoneTimesOutWhenStuck(t *testing.T) {
 	release := make(chan struct{})
+	entered := make(chan struct{}, 1) // 握手：证明 refresh 真的进去了，不靠 Sleep 猜
 	s := newDesktopStatsSnapshot(func() desktopStats {
-		<-release // 永久卡住，模拟 refresh 卡在 pool/usage 的锁上
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release // 卡住，模拟 refresh 卡在 pool/usage 的锁上
 		return desktopStats{}
 	})
+	// Fatal 会跳过后续语句，用 defer 保证 release 一定被关，否则 goroutine 泄漏到其它用例
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	go s.run(ctx, 10*time.Millisecond)
-	time.Sleep(50 * time.Millisecond) // 确保 refresh 已进入阻塞
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh 2s 内没有进入，测试前置条件不成立")
+	}
 
 	cancel() // 取消**不能**救出卡在锁上的 refresh
 	start := time.Now()
@@ -302,9 +320,17 @@ func TestSnapshotWaitDoneTimesOutWhenStuck(t *testing.T) {
 	if ok {
 		t.Fatal("refresh 卡死时 waitDone 应返回 false，而不是假装已退出")
 	}
+	// 下界同样重要：立即返回 false 也能骗过「不大于 1s」的上界断言
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("waitDone 没等满预算就返回（%v），说明它没真在等", elapsed)
+	}
 	if elapsed > time.Second {
 		t.Fatalf("waitDone 超时失控：等了 %v，应≈120ms", elapsed)
 	}
-	close(release) // 放行，避免 goroutine 泄漏到其它用例
-	_ = s.waitDone(2 * time.Second)
+
+	close(release)
+	// 放行后必须能真正等到它退出——否则「超时返回 false」只证明放弃，不证明 goroutine 会结束
+	if !s.waitDone(2 * time.Second) {
+		t.Fatal("放行后 waitDone 仍为 false：刷新 goroutine 没有真正退出（泄漏）")
+	}
 }
