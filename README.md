@@ -88,7 +88,8 @@ cp config.example.json config.json
 docker compose up -d --build
 
 # 4. 验证
-curl http://127.0.0.1:7864/healthz          # → ok
+curl http://127.0.0.1:7864/healthz          # → {"status":"ok",...}（存活恒 200）
+curl http://127.0.0.1:7864/healthz/auth     # → 认证债务；有待重登/被封才 503
 curl http://127.0.0.1:7864/v1/models         # → 模型列表
 curl http://127.0.0.1:7864/status            # → 账号状态
 

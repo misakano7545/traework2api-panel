@@ -30,8 +30,8 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	Listen    string `json:"listen"`     // ":7864"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权（仅本机用）；单一来源就是这一项
+	Listen string `json:"listen"`  // ":7864"
+	APIKey string `json:"api_key"` // 空 = 不鉴权（仅本机用）；单一来源就是这一项
 	// Billing 缓存命中回查。
 	//
 	// Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，真实命中只在
