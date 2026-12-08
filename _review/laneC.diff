@@ -1,0 +1,430 @@
+=== COMMITS ===
+613b6e0 feat(panel): app.js 的 api() 改为调用 api.js（接线 + 测试适配）
+978acdc feat(panel): 抽出 api.js 传输层（静态路由先行，未接线）
+
+=== DIFF ===
+diff --git a/internal/panel/api.js b/internal/panel/api.js
+new file mode 100644
+index 0000000..c418444
+--- /dev/null
++++ b/internal/panel/api.js
+@@ -0,0 +1,156 @@
++'use strict';
++/* ── 传输层：面板所有 HTTP 请求的唯一出口 ─────────────────────────────
++   这个文件不依赖 app.js（DOM、密钥门、端点分级超时都留在 app.js），只负责：
++     1) 拼 URL / 请求头，发 fetch；
++     2) 超时与外部取消统一走 AbortController——计时器覆盖「等响应头 + 读 body」
++        全程，只包 fetch 的话响应头到了 body 停住仍会挂死；
++     3) 把 HTTP / 解析 / 形状 / 网络错误归一成带 kind 字段的 Error，**message 文案
++        与拆分前逐字一致**（api_timeout_test.go / key_storage_runtime_test.go 钉住）；
++     4) 可选的 dedupeKey：同一 key 的在途请求复用同一个 Promise。
++
++   为什么 401 不在这里弹钥匙门：那属于页面状态。这里只回调 onUnauthorized(sent)，
++   由 app.js 判断「本次发出的密钥是否还是当前密钥」后再决定是否开弹窗——拆分前
++   那段竞态注释与行为原样保留。
++
++   为什么错误不用 Error 子类：调用方普遍只看 e.message；保持原生 Error（name 仍
++   是 'Error'、instanceof Error、String(e) 的形态都不变）只会多挂 kind/status 等
++   字段，既满足可判别，又不改变任何既有可观测行为。
++*/
++(function (root) {
++  'use strict';
++
++  var DEFAULT_TIMEOUT_MS = 15000;
++  var DEFAULT_BASE_PATH = '/panel/api/';
++
++  // mkErr 造一个「看起来和原生 Error 完全一样」的错误，额外挂 kind。
++  // extra 里的字段只在有值时挂，避免给不存在的语义留 undefined。
++  function mkErr(kind, message, extra) {
++    var e = new Error(message);
++    e.kind = kind;
++    if (extra) {
++      if (extra.status !== undefined) e.status = extra.status;
++      if (extra.path !== undefined) e.path = extra.path;
++      if (extra.cause !== undefined) e.cause = extra.cause;
++    }
++    return e;
++  }
++
++  // 外部 AbortSignal 取消时的错误。按 fetch 中止的惯例抛 AbortError，
++  // 另挂 kind='aborted' 与超时（kind='timeout'）区分开。
++  function abortedErr(reason) {
++    var e;
++    if (reason && typeof reason === 'object' && reason.name === 'AbortError') {
++      e = reason;
++    } else if (typeof DOMException === 'function') {
++      e = new DOMException('The operation was aborted.', 'AbortError');
++    } else {
++      e = new Error('The operation was aborted.');
++      e.name = 'AbortError';
++    }
++    try {
++      if (!e.kind) e.kind = 'aborted';
++    } catch (_) { /* 只读错误对象：保持原样 */ }
++    return e;
++  }
++
++  function normalizeTimeout(ms) {
++    return (typeof ms === 'number' && isFinite(ms) && ms > 0) ? ms : DEFAULT_TIMEOUT_MS;
++  }
++
++  async function send(path, opts) {
++    var basePath = (typeof opts.basePath === 'string' && opts.basePath) ? opts.basePath : DEFAULT_BASE_PATH;
++    var h = Object.assign({}, opts.headers || {});
++    // 密钥由调用方现读现传（app.js 的 storedKey 无缓存）；这里只负责带上头。
++    var sent = opts.token;
++    if (sent) h['Authorization'] = 'Bearer ' + sent;
++    if (opts.body) h['Content-Type'] = 'application/json';
++
++    var budget = normalizeTimeout(opts.timeoutMs);
++    var timedOut = false;
++    var ctrl = new AbortController();
++    var timer = setTimeout(function () { timedOut = true; ctrl.abort(); }, budget);
++    var ext = opts.signal || null;
++    var onExtAbort = function () { ctrl.abort(); };
++    if (ext) {
++      if (ext.aborted) ctrl.abort();
++      else if (typeof ext.addEventListener === 'function') ext.addEventListener('abort', onExtAbort);
++    }
++    var timeoutErr = function () {
++      return mkErr('timeout', '请求超时（' + Math.max(1, Math.round(budget / 1000)) + ' 秒无响应）', { path: path });
++    };
++
++    try {
++      var init = { headers: h, signal: ctrl.signal };
++      if (opts.method !== undefined) init.method = opts.method;
++      if (opts.body !== undefined) init.body = opts.body;
++
++      var r;
++      try {
++        r = await fetch(basePath + path, init);
++      } catch (e) {
++        // 只把「我们主动中止」翻成超时；外部取消翻成 AbortError；
++        // 真正的网络错误原样上抛（message 不变），只补一个 kind 便于上层判别。
++        if (timedOut) throw timeoutErr();
++        if (ctrl.signal.aborted) throw abortedErr(ext && ext.reason);
++        if (e && typeof e === 'object' && !e.kind) {
++          try { e.kind = 'network'; } catch (_) { /* 只读错误对象：原样抛 */ }
++        }
++        throw e;
++      }
++      if (r.status === 401) {
++        // 竞态判断留在 app.js：后台轮询发出时还没密钥，这次 401 回来时密钥已填好
++        // ——不能把弹窗再盖上去。这里只把「本次实际发出的密钥」回传。
++        if (typeof opts.onUnauthorized === 'function') opts.onUnauthorized(sent);
++        throw mkErr('unauthorized', '密钥无效或未填写', { status: 401, path: path });
++      }
++      // 先看 Content-Type：反代/网关的错误页常是 200 + text/html，直接 r.json() 会抛，
++      // 而「吞掉解析错误返回 {}」等于把故障伪装成空数据（表格被清空、还标成新鲜）。
++      var ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '');
++      if (ct && !/json/i.test(ct)) {
++        throw mkErr('not-json', '响应不是 JSON（' + (ct.split(';')[0] || '未知类型') + '，HTTP ' + r.status + '）', { status: r.status, path: path });
++      }
++      var d;
++      try {
++        d = await r.json();
++      } catch (e) {
++        // 这里只处理「解析失败」。中止（body 停住/超时）必须还原成超时错误，
++        // 绝不能被当成「空响应」——失败不许伪装成空数据。
++        if (timedOut) throw timeoutErr();
++        if (ctrl.signal.aborted) throw abortedErr(ext && ext.reason);
++        if (e && e.name === 'AbortError') throw timeoutErr();
++        throw mkErr('parse', '响应解析失败（' + ((e && e.message) || '非法 JSON') + '）', { status: r.status, path: path });
++      }
++      if (!r.ok) throw mkErr('http', (d && d.error) || ('HTTP ' + r.status), { status: r.status, path: path });
++      if (d === null || typeof d !== 'object') throw mkErr('shape', '响应格式异常（不是对象）', { status: r.status, path: path });
++      return d;
++    } finally {
++      clearTimeout(timer);
++      if (ext && typeof ext.removeEventListener === 'function') ext.removeEventListener('abort', onExtAbort);
++    }
++  }
++
++  var inflight = Object.create(null);
++
++  // request(path, {method, body, timeoutMs, signal, headers, token, onUnauthorized,
++  //                dedupeKey, basePath})
++  // dedupeKey 可选：同一 key 的在途请求复用同一个 Promise（首次调用的超时/取消
++  // 语义就是整组的语义）。现有调用方（loadOverview）用的是自己的序号闸，不需要它。
++  function request(path, opts) {
++    opts = opts || {};
++    var key = opts.dedupeKey;
++    if (key !== undefined && key !== null && inflight[key]) return inflight[key];
++    var p = send(path, opts);
++    if (key !== undefined && key !== null) {
++      inflight[key] = p;
++      var clear = function () { if (inflight[key] === p) delete inflight[key]; };
++      p.then(clear, clear);
++    }
++    return p;
++  }
++
++  root.API = {
++    request: request,
++    DEFAULT_TIMEOUT_MS: DEFAULT_TIMEOUT_MS,
++    DEFAULT_BASE_PATH: DEFAULT_BASE_PATH,
++  };
++})(typeof globalThis !== 'undefined' ? globalThis : this);
+diff --git a/internal/panel/api_asset_test.go b/internal/panel/api_asset_test.go
+new file mode 100644
+index 0000000..2fc9ebd
+--- /dev/null
++++ b/internal/panel/api_asset_test.go
+@@ -0,0 +1,35 @@
++package panel
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"traework2api/internal/pool"
++)
++
++// TestAPIScriptServed：api.js 是独立静态资源，先保证它能单独取到。
++// 接线（index.html 引入 + app.js 调用）与这个路由解耦：路由先行，任何一个
++// 环节缺失都不该拖累另一个环节的验收。
++func TestAPIScriptServed(t *testing.T) {
++	p := New(Config{Pool: pool.New(""), Version: "test"})
++	rec := httptest.NewRecorder()
++	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api.js", nil))
++	if rec.Code != http.StatusOK {
++		t.Fatalf("/panel/api.js code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
++		t.Fatalf("Content-Type=%q", ct)
++	}
++	if rec.Header().Get("Content-Security-Policy") == "" {
++		t.Error("静态脚本也要带安全响应头")
++	}
++	body := rec.Body.String()
++	// 回放的必须是真身：三个锚点分别对应「挂全局」「统一出口」「可选去重」。
++	for _, want := range []string{"root.API", "function request(", "dedupeKey"} {
++		if !strings.Contains(body, want) {
++			t.Errorf("api.js 缺少 %q（路由回放的必须是真身，不是占位）", want)
++		}
++	}
++}
+\ No newline at end of file
+diff --git a/internal/panel/api_timeout_test.go b/internal/panel/api_timeout_test.go
+index c913a70..a1cb9a0 100644
+--- a/internal/panel/api_timeout_test.go
++++ b/internal/panel/api_timeout_test.go
+@@ -7,6 +7,22 @@ import (
+ 	"testing"
+ )
+ 
++// apiJSSource 读独立传输层 api.js。改抽后 app.js 的 api() 只是薄封装（分级
++// 超时 + 401 竞态判断），真正的 fetch/AbortController/错误归一都在这里。node 驱动
++// 必须先 eval 它，才能像改抽前一样把 api() 当完整入口来断言。
++// IIFE 挂 globalThis.API（浏览器里就是 window.API），node -e 顶层同样可见。
++func apiJSSource(t *testing.T) string {
++	t.Helper()
++	raw, err := os.ReadFile("api.js")
++	if err != nil {
++		t.Fatalf("读 api.js 失败: %v", err)
++	}
++	if !strings.Contains(string(raw), "root.API =") {
++		t.Fatal("api.js 没有把 API 挂到全局（node 驱动与页面都靠它）")
++	}
++	return string(raw)
++}
++
+ // apiFuncText 把 app.js 里的 async function api(...) 原样抠出来。
+ // extractJSFunc 只认 "function name("，会把 async 前缀切掉（node 里就成了
+ // 非 async 函数却含 await → SyntaxError），所以这里单独处理。
+@@ -65,7 +81,7 @@ let accRaw = [];
+ const storedKey = () => '';
+ const openKey = () => {};
+ const abortErr = () => new DOMException('aborted', 'AbortError');
+-` + timeoutBlock(t, "40") + "\n" + prelude + "\n" + apiFuncText(t) + "\n" + body
++` + timeoutBlock(t, "40") + "\n" + apiJSSource(t) + "\n" + prelude + "\n" + apiFuncText(t) + "\n" + body
+ 	out, err := exec.Command(node, "-e", driver).CombinedOutput()
+ 	if err != nil {
+ 		t.Fatalf("node 断言失败: %v\n%s", err, out)
+@@ -160,6 +176,7 @@ let accRaw = [];
+ const storedKey = () => '';
+ const openKey = () => {};
+ ` + block + `
++` + apiJSSource(t) + `
+ ` + apiFuncText(t) + `
+ // 快预算 40ms 由上面的 block 定义；长跑预算缩到 250ms，避免等两分钟。
+ longRunBudgetMs = () => 250;
+diff --git a/internal/panel/app.js b/internal/panel/app.js
+index 3189e70..0ca44ef 100644
+--- a/internal/panel/app.js
++++ b/internal/panel/app.js
+@@ -107,53 +107,17 @@ function apiTimeoutFor(path) {
+ function overviewShapeOk(d) {
+   return !!d && typeof d === 'object' && Array.isArray(d.accounts);
+ }
++// 传输层已抽到 api.js（window.API）。这里保留同名 api() 薄封装，只负责本页面
++// 特有的两件事：端点分级超时（依赖当前账号池大小）与 401 时「本次发出的密钥
++// 是否还是当前密钥」的弹窗竞态判断。拼头/AbortController/错误归一都在 api.js。
+ async function api(path, opts = {}) {
+-  const h = Object.assign({}, opts.headers || {});
+   const sent = storedKey();               // 本次实际发出的密钥（快照）
+-  if (sent) h['Authorization'] = 'Bearer ' + sent;
+-  if (opts.body) h['Content-Type'] = 'application/json';
+-  // 计时器覆盖「等响应头 + 读 body」全程：只包 fetch 的话，响应头到了但 body
+-  // 停在半路仍会挂死，finally 里清掉计时器就再也无人中止。
+-  // 预算按端点分级：长跑批量给足，快端点仍 15s（A1 的挂起自愈不受影响）。
+-  const budget = apiTimeoutFor(path);
+-  const ctrl = new AbortController();
+-  const timer = setTimeout(() => ctrl.abort(), budget);
+-  const timeoutErr = () => new Error('请求超时（' + Math.max(1, Math.round(budget / 1000)) + ' 秒无响应）');
+-  try {
+-    let r;
+-    try {
+-      r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h, signal: ctrl.signal }));
+-    } catch (e) {
+-      // 只把「我们主动中止」翻成超时；真正的网络错误原样抛给调用方。
+-      if (ctrl.signal.aborted) throw timeoutErr();
+-      throw e;
+-    }
+-    if (r.status === 401) {
+-      // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
+-      if (sent === storedKey()) openKey();
+-      throw new Error('密钥无效或未填写');
+-    }
+-    // 先看 Content-Type：反代/网关的错误页常是 200 + text/html，直接 r.json() 会抛，
+-    // 而「吞掉解析错误返回 {}」等于把故障伪装成空数据（表格被清空、还标成新鲜）。
+-    const ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '');
+-    if (ct && !/json/i.test(ct)) {
+-      throw new Error('响应不是 JSON（' + (ct.split(';')[0] || '未知类型') + '，HTTP ' + r.status + '）');
+-    }
+-    let d;
+-    try {
+-      d = await r.json();
+-    } catch (e) {
+-      // 这里只处理「解析失败」。中止（body 停住/超时）必须还原成超时错误，
+-      // 绝不能被当成「空响应」——失败不许伪装成空数据。
+-      if (ctrl.signal.aborted || (e && e.name === 'AbortError')) throw timeoutErr();
+-      throw new Error('响应解析失败（' + ((e && e.message) || '非法 JSON') + '）');
+-    }
+-    if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+-    if (d === null || typeof d !== 'object') throw new Error('响应格式异常（不是对象）');
+-    return d;
+-  } finally {
+-    clearTimeout(timer);
+-  }
++  return API.request(path, Object.assign({}, opts, {
++    basePath: '/panel/api/',
++    timeoutMs: apiTimeoutFor(path),
++    token: sent,
++    onUnauthorized: () => { if (sent === storedKey()) openKey(); },
++  }));
+ }
+ function toast(msg, cls) {
+   const el = document.createElement('div');
+diff --git a/internal/panel/assets_test.go b/internal/panel/assets_test.go
+index 85a8a1c..046dce8 100644
+--- a/internal/panel/assets_test.go
++++ b/internal/panel/assets_test.go
+@@ -41,13 +41,31 @@ func TestThemePreheat(t *testing.T) {
+ // TestAssetURLCarriesFingerprint：脚本 URL 带内容指纹，缓存回放旧 app.js 时 URL 必然不同。
+ func TestAssetURLCarriesFingerprint(t *testing.T) {
+ 	html := string(indexHTML)
+-	for _, want := range []string{"src=\"app.js?v=" + fingerprint(appJS) + "\"", "src=\"theme.js?v=" + fingerprint(themeJS) + "\""} {
++	for _, want := range []string{"src=\"app.js?v=" + fingerprint(appJS) + "\"", "src=\"theme.js?v=" + fingerprint(themeJS) + "\"", "src=\"api.js?v=" + fingerprint(apiJS) + "\""} {
+ 		if !strings.Contains(html, want) {
+ 			t.Errorf("注入后的页面缺少 %s", want)
+ 		}
+ 	}
+ }
+ 
++// TestAPIScriptLoadsBeforeApp：api.js 必须排在 app.js 之前。app.js 的 api()
++// 薄封装直接调 API.request，顺序反了就是首屏 ReferenceError（白屏，且只有真
++// 浏览器能看出来——node 单测里两者是分开 eval 的）。
++func TestAPIScriptLoadsBeforeApp(t *testing.T) {
++	html := string(indexHTMLRaw)
++	api := strings.Index(html, `src="api.js"`)
++	app := strings.Index(html, `src="app.js"`)
++	if api < 0 {
++		t.Fatal("index.html 没有引用 api.js")
++	}
++	if app < 0 || api > app {
++		t.Fatal("api.js 必须在 app.js 之前加载")
++	}
++	if strings.Contains(html, "<script>") {
++		t.Fatal("页面不能有内联脚本（CSP script-src 'self'）")
++	}
++}
++
+ // TestStatsStripSingleRow：KPI 条靠 auto-fit 排成一行，写死列数会让多出来的格
+ // （国际额度的美元格）单独掉到第二行，破坏与基准一致的「单行等分 + 细分割线」。
+ func TestStatsStripSingleRow(t *testing.T) {
+diff --git a/internal/panel/index.go b/internal/panel/index.go
+index 4997b79..dce94a4 100644
+--- a/internal/panel/index.go
++++ b/internal/panel/index.go
+@@ -18,6 +18,9 @@ var themeJS []byte
+ //go:embed app.js
+ var appJS []byte
+ 
++//go:embed api.js
++var apiJS []byte
++
+ // fingerprint 内容指纹（sha256 前 8 字节）。脚本 URL 因此绑到内容上：反代/扩展/离线缓存
+ // 回放旧 app.js 时，新页面要的 URL 必然不同，不会出现「新 HTML 配旧 JS」的半截页面。
+ func fingerprint(b []byte) string {
+@@ -28,6 +31,7 @@ func fingerprint(b []byte) string {
+ // indexHTML 运行时把无查询串的 script src 换成带指纹的 URL（源码里保持可读、diff 干净）。
+ var indexHTML = func() []byte {
+ 	s := strings.ReplaceAll(string(indexHTMLRaw), `src="theme.js"`, `src="theme.js?v=`+fingerprint(themeJS)+`"`)
++	s = strings.ReplaceAll(s, `src="api.js"`, `src="api.js?v=`+fingerprint(apiJS)+`"`)
+ 	s = strings.ReplaceAll(s, `src="app.js"`, `src="app.js?v=`+fingerprint(appJS)+`"`)
+ 	return []byte(s)
+ }()
+@@ -62,6 +66,14 @@ func (p *Panel) appScript(w http.ResponseWriter, r *http.Request) {
+ 	_, _ = w.Write(appJS)
+ }
+ 
++func (p *Panel) apiScript(w http.ResponseWriter, r *http.Request) {
++	setSecurityHeaders(w)
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
++	w.WriteHeader(http.StatusOK)
++	_, _ = w.Write(apiJS)
++}
++
+ func (p *Panel) themeScript(w http.ResponseWriter, r *http.Request) {
+ 	setSecurityHeaders(w)
+ 	w.Header().Set("Cache-Control", "no-store")
+diff --git a/internal/panel/index.html b/internal/panel/index.html
+index 967fa66..b57da5e 100644
+--- a/internal/panel/index.html
++++ b/internal/panel/index.html
+@@ -1344,6 +1344,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
+ </div>
+ 
+ <div id="toasts"></div>
++<script src="api.js"></script>
+ <script src="app.js"></script>
+ </body>
+ </html>
+diff --git a/internal/panel/key_storage_runtime_test.go b/internal/panel/key_storage_runtime_test.go
+index 606fa2e..e394eb8 100644
+--- a/internal/panel/key_storage_runtime_test.go
++++ b/internal/panel/key_storage_runtime_test.go
+@@ -48,6 +48,7 @@ globalThis.openKey = () => { gateOpened++; };
+ 		extractJSFunc(t, src, "saveKey") + "\n" +
+ 		extractJSFunc(t, src, "clearKey") + "\n" +
+ 		timeoutBlock(t, "15000") + "\n" +
++		apiJSSource(t) + "\n" +
+ 		apiSrc + `
+ // 空存储 → 空串（不是 null/undefined：调用方直接拿去拼 Bearer）
+ assert.strictEqual(storedKey(), '', '空存储应回空串');
+diff --git a/internal/panel/panel.go b/internal/panel/panel.go
+index 689941a..548edca 100644
+--- a/internal/panel/panel.go
++++ b/internal/panel/panel.go
+@@ -86,6 +86,7 @@ func New(cfg Config) *Panel {
+ 		logins:  map[string]loginSession{},
+ 	}
+ 	p.mux.HandleFunc("GET /panel/{$}", p.index)
++	p.mux.HandleFunc("GET /panel/api.js", p.apiScript)
+ 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
+ 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
+ 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))

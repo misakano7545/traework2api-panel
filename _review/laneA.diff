@@ -1,0 +1,2027 @@
+=== COMMITS ===
+7ba22d0 feat(pool): 可选单模型车道上限 pool.queue_lane_cap
+8cf88e2 feat(pool): 接线异步落盘开关 + overview 暴露写盘错误 + 测试
+8921abe feat(pool): 异步落盘基础设施（锁内快照 + 锁外单 writer，开关未接线）
+
+=== DIFF ===
+diff --git a/AGENTS.md b/AGENTS.md
+index 2d17d18..fc059f2 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -6,7 +6,9 @@
+ > `pool.queue_wait` / `pool.queue_per_model`）」小节：默认**全局单队列严格 FIFO**，
+ > 队列非空时新请求一律排队（可能牺牲空闲模型的容量）；`queue_per_model=true` 时
+ > 改为**每模型一条车道**（各自 FIFO，消除 head-of-line blocking，容量闸不放松）。
+-> `queue_cap` 的触发条件始终是「队列人数」而不是全池在途数。
++> `queue_cap` 的触发条件始终是「队列人数」而不是全池在途数。可选的
++> `queue_lane_cap`（缺省 0 = 不限）给单条模型车道单独封顶：只拦**新的**等待者，
++> 热改调小不驱逐已排队者，与 `queue_cap` 是「与」关系。
+ 
+ 版本号是上海时间，形如 `v2026.9.26.711`：
+ 
+diff --git a/README.md b/README.md
+index d408eb7..ad0e176 100644
+--- a/README.md
++++ b/README.md
+@@ -185,6 +185,7 @@ go build -o tw2api ./cmd/server
+   "global_max_in_flight": 8,
+   "model_max_in_flight": 2,
+   "queue_cap": 16,
++  "queue_lane_cap": 4,
+   "queue_wait": "3s"
+ }
+ ```
+@@ -194,6 +195,7 @@ go build -o tw2api ./cmd/server
+ | `pool.global_max_in_flight` | 全池在途上限（0 = 不限） |
+ | `pool.model_max_in_flight` | 单账号 × 单模型在途上限（0 = 不限） |
+ | `pool.queue_cap` | 队列人数上限（0 = 不排队，默认） |
++| `pool.queue_lane_cap` | 单条模型车道的排队人数上限（0 = 不限，默认） |
+ | `pool.queue_wait` | 单次排队最长等待（空/`0s` 且开了排队 → 默认 `10s`） |
+ | `pool.queue_per_model` | 排队按模型分道（false = 单队列，默认） |
+ 
+@@ -217,6 +219,13 @@ go build -o tw2api ./cmd/server
+    精确摘除，不会误删别人的排队位、也不会把别人的名额算到自己头上。
+ 5. 容量闸全关（`global_max_in_flight` / `model_max_in_flight` / `queue_cap`
+    都是 0）时，容量满沿用旧语义回 `503`，不走排队。
++6. **`queue_lane_cap` 是可选的单模型车道上限**（缺省 0 = 不限，与加这档之前
++   完全一致）：`queue_cap` 只限总人数，一个热门模型能把全部排队位吃光。
++   设成大于 0 后，每条模型车道最多容纳这么多等待者；该模型的新请求遇到本车道
++   已满就立刻回 `429`（`ErrQueueFull`，不占排队位），冷门模型仍有空位。
++   两种队列模式都生效：`queue_per_model=false` 时按全局队列里同模型的人数计数，
++   `true` 时就是那条车道；与 `queue_cap` 是「与」关系。热改调小**不驱逐**已经
++   排队的等待者，只是不再接纳这条车道的新等待者（显式改回 0 立刻恢复不限）。
+ 
+ ## 发版
+ 
+diff --git a/cmd/server/async_state_save_config_test.go b/cmd/server/async_state_save_config_test.go
+new file mode 100644
+index 0000000..5ceeef0
+--- /dev/null
++++ b/cmd/server/async_state_save_config_test.go
+@@ -0,0 +1,44 @@
++package main
++
++import (
++	"testing"
++)
++
++// TestAsyncStateSaveConfig —— 不变量：pool.async_state_save 是「键缺席 = 旧行为」
++// 的两态热开关，不进 RestartFields，也不经 ApplyLimits（零值 ≠ 不改）。
++//
++// 为什么钉这条：这个开关决定「取号是否被磁盘串行化」，默认必须关（上线行为
++// 逐字节不变），且必须能热改（关掉时要立刻排空队列，不能等重启）。
++func TestAsyncStateSaveConfig(t *testing.T) {
++	c, err := Load(writePoolConfig(t, `{}`))
++	if err != nil {
++		t.Fatalf("缺键应能加载: %v", err)
++	}
++	if c.Pool.AsyncStateSave {
++		t.Fatal("缺键时 async_state_save 必须为 false（旧行为：锁内同步写）")
++	}
++
++	c2, err := Load(writePoolConfig(t, `{"async_state_save":true}`))
++	if err != nil {
++		t.Fatalf("显式 true 应被接受: %v", err)
++	}
++	if !c2.Pool.AsyncStateSave {
++		t.Fatal("显式 true 应解析成 true")
++	}
++
++	// 热项：改了不要求重启（走 SetAsyncStateSave，不在 RestartFields）。
++	bound := Default()
++	if err := bound.normalize(); err != nil {
++		t.Fatal(err)
++	}
++	next := Default()
++	next.Pool.AsyncStateSave = true
++	if err := next.normalize(); err != nil {
++		t.Fatal(err)
++	}
++	for _, f := range RestartFields(bound, next) {
++		if f == "pool.async_state_save" {
++			t.Fatal("pool.async_state_save 被当成重启项了（要求可热改）")
++		}
++	}
++}
+diff --git a/cmd/server/concurrency_config_test.go b/cmd/server/concurrency_config_test.go
+index ea2735f..911f6df 100644
+--- a/cmd/server/concurrency_config_test.go
++++ b/cmd/server/concurrency_config_test.go
+@@ -30,12 +30,12 @@ func TestConcurrencyGatesDefaultOff(t *testing.T) {
+ 		t.Fatalf("空 pool 段应能加载: %v", err)
+ 	}
+ 	if c.Pool.GlobalMaxInFlight != 0 || c.Pool.ModelMaxInFlight != 0 ||
+-		c.Pool.QueueCap != 0 || c.QueueWaitDur != 0 {
+-		t.Fatalf("缺省应为全 0（关闭），got global=%d model=%d queue_cap=%d queue_wait=%v",
+-			c.Pool.GlobalMaxInFlight, c.Pool.ModelMaxInFlight, c.Pool.QueueCap, c.QueueWaitDur)
++		c.Pool.QueueCap != 0 || c.Pool.QueueLaneCap != 0 || c.QueueWaitDur != 0 {
++		t.Fatalf("缺省应为全 0（关闭/不限），got global=%d model=%d queue_cap=%d queue_lane_cap=%d queue_wait=%v",
++			c.Pool.GlobalMaxInFlight, c.Pool.ModelMaxInFlight, c.Pool.QueueCap, c.Pool.QueueLaneCap, c.QueueWaitDur)
+ 	}
+ 	l := limitsOf(c)
+-	if l.GlobalMaxInFlight != 0 || l.ModelMaxInFlight != 0 || l.QueueCap != 0 || l.QueueWait != 0 {
++	if l.GlobalMaxInFlight != 0 || l.ModelMaxInFlight != 0 || l.QueueCap != 0 || l.QueueLaneCap != 0 || l.QueueWait != 0 {
+ 		t.Fatalf("limitsOf 未如实透传关闭态: %+v", l)
+ 	}
+ }
+@@ -55,12 +55,12 @@ func TestConcurrencyGatesExplicitZeroIsOff(t *testing.T) {
+ // TestConcurrencyGatesAppliedWhenSet —— 配了就生效并如实透传到 pool.Limits。
+ func TestConcurrencyGatesAppliedWhenSet(t *testing.T) {
+ 	c, err := Load(writePoolConfig(t,
+-		`{"global_max_in_flight":8,"model_max_in_flight":2,"queue_cap":16,"queue_wait":"3s"}`))
++		`{"global_max_in_flight":8,"model_max_in_flight":2,"queue_cap":16,"queue_lane_cap":4,"queue_wait":"3s"}`))
+ 	if err != nil {
+ 		t.Fatalf("合法值应被接受: %v", err)
+ 	}
+ 	l := limitsOf(c)
+-	if l.GlobalMaxInFlight != 8 || l.ModelMaxInFlight != 2 || l.QueueCap != 16 {
++	if l.GlobalMaxInFlight != 8 || l.ModelMaxInFlight != 2 || l.QueueCap != 16 || l.QueueLaneCap != 4 {
+ 		t.Fatalf("透传不一致: %+v", l)
+ 	}
+ 	if l.QueueWait.Seconds() != 3 {
+@@ -74,6 +74,7 @@ func TestConcurrencyGatesRejectNegative(t *testing.T) {
+ 		"global_max_in_flight": `{"global_max_in_flight":-1}`,
+ 		"model_max_in_flight":  `{"model_max_in_flight":-1}`,
+ 		"queue_cap":            `{"queue_cap":-1}`,
++		"queue_lane_cap":       `{"queue_lane_cap":-1}`,
+ 		"queue_wait":           `{"queue_wait":"-1s"}`,
+ 	}
+ 	for name, body := range cases {
+@@ -93,13 +94,14 @@ func TestConcurrencyGatesAreHotReloadable(t *testing.T) {
+ 	next.Pool.GlobalMaxInFlight = 4
+ 	next.Pool.ModelMaxInFlight = 2
+ 	next.Pool.QueueCap = 10
++	next.Pool.QueueLaneCap = 4
+ 	next.Pool.QueueWait = "5s"
+ 	if err := next.normalize(); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for _, f := range RestartFields(bound, next) {
+ 		switch f {
+-		case "pool.global_max_in_flight", "pool.model_max_in_flight", "pool.queue_cap", "pool.queue_wait":
++		case "pool.global_max_in_flight", "pool.model_max_in_flight", "pool.queue_cap", "pool.queue_lane_cap", "pool.queue_wait":
+ 			t.Fatalf("%s 被当成重启项了（要求可热改）", f)
+ 		}
+ 	}
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 006c2cd..3d3d08f 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -164,6 +164,16 @@ type Config struct {
+ 		QueueCap int `json:"queue_cap"`
+ 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
+ 		QueueWait string `json:"queue_wait"`
++		// QueueLaneCap 单条模型车道的排队人数上限（**缺省 0 = 不限**，行为同旧版）。
++		//
++		// queue_cap 是总人数口径；不设这一档时，一个热门模型可以把全部排队位吃光，
++		// 冷模型即使有空闲名额也排不进来。> 0 时每条模型车道最多容纳这么多等待者：
++		// 该模型的新请求一旦遇到本车道已满就立刻 429（不占位），别的模型仍有空位。
++		//
++		// 与 queue_cap 是「与」关系（两个条件都满足才能进队）。热生效（走
++		// ApplyLimits）；调小不驱逐已排队的等待者，只是不再接纳这条车道的新等待者。
++		// 两种排队模式都生效（分道时是该模型车道；不分道时按队列里同模型人数计数）。
++		QueueLaneCap int `json:"queue_lane_cap"`
+ 		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
+ 		//
+ 		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
+@@ -203,6 +213,14 @@ type Config struct {
+ 		CheckinPendingWindow  string `json:"checkin_pending_window"`
+ 		CheckinDualCooldown   bool   `json:"checkin_dual_cooldown"`
+ 		CheckinDeviceRotation bool   `json:"checkin_device_rotation"`
++		// AsyncStateSave 异步落盘（**缺省 false**）：开启后取号热路径只做
++		// 锁内深拷贝快照，写盘交给专职 goroutine 串行执行（state.json 的 mtime
++		// 不再随每次取号刷新，取号也不再被磁盘 20ms 串行化）。
++		//
++		// 发布门槛同其它 bool 开关：键缺席 = 旧行为（锁内同步写，逐字节不变），
++		// 显式 true 才启用；热项，走 SetAsyncStateSave 两态设置（不进 ApplyLimits）。
++		// 关键状态（人工权重/删号/禁用/暂停/清冷却）在开启后仍同步落盘。
++		AsyncStateSave bool `json:"async_state_save"`
+ 	} `json:"pool"`
+ 
+ 	// Egress 出口回退有向图（方案 E，2026-12-07）。
+@@ -628,6 +646,9 @@ func (c *Config) normalize() error {
+ 	if c.Pool.QueueCap < 0 {
+ 		return fmt.Errorf("pool.queue_cap must be >= 0 (0 = disabled)")
+ 	}
++	if c.Pool.QueueLaneCap < 0 {
++		return fmt.Errorf("pool.queue_lane_cap must be >= 0 (0 = unlimited)")
++	}
+ 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
+ 		d, err := time.ParseDuration(c.Pool.QueueWait)
+ 		if err != nil {
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 1f6d14f..2f51232 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -80,6 +80,7 @@ func limitsOf(c *Config) pool.Limits {
+ 		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
+ 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
+ 		QueueCap:          c.Pool.QueueCap,
++		QueueLaneCap:      c.Pool.QueueLaneCap,
+ 		QueueWait:         c.QueueWaitDur,
+ 		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
+ 		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false
+@@ -183,7 +184,10 @@ func main() {
+ 	p.SetQueuePerModel(cfg.Pool.QueuePerModel)                 // 有界排队按模型分道（缺省关）
+ 	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
+ 	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
++	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)               // 异步落盘（缺省关）
+ 	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
++	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
++	defer p.Close()
+ 
+ 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
+ 	usagePath := usagePathFor(cfg.StateFile)
+@@ -353,6 +357,7 @@ func main() {
+ 			p.SetQueuePerModel(next.Pool.QueuePerModel)
+ 			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
+ 			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
++			p.SetAsyncStateSave(next.Pool.AsyncStateSave) // 异步落盘（两态；关闭时持锁排空队列）
+ 			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
+ 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
+ 			h.SetFallback(fallbackPolicy(next), graph)
+diff --git a/config.example.json b/config.example.json
+index 0f9aa51..c746b07 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -45,8 +45,10 @@
+     "global_max_in_flight": 0,
+     "model_max_in_flight": 0,
+     "queue_cap": 0,
++    "queue_lane_cap": 0,
+     "queue_wait": "0s",
+-    "queue_per_model": false
++    "queue_per_model": false,
++    "async_state_save": false
+   },
+   "session_sticky": {
+     "enabled": true,
+diff --git a/internal/panel/overview_state_save_test.go b/internal/panel/overview_state_save_test.go
+new file mode 100644
+index 0000000..4e65975
+--- /dev/null
++++ b/internal/panel/overview_state_save_test.go
+@@ -0,0 +1,50 @@
++package panel
++
++import (
++	"encoding/json"
++	"net/http"
++	"testing"
++
++	"traework2api/internal/pool"
++)
++
++// TestOverviewCarriesStateSaveError overview 必须暴露异步落盘的健康度。
++//
++// 为什么要钉这条：写盘失败是**静默**的灾难（磁盘满/权限坏时状态停在旧值，
++// 重启就丢冷却/禁用标记），所以它必须在首屏可见，而不是只躺在日志里。
++func TestOverviewCarriesStateSaveError(t *testing.T) {
++	p := pool.New("") // 内存池：不落盘，但开关与状态摘要仍要能读
++	pn := New(Config{Pool: p, AuthDir: t.TempDir(), APIKey: opsKey, Version: "test"})
++
++	rec := doOps(t, pn, http.MethodGet, "/panel/api/overview", "")
++	if rec.Code != http.StatusOK {
++		t.Fatalf("overview code=%d", rec.Code)
++	}
++	var body map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
++		t.Fatalf("overview 解析失败: %v", err)
++	}
++	raw, ok := body["state_save_error"]
++	if !ok {
++		t.Fatal("overview 缺 state_save_error（写盘失败会静默）")
++	}
++	st, ok := raw.(map[string]any)
++	if !ok {
++		t.Fatalf("state_save_error 应是对象，got %T", raw)
++	}
++	if v, ok := st["enabled"].(bool); !ok || v {
++		t.Fatalf("缺省（同步路径）应报 enabled=false: %v", st)
++	}
++
++	// 打开异步后 enabled 必须翻成 true，前端才知道「现在走的是异步写」。
++	p.SetAsyncStateSave(true)
++	defer p.Close()
++	rec = doOps(t, pn, http.MethodGet, "/panel/api/overview", "")
++	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
++		t.Fatal(err)
++	}
++	st, _ = body["state_save_error"].(map[string]any)
++	if v, _ := st["enabled"].(bool); !v {
++		t.Fatalf("开启后 overview 应报 enabled=true: %v", st)
++	}
++}
+diff --git a/internal/panel/panel.go b/internal/panel/panel.go
+index 689941a..e65269f 100644
+--- a/internal/panel/panel.go
++++ b/internal/panel/panel.go
+@@ -419,6 +419,10 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
+ 		// 面板热改后下一轮轮询立即反映（不用重启）。
+ 		"pressure": p.pressure(),
+ 	}
++	// 异步落盘健康度：开关打开时这里给出最近一次写失败（含时刻）与最近成功时刻。
++	// 写失败绝不能静默——磁盘满/权限坏时状态会停在旧值，运维必须看得见。
++	// 开关关闭时这个对象只有 enabled=false 一项（同步写的错误仍由调用方日志体现）。
++	body["state_save_error"] = p.cfg.Pool.StateSaveErrorStatus()
+ 	for k, v := range hostInfo {
+ 		body[k] = v
+ 	}
+diff --git a/internal/pool/async_save.go b/internal/pool/async_save.go
+new file mode 100644
+index 0000000..dedf4f7
+--- /dev/null
++++ b/internal/pool/async_save.go
+@@ -0,0 +1,568 @@
++package pool
++
++// 异步落盘（pool.async_state_save，缺省关）。
++//
++// 背景：markPickedLocked 在**持有 p.mu** 的情况下调 saveLocked()，而 saveLocked 每次
++// 写两个文件（state.json + sidecar），实测 22.6ms/op。选号是每请求推进的热路径，
++// 于是取号与释放全被磁盘串行化。现有 selPersistEvery(2s) 节流只降低了频率，
++// 没有改变「每次触发仍持锁 20ms」这件事。
++//
++// 本文件的方案（开关打开时）：
++//   1. 锁内只做**深拷贝快照**（不序列化、不写盘），耗时 µs 级；
++//   2. 锁外由**单个 writer goroutine** 串行写盘，写入顺序即快照产生顺序；
++//   3. 快照带单调 seq，写盘前若已有更大 seq 写成功，旧快照直接丢弃（防旧覆盖新）；
++//   4. 队列里**最多积压 1 个异步快照**（新的覆盖旧的），不堆积；
++//   5. 运维可见的关键状态（SetManualWeight/Remove/禁用/暂停/清冷却）**不走异步**：
++//      它们 enqueue 一个同步请求，writer 写完后才返回——语义仍是「调用返回即已落盘」；
++//   6. 写失败不静默：打日志，并把最近一次错误与时刻记进 StateSaveErrorStatus()，
++//      面板 overview 的 state_save_error 直接读它；
++//   7. Close()（进程退出）排空队列后才退出，未写完的快照不会丢。
++//
++// 开关关闭（缺省）时 saveLocked 走与改造前完全相同的同步路径，
++// 产出文件逐字节一致，行为一个字节都不变。
++
++import (
++	"bytes"
++	"encoding/json"
++	"log"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	"traework2api/internal/safefile"
++)
++
++// stateSaveSnapshot 一次落盘的完整不可变快照。
++//
++// 「不可变」是硬约束：快照里的 map / slice 必须与池内状态**完全脱钩**，
++// 否则 writer 序列化时另一个 goroutine 正在改 map，轻则内容撕裂、重则 panic。
++// 所以下面的字段一律是锁内深拷贝出来的副本。
++type stateSaveSnapshot struct {
++	// seq 单调递增的落盘序号（持 p.mu 分配）。writer 用它丢弃迟到的旧快照。
++	seq uint64
++
++	// stateFp state.json 路径（与池一致；快照自带一份，writer 不读池字段）。
++	stateFp string
++	// sidecarFp / sidecarWritable sidecar 路径与可写性（不可写时新字段回退 state.json）。
++	sidecarFp       string
++	sidecarWritable bool
++	// sidecarAccounts 深拷贝的 sidecar 内容（sidecarWritable=false 时为 nil）。
++	sidecarAccounts map[string]stateSidecarAccount
++	// sf 深拷贝的 state.json 内容（含 sidecar_fallback 降级通道）。
++	sf stateFile
++
++	// baseSidecarLast / baseSidecarPresent 是**产生该快照时**池内的 sidecar 去重基线。
++	// writer 用首个快照的基线初始化自己的副本（之后由它自己维护），
++	// 这样「内容没变就不重写」的判据在锁外也成立。
++	baseSidecarLast    []byte
++	baseSidecarPresent bool
++
++	// done 非 nil = 同步请求：writer 写完（或判定过期）后把结果投递到该 channel。
++	// 关键状态（人工权重/删号/禁用等）走这条，保证「返回即已落盘」。
++	done chan error
++}
++
++// asyncSaveWriter 专职写盘 goroutine 的状态。
++//
++// 锁顺序约定：p.mu → w.mu（enqueue 时），writer 只取 w.mu，**从不**回头取 p.mu，
++// 因此不会与池锁形成环。
++type asyncSaveWriter struct {
++	p *Pool
++
++	mu   sync.Mutex
++	cond *sync.Cond
++	// pending 最多 1 个异步快照：新的直接覆盖旧的（不堆积）。
++	pending *stateSaveSnapshot
++	// syncQ 同步请求队列。调用方（运维操作）持 p.mu 串行，故实际最多 1 个；
++	// 用切片是为了「同步请求绝不被异步快照挤掉」。
++	syncQ []*stateSaveSnapshot
++	stop  bool
++	done  chan struct{}
++
++	// ── writer 私有写盘基线（不持 p.mu，免受池锁影响）──
++	// bmu 只保护下面这一组基线；**只在真正写盘时持有**，不挡 enqueue（取号热路径）。
++	// writtenSeq 已成功落盘的最大 seq；inited 表示基线已从首个快照接手。
++	bmu         sync.Mutex
++	writtenSeq  uint64
++	inited      bool
++	lastSidecar []byte
++	present     bool
++
++	// 最近一次错误 / 最近一次成功（overview 的 state_save_error 数据源）。
++	lastErr   string
++	lastErrAt time.Time
++	lastOKAt  time.Time
++	errCount  uint64
++}
++
++func newAsyncSaveWriter(p *Pool) *asyncSaveWriter {
++	w := &asyncSaveWriter{p: p, done: make(chan struct{})}
++	w.cond = sync.NewCond(&w.mu)
++	go w.run()
++	return w
++}
++
++// enqueueAsync 提交一个异步快照（调用方持 p.mu）。非阻塞：只做槽位覆盖。
++func (w *asyncSaveWriter) enqueueAsync(s *stateSaveSnapshot) {
++	w.mu.Lock()
++	if w.pending == nil || w.pending.seq < s.seq {
++		w.pending = s
++	}
++	w.mu.Unlock()
++	w.cond.Signal()
++}
++
++// enqueueSync 提交一个同步请求并等待落盘（调用方持 p.mu）。
++//
++// 等待发生在持有 p.mu 的路径上——这与「关键状态必须立即落盘」是同一件事：
++// 这些操作本来就要写盘 20ms，旧路径也是在锁里写。不同之处只是写盘由 writer
++// goroutine 串行执行，不会与异步快照交错。
++func (w *asyncSaveWriter) enqueueSync(s *stateSaveSnapshot) error {
++	s.done = make(chan error, 1)
++	w.mu.Lock()
++	w.syncQ = append(w.syncQ, s)
++	w.mu.Unlock()
++	w.cond.Signal()
++	return <-s.done
++}
++
++// flushAndStop 排空队列后退出 writer（开关关闭 / 进程退出）。
++func (w *asyncSaveWriter) flushAndStop() {
++	w.mu.Lock()
++	w.stop = true
++	w.mu.Unlock()
++	w.cond.Broadcast()
++	<-w.done
++}
++
++// baseline 返回 writer 侧基线（供开关关闭时交还给 Pool）。
++func (w *asyncSaveWriter) baseline() (lastSidecar []byte, present bool) {
++	w.bmu.Lock()
++	defer w.bmu.Unlock()
++	if !w.inited {
++		return nil, false
++	}
++	return w.lastSidecar, w.present
++}
++
++// setBaseline 外部（SyncToDir 这类绕开 writer 的直接写）改写了 sidecar 后同步基线。
++// 调用方持 p.mu；writer 从不取 p.mu，故这里的 bmu 不会与池锁成环。
++func (w *asyncSaveWriter) setBaseline(last []byte, present bool) {
++	w.bmu.Lock()
++	w.inited = true
++	w.lastSidecar = last
++	w.present = present
++	w.bmu.Unlock()
++}
++
++func (w *asyncSaveWriter) run() {
++	defer close(w.done)
++	for {
++		w.mu.Lock()
++		for w.pending == nil && len(w.syncQ) == 0 && !w.stop {
++			w.cond.Wait()
++		}
++		if w.pending == nil && len(w.syncQ) == 0 && w.stop {
++			w.mu.Unlock()
++			return // 队列已排空：Close 的 flush 语义
++		}
++		var s *stateSaveSnapshot
++		if len(w.syncQ) > 0 {
++			s, w.syncQ = w.syncQ[0], w.syncQ[1:]
++		} else {
++			s, w.pending = w.pending, nil
++		}
++		w.mu.Unlock()
++		if s != nil {
++			w.runOne(s)
++		}
++	}
++}
++
++func (w *asyncSaveWriter) runOne(s *stateSaveSnapshot) {
++	err := w.write(s)
++
++	w.mu.Lock()
++	if err != nil {
++		w.lastErr = err.Error()
++		w.lastErrAt = time.Now()
++		w.errCount++
++	} else {
++		w.lastOKAt = time.Now()
++	}
++	w.mu.Unlock()
++
++	if s.done != nil {
++		s.done <- err
++	}
++}
++
++// write 把快照写盘。过期快照（已被更新的快照先落盘）直接丢弃。
++//
++// 基线（inited/lastSidecar/present/writtenSeq）由 bmu 保护，且**只在写盘时持有**：
++// enqueue 走的是 w.mu，与这里互不相干，所以取号热路径不会被 20ms 的磁盘 IO 挡住。
++func (w *asyncSaveWriter) write(s *stateSaveSnapshot) error {
++	w.bmu.Lock()
++	defer w.bmu.Unlock()
++	if !w.inited {
++		// 首个快照带上的基线来自池加载结果：sidecar 内容没变就不必重写。
++		w.inited = true
++		w.lastSidecar = s.baseSidecarLast
++		w.present = s.baseSidecarPresent
++	}
++	if s.seq <= w.writtenSeq {
++		return nil
++	}
++	if err := w.p.writeSnapshot(s, &w.lastSidecar, &w.present); err != nil {
++		return err
++	}
++	w.writtenSeq = s.seq
++	return nil
++}
++
++// ---------------------------------------------------------------------------
++// 快照构建（锁内，只深拷贝、不序列化、不写盘）
++// ---------------------------------------------------------------------------
++
++// buildSnapshotLocked 生成一份完整的落盘快照（调用方持 p.mu）。
++func (p *Pool) buildSnapshotLocked() *stateSaveSnapshot {
++	p.saveSeq++
++	s := &stateSaveSnapshot{
++		seq:                p.saveSeq,
++		stateFp:            p.stateFp,
++		sidecarFp:          p.sidecarFp,
++		sidecarWritable:    p.sidecarWritable,
++		baseSidecarLast:    p.sidecarLast,
++		baseSidecarPresent: p.sidecarPresent,
++	}
++	if p.sidecarWritable {
++		s.sidecarAccounts = make(map[string]stateSidecarAccount, len(p.byUID))
++		for uid, e := range p.byUID {
++			if sc := cloneSidecarAccount(p.sidecarAccountOf(uid, e)); !sc.isEmpty() {
++				s.sidecarAccounts[uid] = sc
++			}
++		}
++		// 迁移暂存：state.json 里暂时没有、但 sidecar 有的账号保留原值，等账号回来。
++		for uid, sc := range p.pendingSidecar {
++			if _, live := s.sidecarAccounts[uid]; live || sc.isEmpty() {
++				continue
++			}
++			s.sidecarAccounts[uid] = cloneSidecarAccount(sc)
++		}
++	}
++	s.sf = p.buildStateFileLocked()
++	return s
++}
++
++// buildStateFileLocked 生成 state.json 的内存结构（深拷贝；调用方持 p.mu）。
++func (p *Pool) buildStateFileLocked() stateFile {
++	sf := stateFile{Accounts: make(map[string]stateAccount, len(p.byUID))}
++	for uid, e := range p.byUID {
++		sa := stateAccount{
++			Credits:         e.credits,
++			CreditsTotal:    e.creditsTotal,
++			Expire:          e.expire,
++			ExpireCredits:   e.expireCredits,
++			Disabled:        e.disabled,
++			Paused:          e.paused,
++			Reason:          e.reason,
++			Until:           e.until,
++			CoolUntil:       e.coolUntil,
++			CoolReason:      e.coolReason,
++			Breaker:         e.breakerStreak,
++			Soft:            e.softStreak,
++			Degrade:         e.degradeCount,
++			SessDead:        e.sessionDeadFails,
++			Unit:            e.unit,
++			UsedUSD:         e.usedUSD,
++			LimitUSD:        e.limitUSD,
++			ModelCool:       cloneTimeMap(e.modelCool),
++			ModelSoftStreak: cloneIntMap(e.modelSoftStreak),
++			DayKey:          e.dayKey,
++			DayReq:          e.dayReq,
++		}
++		// 降级路径：sidecar 坏且无法归档时，把新字段写进 state.json 的专用键
++		// （旧二进制忽略未知键；sidecar 恢复后由 load 迁回）。
++		if !p.sidecarWritable && p.sidecarFallback {
++			if sc := p.sidecarAccountOf(uid, e); !sc.isEmpty() {
++				if sf.SidecarFallback == nil {
++					sf.SidecarFallback = map[string]stateSidecarAccount{}
++				}
++				sf.SidecarFallback[uid] = cloneSidecarAccount(sc)
++			}
++		}
++		sf.Accounts[uid] = sa
++	}
++	for uid, sc := range p.pendingSidecar {
++		if _, live := sf.Accounts[uid]; live || sc.isEmpty() {
++			continue
++		}
++		if !p.sidecarWritable && p.sidecarFallback {
++			if sf.SidecarFallback == nil {
++				sf.SidecarFallback = map[string]stateSidecarAccount{}
++			}
++			sf.SidecarFallback[uid] = cloneSidecarAccount(sc)
++		}
++	}
++	return sf
++}
++
++// ---------------------------------------------------------------------------
++// 写盘（锁外；sidecar 先写、state.json 后写，任一失败都不留半套）
++// ---------------------------------------------------------------------------
++
++// writeSnapshot 把快照写盘。baseLast/basePresent 是该写通道的 sidecar 去重基线：
++// 同步路径传 &p.sidecarLast/&p.sidecarPresent（持 p.mu），异步 writer 传自己的副本。
++func (p *Pool) writeSnapshot(s *stateSaveSnapshot, baseLast *[]byte, basePresent *bool) error {
++	if s.stateFp == "" {
++		return nil
++	}
++	if s.sidecarWritable {
++		// 空 sidecar 且从未存在过：不凭空创建文件（开关全关的部署不多出一个文件）。
++		skip := len(s.sidecarAccounts) == 0 && basePresent != nil && !*basePresent
++		if !skip {
++			raw, err := marshalStateSidecar(s.sidecarAccounts)
++			if err != nil {
++				return err
++			}
++			// 内容没变就不重写：冷却/阶梯的落盘很频繁，避免每次写两个文件。
++			if baseLast != nil && *baseLast != nil && bytes.Equal(raw, *baseLast) {
++				skip = true
++			} else {
++				if err := p.writeFile(s.sidecarFp, raw, true); err != nil {
++					// 不继续写 state.json：两边保持上一次的一致状态。
++					log.Printf("[pool] sidecar 落盘失败，本轮 state.json 也不写（保持两边一致）: %v", err)
++					return err
++				}
++				if baseLast != nil {
++					*baseLast = raw
++				}
++				if basePresent != nil {
++					*basePresent = true
++				}
++			}
++		}
++	}
++
++	raw, err := json.MarshalIndent(s.sf, "", "  ")
++	if err != nil {
++		return err
++	}
++	if dir := filepath.Dir(s.stateFp); dir != "" && dir != "." {
++		_ = os.MkdirAll(dir, 0o755)
++	}
++	if err := p.writeFile(s.stateFp, raw, false); err != nil {
++		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
++		return err
++	}
++	return nil
++}
++
++// writeFile 真实落盘动作（keep=true 走 safefile.WriteKeep 留 .bak）。
++//
++// writeHook 仅测试注入（慢盘 / 失败），生产恒 nil——nil 时与改造前的调用完全等价。
++func (p *Pool) writeFile(path string, raw []byte, keep bool) error {
++	if p.writeHook != nil {
++		return p.writeHook(path, raw)
++	}
++	if keep {
++		return writeStateSidecarRaw(path, raw)
++	}
++	if err := safefile.WriteKeep(path, raw, 0o600); err != nil {
++		return err
++	}
++	return nil
++}
++
++// ---------------------------------------------------------------------------
++// 开关 / 生命周期 / 对外状态
++// ---------------------------------------------------------------------------
++
++// SetAsyncStateSave 开关异步落盘（pool.async_state_save，缺省 false）。
++//
++// 与 DeferredBlame/FailLadder/QueuePerModel 同口径：bool 两态，不进 ApplyLimits
++// （零值 ≠ 不改）；调用点只有启动装配与面板保存。
++//
++// 打开：起专职 writer goroutine，选号热路径改为「锁内快照 + 锁外写」。
++// 关闭：**持 p.mu 排空队列**后才切回同步路径——否则排队中的旧快照可能晚于
++// 关开关之后发生的同步写落盘，把更新的状态覆盖回旧的（实测会真的丢状态）。
++// writer 自己不取 p.mu，所以持锁 drain 不会死锁。
++func (p *Pool) SetAsyncStateSave(on bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.asyncSaveOn == on {
++		return
++	}
++	if on {
++		p.asyncSaveOn = true
++		if p.stateFp != "" && p.aw == nil {
++			p.aw = newAsyncSaveWriter(p)
++		}
++		log.Printf("[pool] 异步落盘已开启（锁内只取快照，写盘由专职 goroutine 串行；state=%s）", p.stateFp)
++		return
++	}
++	// 关闭：先排空，再放开写路径。顺序反了就会让旧快照覆盖新状态。
++	if w := p.aw; w != nil {
++		w.flushAndStop()
++		// 交还 sidecar 去重基线：否则切回同步后会把内容没变的 sidecar 再写一遍。
++		if last, present := w.baseline(); last != nil {
++			p.sidecarLast = last
++			p.sidecarPresent = present
++		}
++	}
++	p.aw = nil
++	p.asyncSaveOn = false
++	log.Printf("[pool] 异步落盘已关闭（回到同步写路径，产出与旧行为逐字节一致）")
++}
++
++// Close 停掉异步 writer 并排空队列。进程退出前调用（main 里 srv.Shutdown 之后）。
++// 幂等；异步开关没开过时是空操作。之后池仍可继续同步落盘（开关已回到同步语义）。
++func (p *Pool) Close() error {
++	p.SetAsyncStateSave(false)
++	return nil
++}
++
++// StateSaveErrorStatus 异步落盘的健康摘要（面板 overview 的 state_save_error）。
++//
++// Enabled=false 表示当前走旧同步路径（此时 Error 恒为空——同步写的失败仍走
++// 原有日志，且调用方能拿到返回值）。
++type StateSaveErrorStatus struct {
++	Enabled  bool      `json:"enabled"`
++	Pending  bool      `json:"pending"`
++	Error    string    `json:"error,omitempty"`
++	ErrorAt  time.Time `json:"error_at,omitempty"`
++	LastOKAt time.Time `json:"last_ok_at,omitempty"`
++	ErrCount uint64    `json:"err_count,omitempty"`
++	SavedSeq uint64    `json:"saved_seq,omitempty"`
++}
++
++// StateSaveErrorStatus 读异步落盘的最近一次错误与时间（没有错误时 Error 为空）。
++//
++// Enabled 报的是**开关状态**而不是「writer 是否存在」：内存池（state_file 为空）
++// 打开开关也不会有 writer（没有文件可写），但面板应当如实显示现在走的是异步语义。
++func (p *Pool) StateSaveErrorStatus() StateSaveErrorStatus {
++	p.mu.Lock()
++	on, w := p.asyncSaveOn, p.aw
++	p.mu.Unlock()
++	if !on {
++		return StateSaveErrorStatus{}
++	}
++	if w == nil {
++		return StateSaveErrorStatus{Enabled: true}
++	}
++	w.mu.Lock()
++	st := StateSaveErrorStatus{
++		Enabled:  true,
++		Pending:  w.pending != nil || len(w.syncQ) > 0,
++		Error:    w.lastErr,
++		ErrorAt:  w.lastErrAt,
++		LastOKAt: w.lastOKAt,
++		ErrCount: w.errCount,
++	}
++	w.mu.Unlock()
++	w.bmu.Lock()
++	st.SavedSeq = w.writtenSeq
++	w.bmu.Unlock()
++	return st
++}
++
++// ---------------------------------------------------------------------------
++// 深拷贝工具（快照与池内状态必须脱钩）
++// ---------------------------------------------------------------------------
++
++func cloneTimeMap(m map[string]time.Time) map[string]time.Time {
++	if len(m) == 0 {
++		return nil
++	}
++	out := make(map[string]time.Time, len(m))
++	for k, v := range m {
++		out[k] = v
++	}
++	return out
++}
++
++func cloneIntMap(m map[string]int) map[string]int {
++	if len(m) == 0 {
++		return nil
++	}
++	out := make(map[string]int, len(m))
++	for k, v := range m {
++		out[k] = v
++	}
++	return out
++}
++
++func cloneFailLadders(m map[string]*failLadder) map[string]*failLadder {
++	if len(m) == 0 {
++		return nil
++	}
++	out := make(map[string]*failLadder, len(m))
++	for k, v := range m {
++		if v == nil {
++			continue
++		}
++		c := *v // 值拷贝：*failLadder 之后不会再被原地改
++		out[k] = &c
++	}
++	return out
++}
++
++func cloneSelShare(s *stateSidecarShare) *stateSidecarShare {
++	if s == nil {
++		return nil
++	}
++	c := &stateSidecarShare{Epoch: s.Epoch, Idx: s.Idx}
++	if len(s.Buckets) > 0 {
++		c.Buckets = append([]int(nil), s.Buckets...)
++	}
++	return c
++}
++
++func cloneSelTable(t *stateSidecarSelTable) *stateSidecarSelTable {
++	if t == nil {
++		return nil
++	}
++	c := &stateSidecarSelTable{Share: cloneSelShare(t.Share)}
++	if t.Weight != nil {
++		w := *t.Weight
++		c.Weight = &w
++	}
++	return c
++}
++
++func cloneSelection(s *stateSidecarSelection) *stateSidecarSelection {
++	if s == nil {
++		return nil
++	}
++	c := &stateSidecarSelection{
++		Manual: cloneSelTable(s.Manual),
++		Expiry: cloneSelTable(s.Expiry),
++	}
++	if len(s.Remaining) > 0 {
++		c.Remaining = make(map[string]*stateSidecarSelTable, len(s.Remaining))
++		for k, v := range s.Remaining {
++			c.Remaining[k] = cloneSelTable(v)
++		}
++	}
++	if c.Manual == nil && c.Expiry == nil && len(c.Remaining) == 0 {
++		return nil
++	}
++	return c
++}
++
++func cloneSidecarAccount(a stateSidecarAccount) stateSidecarAccount {
++	return stateSidecarAccount{
++		FailLadders:     cloneFailLadders(a.FailLadders),
++		ClaimUntil:      a.ClaimUntil,
++		ClaimReason:     a.ClaimReason,
++		StatusUntil:     a.StatusUntil,
++		PendingUntil:    a.PendingUntil,
++		PendingReason:   a.PendingReason,
++		RotateDay:       a.RotateDay,
++		RotateCount:     a.RotateCount,
++		LastRotate:      a.LastRotate,
++		RotateHaltUntil: a.RotateHaltUntil,
++		Selection:       cloneSelection(a.Selection),
++	}
++}
+diff --git a/internal/pool/async_save_status_test.go b/internal/pool/async_save_status_test.go
+new file mode 100644
+index 0000000..6e86eac
+--- /dev/null
++++ b/internal/pool/async_save_status_test.go
+@@ -0,0 +1,74 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"traework2api/internal/auth"
++)
++
++// TestAsyncSaveStateSaveErrorShape overview 的 state_save_error 必须能 JSON 化，
++// 且关闭时只出现 enabled=false（前端据此决定是否显示告警条）。
++func TestAsyncSaveStateSaveErrorShape(t *testing.T) {
++	p := New(filepath.Join(t.TempDir(), "state.json"))
++	p.Add(&auth.Auth{UID: "u1"})
++
++	raw, err := json.Marshal(p.StateSaveErrorStatus())
++	if err != nil {
++		t.Fatalf("state_save_error 不可 JSON 化: %v", err)
++	}
++	var m map[string]any
++	if err := json.Unmarshal(raw, &m); err != nil {
++		t.Fatal(err)
++	}
++	if v, ok := m["enabled"]; !ok || v != false {
++		t.Fatalf("关闭时应有 enabled=false，got %s", raw)
++	}
++	if _, has := m["error"]; has {
++		t.Fatalf("没有错误时不该出现 error 键（前端按存在与否显示）: %s", raw)
++	}
++
++	p.SetAsyncStateSave(true)
++	defer p.Close()
++	raw, _ = json.Marshal(p.StateSaveErrorStatus())
++	if err := json.Unmarshal(raw, &m); err != nil {
++		t.Fatal(err)
++	}
++	if v, _ := m["enabled"].(bool); !v {
++		t.Fatalf("开启后 enabled 应为 true: %s", raw)
++	}
++}
++
++// TestAsyncSaveToggleKeepsBaseline 反复开关不丢状态，也不把 sidecar 写坏。
++func TestAsyncSaveToggleKeepsBaseline(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	p.SetFailLadder(true)
++	p.Add(&auth.Auth{UID: "u1"})
++
++	for i := 0; i < 3; i++ {
++		p.SetAsyncStateSave(true)
++		p.NoteError("u1")
++		waitSavedSeq(t, p, curSaveSeq(p), 3e9)
++		p.SetAsyncStateSave(false)
++	}
++	// 切回同步后仍能正常落盘并读回。
++	p.SetCredits("u1", 88)
++
++	p2 := New(fp)
++	p2.SetFailLadder(true)
++	p2.Add(&auth.Auth{UID: "u1"})
++	st, ok := p2.Status("u1")
++	if !ok {
++		t.Fatal("开关来回切之后账号丢了")
++	}
++	if st.Credits != 88 {
++		t.Fatalf("切回同步后的状态没落盘: credits=%d", st.Credits)
++	}
++	if _, err := os.Stat(SidecarPath(fp)); err != nil {
++		t.Fatalf("sidecar 应存在: %v", err)
++	}
++}
+diff --git a/internal/pool/async_save_test.go b/internal/pool/async_save_test.go
+new file mode 100644
+index 0000000..92018bc
+--- /dev/null
++++ b/internal/pool/async_save_test.go
+@@ -0,0 +1,516 @@
++package pool
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"traework2api/internal/auth"
++)
++
++// 异步落盘（pool.async_state_save）的接线测试。
++//
++// 覆盖：
++//  1. 慢盘注入：开启后取号延迟不受写盘影响；关闭时仍受影响（证明开关真的起作用）。
++//  2. 写序：seq 落后的快照不得覆盖新内容；积压槽位只留最新。
++//  3. 重启一致性：写入后立即重启，状态不丢；Close 必须 flush 未写完的快照。
++//  4. 关键状态同步：SetManualWeight / Remove / 轮换计数返回时值已在盘上。
++//  5. 写失败：注入失败，state_save_error 置位、不崩溃，同步路径仍返回错误。
++//
++// 另钉两条硬要求：缺省关闭 = 完全旧行为；同状态下异步与同步产出一致。
++
++// slowHook 给落盘加固定延迟（模拟慢盘），并记录调用次数。
++type slowHook struct {
++	mu    sync.Mutex
++	delay time.Duration
++	calls int
++	// fail 非 nil 时所有落盘直接返回该错误（模拟磁盘满/权限坏）。
++	fail error
++}
++
++func (h *slowHook) hook(path string, raw []byte) error {
++	h.mu.Lock()
++	h.calls++
++	delay, fail := h.delay, h.fail
++	h.mu.Unlock()
++	if delay > 0 {
++		time.Sleep(delay)
++	}
++	if fail != nil {
++		return fail
++	}
++	return writeStateSidecarRaw(path, raw)
++}
++
++func (h *slowHook) count() int {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.calls
++}
++
++func newAsyncTestPool(t *testing.T, on bool) (*Pool, *slowHook, string) {
++	t.Helper()
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	h := &slowHook{}
++	p.writeHook = h.hook
++	// 选号管线打开：份额窗推进要持久化，取号热路径才真的会触发落盘。
++	p.SetSelectionPipeline(true)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.Add(&auth.Auth{UID: "u2"})
++	p.SetAsyncStateSave(on)
++	t.Cleanup(func() { p.Close() })
++	return p, h, fp
++}
++
++// waitSavedSeq 等异步 writer 把落盘序号推进到 >= want（最多 d）。
++func waitSavedSeq(t *testing.T, p *Pool, want uint64, d time.Duration) {
++	t.Helper()
++	deadline := time.Now().Add(d)
++	for time.Now().Before(deadline) {
++		if p.StateSaveErrorStatus().SavedSeq >= want {
++			return
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	t.Fatalf("异步 writer 在 %v 内没写到 seq>=%d（当前 %+v）", d, want, p.StateSaveErrorStatus())
++}
++
++// waitIdle 等异步 writer 把队列排空（最多 d）。
++func waitIdle(t *testing.T, p *Pool, d time.Duration) {
++	t.Helper()
++	deadline := time.Now().Add(d)
++	for time.Now().Before(deadline) {
++		if !p.StateSaveErrorStatus().Pending {
++			return
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	t.Fatalf("异步 writer 在 %v 内没排空", d)
++}
++
++// forcePersistNextPick 把节流水位清零：让下一次 Pick 一定触发一次落盘。
++// 生产里这是 selPersistEvery 的 2 秒节流，测试需要「每次取号都真的写」。
++func forcePersistNextPick(p *Pool) {
++	p.mu.Lock()
++	p.selPersistAt = time.Time{}
++	p.mu.Unlock()
++}
++
++// curSaveSeq 当前快照序号（持锁读）。
++func curSaveSeq(p *Pool) uint64 {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.saveSeq
++}
++
++// ── 1. 慢盘注入 ──────────────────────────────────────────────────────────
++
++// TestAsyncSavePickNotBlockedBySlowDisk 开启后取号不被写盘串行化。
++func TestAsyncSavePickNotBlockedBySlowDisk(t *testing.T) {
++	p, h, _ := newAsyncTestPool(t, true)
++	h.delay = 25 * time.Millisecond
++
++	start := time.Now()
++	for i := 0; i < 20; i++ {
++		forcePersistNextPick(p) // 绕过 2s 节流：每次取号都真的产生快照
++		a := p.Pick()
++		if a == nil {
++			t.Fatal("应有可选中账号")
++		}
++		p.Release(a.UID)
++	}
++	elapsed := time.Since(start)
++	want := curSaveSeq(p)
++
++	// 旧路径是「每次选中都持锁写 25ms」→ 20 次至少 500ms。
++	// 异步路径只做快照（µs 级），阈值取 150ms：够宽松，也够区分。
++	if elapsed > 150*time.Millisecond {
++		t.Fatalf("异步开启后取号仍被写盘拖慢：20 次耗时 %v（写盘 %d 次）", elapsed, h.count())
++	}
++	waitSavedSeq(t, p, want, 5*time.Second)
++	if h.count() == 0 {
++		t.Fatal("前提不成立：异步路径一次都没落盘（说明根本没触发快照）")
++	}
++}
++
++// TestAsyncSaveOffPickBlockedBySlowDisk 关闭时仍是旧行为：取号被写盘串行化。
++func TestAsyncSaveOffPickBlockedBySlowDisk(t *testing.T) {
++	p, h, _ := newAsyncTestPool(t, false)
++	h.delay = 25 * time.Millisecond
++
++	start := time.Now()
++	for i := 0; i < 5; i++ {
++		forcePersistNextPick(p)
++		a := p.Pick()
++		if a == nil {
++			t.Fatal("应有可选中账号")
++		}
++		p.Release(a.UID)
++	}
++	elapsed := time.Since(start)
++
++	// 同步路径：每次选中都持锁写 25ms → 5 次至少 125ms。
++	if elapsed < 100*time.Millisecond {
++		t.Fatalf("关闭时本该被写盘拖慢，实测 5 次仅 %v（写盘 %d 次）", elapsed, h.count())
++	}
++}
++
++// ── 2. 写序 ──────────────────────────────────────────────────────────────
++
++// TestAsyncSaveDiscardsStaleSeq 旧 seq 的快照不得覆盖新内容。
++func TestAsyncSaveDiscardsStaleSeq(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	p.Add(&auth.Auth{UID: "u1"})
++
++	w := newAsyncSaveWriter(p)
++	defer w.flushAndStop()
++
++	p.mu.Lock()
++	older := p.buildSnapshotLocked()
++	// 锁内直接改积分，模拟「快照之后又发生了一次状态变化」。
++	if e, ok := p.byUID["u1"]; ok {
++		e.credits = 999
++	}
++	newer := p.buildSnapshotLocked()
++	p.mu.Unlock()
++
++	if older.seq >= newer.seq {
++		t.Fatalf("seq 必须单调递增：older=%d newer=%d", older.seq, newer.seq)
++	}
++	// 先写新的，再写旧的（模拟乱序到达）。
++	if err := w.write(newer); err != nil {
++		t.Fatalf("写新快照失败: %v", err)
++	}
++	if err := w.write(older); err != nil {
++		t.Fatalf("写旧快照失败: %v", err)
++	}
++
++	raw, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var top stateFile
++	if err := json.Unmarshal(raw, &top); err != nil {
++		t.Fatalf("磁盘内容不是合法 state.json: %v", err)
++	}
++	if got := top.Accounts["u1"].Credits; got != 999 {
++		t.Fatalf("旧快照覆盖了新内容：磁盘 credits=%d，期望 999", got)
++	}
++}
++
++// TestAsyncSavePendingKeepsLatest 积压槽位最多 1 个，且保留最新。
++func TestAsyncSavePendingKeepsLatest(t *testing.T) {
++	p := New("")
++	// 不启 goroutine：只验证入队语义（新的覆盖旧的，不堆积）。
++	w := &asyncSaveWriter{p: p}
++	w.cond = sync.NewCond(&w.mu)
++	w.enqueueAsync(&stateSaveSnapshot{seq: 1})
++	w.enqueueAsync(&stateSaveSnapshot{seq: 2})
++	w.enqueueAsync(&stateSaveSnapshot{seq: 3})
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.pending == nil || w.pending.seq != 3 {
++		t.Fatalf("积压槽位应只留最新（seq=3），got %+v", w.pending)
++	}
++	if len(w.syncQ) != 0 {
++		t.Fatalf("异步入队不该进同步队列: %d", len(w.syncQ))
++	}
++}
++
++// ── 3. 重启一致性 ────────────────────────────────────────────────────────
++
++// TestAsyncSaveSurvivesRestart 异步写完立即重启，状态不丢。
++func TestAsyncSaveSurvivesRestart(t *testing.T) {
++	p, _, fp := newAsyncTestPool(t, true)
++	p.SetCredits("u1", 4242) // 走异步快照
++	waitIdle(t, p, 3*time.Second)
++	if err := p.Close(); err != nil { // 关闭 = 排空（等价于进程正常退出）
++		t.Fatalf("Close 失败: %v", err)
++	}
++
++	p2 := New(fp)
++	p2.Add(&auth.Auth{UID: "u1"})
++	st, ok := p2.Status("u1")
++	if !ok {
++		t.Fatal("重启后账号丢了")
++	}
++	if st.Credits != 4242 {
++		t.Fatalf("重启后状态丢了：credits=%d，期望 4242", st.Credits)
++	}
++}
++
++// TestAsyncSaveFlushOnCloseKeepsUnwritten 未写完的快照在 Close 时被 flush 掉。
++func TestAsyncSaveFlushOnCloseKeepsUnwritten(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.SetSelectionPipeline(true)
++
++	h := &slowHook{delay: 40 * time.Millisecond}
++	p.writeHook = h.hook
++	p.SetAsyncStateSave(true)
++
++	p.SetCredits("u1", 777) // 立刻返回，写盘还在排队
++	// 不等它写完就关：Close 必须排空队列。
++	if err := p.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	raw, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatalf("Close 后应已落盘: %v", err)
++	}
++	var top stateFile
++	if err := json.Unmarshal(raw, &top); err != nil {
++		t.Fatal(err)
++	}
++	if top.Accounts["u1"].Credits != 777 {
++		t.Fatalf("Close 没有 flush 未写完的快照：credits=%d", top.Accounts["u1"].Credits)
++	}
++}
++
++// TestAsyncSaveToggleBackAndForth 开关来回切之后仍能正常落盘并读回。
++func TestAsyncSaveToggleBackAndForth(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	p.SetFailLadder(true)
++	p.Add(&auth.Auth{UID: "u1"})
++
++	for i := 0; i < 3; i++ {
++		p.SetAsyncStateSave(true)
++		p.SetCredits("u1", int64(i))
++		waitSavedSeq(t, p, curSaveSeq(p), 3*time.Second)
++		p.SetAsyncStateSave(false) // 必须排空后才切回同步
++	}
++	// 切回同步后仍能正常落盘并读回。
++	p.SetCredits("u1", 88)
++
++	p2 := New(fp)
++	p2.SetFailLadder(true)
++	p2.Add(&auth.Auth{UID: "u1"})
++	st, ok := p2.Status("u1")
++	if !ok {
++		t.Fatal("开关来回切之后账号丢了")
++	}
++	if st.Credits != 88 {
++		t.Fatalf("切回同步后的状态没落盘: credits=%d", st.Credits)
++	}
++}
++
++// ── 4. 关键状态同步 ──────────────────────────────────────────────────────
++
++// TestAsyncSaveManualWeightIsSynchronous 运维操作返回即已落盘（不受异步影响）。
++func TestAsyncSaveManualWeightIsSynchronous(t *testing.T) {
++	p, h, fp := newAsyncTestPool(t, true)
++	h.delay = 20 * time.Millisecond // 让「同步」这件事真的需要等
++
++	if !p.SetManualWeight("u1", 2.5) {
++		t.Fatal("SetManualWeight 应成功")
++	}
++	// 返回后立刻读文件：值必须在盘上，不依赖任何 sleep。
++	raw, err := os.ReadFile(SidecarPath(fp))
++	if err != nil {
++		t.Fatalf("返回后 sidecar 应已存在: %v", err)
++	}
++	var sc stateSidecarFile
++	if err := json.Unmarshal(raw, &sc); err != nil {
++		t.Fatal(err)
++	}
++	acc := sc.Accounts["u1"]
++	if acc.Selection == nil || acc.Selection.Manual == nil || acc.Selection.Manual.Weight == nil ||
++		*acc.Selection.Manual.Weight != 2.5 {
++		t.Fatalf("sidecar 里的人工权重不对: %+v", acc.Selection)
++	}
++}
++
++// TestAsyncSaveRemoveIsSynchronous 删号也同步落盘：返回后磁盘上已经没有这个号。
++func TestAsyncSaveRemoveIsSynchronous(t *testing.T) {
++	p, h, fp := newAsyncTestPool(t, true)
++	h.delay = 15 * time.Millisecond
++	p.SetCredits("u2", 10) // 让 u2 先进盘
++	waitIdle(t, p, 3*time.Second)
++
++	if _, ok := p.Remove("u2"); !ok {
++		t.Fatal("Remove 应成功")
++	}
++	raw, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var top stateFile
++	if err := json.Unmarshal(raw, &top); err != nil {
++		t.Fatal(err)
++	}
++	if _, still := top.Accounts["u2"]; still {
++		t.Fatalf("Remove 返回后磁盘上仍有被删账号: %s", raw)
++	}
++}
++
++// TestAsyncSaveCheckinRotationStaysSynchronous 设备轮换计数必须同步落盘：
++// 异步开关打开后，TryBeginCheckinRotation 返回时计数已在盘上（重启后限频不会失效）。
++func TestAsyncSaveCheckinRotationStaysSynchronous(t *testing.T) {
++	p, h, fp := newAsyncTestPool(t, true)
++	p.SetCheckinDeviceRotation(true) // 不开的话 TryBegin 直接放行，测不到落盘
++	h.delay = 20 * time.Millisecond
++
++	now := time.Now()
++	ok, reason := p.TryBeginCheckinRotation("u1", now)
++	if !ok {
++		t.Fatalf("首次轮换应放行: %s", reason)
++	}
++	// 返回后立刻读 sidecar：轮换计数在 sidecar 里，必须已经在文件里。
++	raw, err := os.ReadFile(SidecarPath(fp))
++	if err != nil {
++		t.Fatalf("轮换计数没落盘: %v", err)
++	}
++	if !strings.Contains(string(raw), `"checkin_rotate_count": 1`) {
++		t.Fatalf("轮换计数未同步落盘（异步语义会漏）: %s", raw)
++	}
++	// 第二次要因为最小间隔被拒——说明计数确实生效。
++	if ok2, r2 := p.TryBeginCheckinRotation("u1", now.Add(time.Minute)); ok2 {
++		t.Fatalf("间隔不足仍放行（计数没生效）: %s", r2)
++	}
++}
++
++// ── 5. 写失败可见 ────────────────────────────────────────────────────────
++
++// TestAsyncSaveErrorIsVisible 注入失败：state_save_error 置位、不崩溃。
++func TestAsyncSaveErrorIsVisible(t *testing.T) {
++	p, h, _ := newAsyncTestPool(t, true)
++	h.fail = errors.New("模拟磁盘写失败")
++
++	if st := p.StateSaveErrorStatus(); st.Error != "" {
++		t.Fatalf("前提不成立：一开始不该有错误: %+v", st)
++	}
++
++	p.SetCredits("u1", 1) // 异步落盘 → 失败
++	deadline := time.Now().Add(3 * time.Second)
++	var got StateSaveErrorStatus
++	for time.Now().Before(deadline) {
++		got = p.StateSaveErrorStatus()
++		if got.Error != "" {
++			break
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	if got.Error == "" {
++		t.Fatal("写失败没有反映到 state_save_error（会静默丢状态）")
++	}
++	if !strings.Contains(got.Error, "模拟磁盘写失败") {
++		t.Fatalf("错误内容不对: %q", got.Error)
++	}
++	if got.ErrorAt.IsZero() {
++		t.Fatal("错误必须带时刻")
++	}
++	if got.ErrCount == 0 {
++		t.Fatal("错误计数没累加")
++	}
++	if !got.Enabled {
++		t.Fatal("开关开着时 enabled 必须为 true")
++	}
++
++	// 池必须还能用：失败只影响落盘，不能把取号搞挂。
++	if a := p.Pick(); a == nil {
++		t.Fatal("写盘失败不该让取号不可用")
++	}
++	// 同步路径（关键状态）失败也要把错误返回给调用方，而不是吞掉。
++	p.mu.Lock()
++	err := p.saveLockedNow()
++	p.mu.Unlock()
++	if err == nil {
++		t.Fatal("同步写失败必须返回错误（设备轮换靠它停轮）")
++	}
++}
++
++// ── 缺省关闭 = 完全旧行为 ────────────────────────────────────────────────
++
++// TestAsyncSaveDisabledIsFullyOldBehaviour 缺省关闭：不建 writer、不产生错误摘要、
++// 写盘仍在锁内同步完成（与改造前一致）。
++func TestAsyncSaveDisabledIsFullyOldBehaviour(t *testing.T) {
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "state.json")
++	p := New(fp)
++	h := &slowHook{delay: 5 * time.Millisecond}
++	p.writeHook = h.hook
++	p.Add(&auth.Auth{UID: "u1"})
++
++	p.mu.Lock()
++	on, aw := p.asyncSaveOn, p.aw
++	p.mu.Unlock()
++	if on || aw != nil {
++		t.Fatal("缺省不该开异步落盘")
++	}
++
++	p.SetCredits("u1", 5) // 同步写：返回时盘上已有
++	raw, err := os.ReadFile(fp)
++	if err != nil {
++		t.Fatalf("缺省路径必须同步落盘: %v", err)
++	}
++	if !strings.Contains(string(raw), `"credits": 5`) {
++		t.Fatalf("同步落盘内容不对: %s", raw)
++	}
++	if st := p.StateSaveErrorStatus(); st.Enabled || st.Error != "" {
++		t.Fatalf("关闭时 state_save_error 只应有 enabled=false: %+v", st)
++	}
++	if h.count() == 0 {
++		t.Fatal("前提不成立：缺省路径一次都没写盘")
++	}
++}
++
++// ── 产出等价 ─────────────────────────────────────────────────────────────
++
++// TestAsyncSaveOutputByteIdentical 同状态下异步与同步产出的两个文件逐字节相同。
++// 这是「旧路径一个字节都不许变」的可执行判据：异步只把写盘挪到锁外，
++// 内容生成必须仍是同一套逻辑。
++func TestAsyncSaveOutputByteIdentical(t *testing.T) {
++	setup := func(t *testing.T, async bool) (string, string) {
++		t.Helper()
++		dir := t.TempDir()
++		fp := filepath.Join(dir, "state.json")
++		p := New(fp)
++		p.SetSelectionPipeline(true)
++		p.SetFailLadder(true)
++		p.Add(&auth.Auth{UID: "u1"})
++		p.Add(&auth.Auth{UID: "u2"})
++		p.SetCreditsExpire("u1", 100, 500, 1800000000)
++		p.SetManualWeight("u2", 3)
++		p.SetAsyncStateSave(async)
++		p.SetCredits("u1", 321)
++		if async {
++			waitSavedSeq(t, p, curSaveSeq(p), 5*time.Second)
++		}
++		if err := p.Close(); err != nil {
++			t.Fatal(err)
++		}
++		return fp, SidecarPath(fp)
++	}
++
++	fpSync, spSync := setup(t, false)
++	fpAsync, spAsync := setup(t, true)
++
++	for _, pair := range [][2]string{{fpSync, fpAsync}, {spSync, spAsync}} {
++		a, err := os.ReadFile(pair[0])
++		if err != nil {
++			t.Fatalf("同步产出读不到 %s: %v", pair[0], err)
++		}
++		b, err := os.ReadFile(pair[1])
++		if err != nil {
++			t.Fatalf("异步产出读不到 %s: %v", pair[1], err)
++		}
++		if string(a) != string(b) {
++			t.Fatalf("同步与异步产出不一致（%s vs %s）:\n--- sync ---\n%s\n--- async ---\n%s",
++				pair[0], pair[1], a, b)
++		}
++	}
++}
+diff --git a/internal/pool/checkin.go b/internal/pool/checkin.go
+index 69723ef..65cdd0d 100644
+--- a/internal/pool/checkin.go
++++ b/internal/pool/checkin.go
+@@ -228,11 +228,13 @@ func (p *Pool) TryBeginCheckinRotation(uid string, now time.Time) (bool, string)
+ 	}
+ 	e.rotateCount++
+ 	e.lastRotate = now
+-	if err := p.saveLocked(); err != nil {
++	// 这里必须**同步**落盘：计数写不进去就不能继续轮换（重启后限频会失效）。
++	// 异步开关打开时也走同步写（saveLockedNow），不能用「返回 nil 但还在排队」的语义。
++	if err := p.saveLockedNow(); err != nil {
+ 		// 计数落盘失败：内存里已经预占，但重启后限频会失效。当天停轮换，
+ 		// 不拿「内存里记住的」次数去赌。
+ 		e.rotateHaltUntil = NextLocalMidnight(now)
+-		if serr := p.saveLocked(); serr != nil {
++		if serr := p.saveLockedNow(); serr != nil {
+ 			log.Printf("[pool] 轮换计数落盘失败且停轮标记也未写盘 uid=%s: %v / %v", uid, err, serr)
+ 		}
+ 		return false, "轮换计数落盘失败，今日停轮换"
+@@ -254,7 +256,7 @@ func (p *Pool) FinishCheckinRotation(uid string, now time.Time, bumpErr error) e
+ 		return nil
+ 	}
+ 	e.rotateHaltUntil = NextLocalMidnight(now)
+-	if err := p.saveLocked(); err != nil {
++	if err := p.saveLockedNow(); err != nil {
+ 		log.Printf("[pool] 设备轮换停轮标记落盘失败 uid=%s: %v", uid, err)
+ 		return err
+ 	}
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 6b20b78..fbb0774 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -270,6 +270,18 @@ type Limits struct {
+ 	QueueCap int
+ 	// QueueWait 单次排队等待上限。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
+ 	QueueWait time.Duration
++	// QueueLaneCap 单条模型车道的排队人数上限（0 = 不限，默认）。
++	//
++	// QueueCap 是**所有车道合计**的总闸；只靠它时，一个热门模型可以把全部排队位
++	// 吃光，冷模型即使有空闲名额也排不进来。这一档按「上游模型」给每条车道单独
++	// 限额：本模型等待者已达上限 → 新请求立刻 ErrQueueFull（429），不占排队位；
++	// 别的模型仍有空位。
++	//
++	// 与 QueueCap 是「与」关系：能进队 = 总人数 < QueueCap 且本车道 < QueueLaneCap。
++	// 热改调小**不驱逐**已排队的等待者，只是不再接纳这条车道的新等待者。
++	// 两种排队模式都生效：分道模式就是该模型那条车道；不分道模式按队列里同模型的
++	// 等待者计数（同一把总队列里给热门模型封顶，把空位留给冷模型）。
++	QueueLaneCap int
+ 	// ── 延迟归因（2026-12-07，方案 B 第一段）──────────────────────
+ 	// DeferredBlame 打开后，5xx/传输层与其余 4xx 不再"一试即罚"：失败先记进
+ 	// 请求内的 blame 账本，只有「同一出口同一模型换号后完整成功」才一次性结算；
+@@ -512,6 +524,16 @@ type Pool struct {
+ 	// 选号是每请求都推进的热路径，无节流会让每次 Pick 都写两个文件
+ 	// （实测 pipelineOn 22.6ms/op vs 2.6µs/op，且整段持锁）。
+ 	selPersistAt time.Time
++
++	// ── 异步落盘（pool.async_state_save，缺省关；见 async_save.go）────────
++	// asyncSaveOn 开关（持 p.mu 读写）。false = 完全旧行为：saveLocked 在锁内同步写。
++	asyncSaveOn bool
++	// aw 专职 writer（asyncSaveOn=true 时非 nil；持 p.mu 读写句柄，内部自锁）。
++	aw *asyncSaveWriter
++	// saveSeq 落盘快照的单调序号（持 p.mu 自增），用于丢弃迟到的旧快照。
++	saveSeq uint64
++	// writeHook 仅测试注入：非 nil 时替代真实落盘（慢盘/失败演练）。生产恒 nil。
++	writeHook func(path string, raw []byte) error
+ }
+ 
+ // selPersistEvery 选号三表的落盘间隔：稳态下最多每 2 秒写一次。
+@@ -636,6 +658,9 @@ func (p *Pool) ApplyLimits(l Limits) {
+ 	if l.QueueWait >= 0 {
+ 		cur.QueueWait = l.QueueWait
+ 	}
++	if l.QueueLaneCap >= 0 {
++		cur.QueueLaneCap = l.QueueLaneCap
++	}
+ 	p.lim = cur
+ 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
+ 	p.wakeLocked()
+@@ -739,14 +764,14 @@ func (p *Pool) SetManualWeight(uid string, w float64) bool {
+ 	if w <= 0 {
+ 		p.sel.manual.forget(uid)
+ 		// 人工权重是运维配置：立刻落盘，重启后不能回到「没配过」。
+-		p.saveLocked()
++		p.saveLockedNow()
+ 		return true
+ 	}
+ 	if w > manualWeightCap {
+ 		w = manualWeightCap
+ 	}
+ 	p.sel.manual.weight[uid] = w
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	return true
+ }
+ 
+@@ -877,6 +902,10 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
+ 	if removed && p.sidecarPresent && p.sidecarWritable {
+ 		if err := p.saveSidecarLocked(); err != nil {
+ 			log.Printf("[pool] 目录对齐后清理 sidecar 失败（幽灵条目可能残留）: %v", err)
++		} else if p.aw != nil {
++			// 这里是绕开 writer 直接写的：把新基线交给它，否则它会拿着旧基线
++			// 误判「内容没变」而跳过写入，磁盘上留着被它以为已更新的内容。
++			p.aw.setBaseline(p.sidecarLast, p.sidecarPresent)
+ 		}
+ 	}
+ 	// 增删号改变了可用容量 → 唤醒排队者。
+@@ -1237,12 +1266,19 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
+ 		p.mu.Unlock()
+ 		return AcquireResult{StickyDropped: dropped}, ErrCapacity
+ 	}
+-	// QueueCap 是**总人数**口径（所有车道合计），不按车道分别限额：它是保护
+-	// 进程内存/上游压力的总闸，不是公平性工具。
++	// QueueCap 是**总人数**口径（所有车道合计）：它是保护进程内存/上游压力的总闸，
++	// 不是公平性工具。公平性由可选的 QueueLaneCap 单独负责（缺省 0 = 不限）。
+ 	if p.waitersLocked() >= p.lim.QueueCap {
+ 		p.mu.Unlock()
+ 		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
+ 	}
++	// 单条模型车道上限（QueueLaneCap > 0 才生效）：本模型的等待者已满 → 立刻
++	// 队满，不占位也不排队，把空位留给冷门模型。只拦「新的等待者」——上限被热改
++	// 调小时，已经排队的请求继续按原顺序等号，不被驱逐。
++	if p.lim.QueueLaneCap > 0 && p.laneWaitersLocked(req.Model) >= p.lim.QueueLaneCap {
++		p.mu.Unlock()
++		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
++	}
+ 	// 入队：序号单调递增，队列本身按到达顺序排列。只有队首允许在唤醒后抢号，
+ 	// 这是「严格 FIFO」的落点——后来的等待者即使先被调度也拿不到名额。
+ 	p.waitSeq++
+@@ -1363,6 +1399,24 @@ func (p *Pool) waitersLocked() int {
+ 	return n
+ }
+ 
++// laneWaitersLocked 某条模型车道当前的等待者数（持锁）。QueueLaneCap 的判据。
++//
++// 两种模式同口径：分道时就是该模型那条 FIFO 的长度；不分道时数全局队列里
++// 同模型的等待者（waitModel 两条路径都在维护）。空模型名（无模型维度）也算
++// 一条独立车道，与选号/在途的键口径一致。
++func (p *Pool) laneWaitersLocked(model string) int {
++	if p.queuePerModel {
++		return len(p.waitQByModel[model])
++	}
++	n := 0
++	for _, m := range p.waitModel {
++		if m == model {
++			n++
++		}
++	}
++	return n
++}
++
+ // dequeueWaiterLocked 按序号精确摘除自己（持锁），返回是否真的摘掉了。
+ //
+ // 为什么要按序号找而不是 pop 队首：超时/取消的可能是队列中间的等待者，
+@@ -1933,7 +1987,7 @@ func (p *Pool) Pause(uid, reason string) bool {
+ 	if reason != "" {
+ 		e.reason = reason
+ 	}
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	return true
+ }
+ 
+@@ -1946,7 +2000,7 @@ func (p *Pool) Unpause(uid string) bool {
+ 		return false
+ 	}
+ 	e.paused = false
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	return true
+ }
+ 
+@@ -1958,7 +2012,7 @@ func (p *Pool) Disable(uid, reason string) {
+ 		e.disabled = true
+ 		e.reason = reason
+ 	}
+-	p.saveLocked()
++	p.saveLockedNow()
+ }
+ 
+ // sessionDeadThreshold 连续 session 失效（ErrSessionDead）达到该次数才永久禁用。
+@@ -2000,7 +2054,7 @@ func (p *Pool) ClearSessionDead(uid string) {
+ 		return
+ 	}
+ 	e.sessionDeadFails = 0
+-	p.saveLocked()
++	p.saveLockedNow()
+ }
+ 
+ // Enable 重新启用被禁用的账号：清禁用标记、连续失效计数与冷却，让它下一轮就能被选中。
+@@ -2022,7 +2076,7 @@ func (p *Pool) Enable(uid string) bool {
+ 	e.sessionDeadFails = 0
+ 	// 人工/自动解除 = 认定该号已恢复：阶梯档位一并清，否则下一次失败直接跳回高档位。
+ 	e.failLadders = nil
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	return true
+ }
+ 
+@@ -2041,7 +2095,7 @@ func (p *Pool) ClearCooldown(uid string) bool {
+ 	e.breakerStreak = 0
+ 	e.softStreak = 0
+ 	e.failLadders = nil
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	return true
+ }
+ 
+@@ -2064,7 +2118,7 @@ func (p *Pool) Remove(uid string) (*auth.Auth, bool) {
+ 	// 删号清表：三张选号表都按 uid 留了状态，不清理会让 uid 被复用时
+ 	// 继承陌生人的权重/份额窗（remaining 是 uid+model 复合键，按前缀清）。
+ 	p.sel.forget(uid)
+-	p.saveLocked()
++	p.saveLockedNow()
+ 	// 删号腾出了容量：唤醒排队者，否则他们要等到超时才走。
+ 	p.wakeLocked()
+ 	return e.a, true
+@@ -2100,7 +2154,7 @@ func (p *Pool) ClearCheckinCooldown(uid string) {
+ 		e.coolUntil = time.Time{}
+ 		e.coolReason = ""
+ 	}
+-	p.saveLocked()
++	p.saveLockedNow()
+ }
+ 
+ // CheckinCooling 报告账号是否处于签到域冷却中（自动签到轮次据此跳过）。
+@@ -2694,7 +2748,26 @@ func (p *Pool) loadSidecar() {
+ 
+ // saveLocked 把状态写盘，返回落盘错误（调用方多半忽略；设备轮换要靠它判断
+ // 「换了指纹但没写进 auth 文件」——那种情况下继续换只会让内存与磁盘越走越远）。
++//
++// 分派（pool.async_state_save）：
++//   - 关闭（缺省）：saveLockedSync —— 与改造前逐字节相同的同步路径。
++//   - 打开：锁内只取深拷贝快照，交给专职 writer 串行写盘；本函数立刻返回，
++//     不占池锁等磁盘。写入失败由 writer 记进 StateSaveErrorStatus()（overview 可见）。
++//
++// 调用方持 p.mu（全部 27 个调用点都是）。
+ func (p *Pool) saveLocked() error {
++	if p.stateFp == "" {
++		return nil
++	}
++	if !p.asyncSaveOn || p.aw == nil {
++		return p.saveLockedSync()
++	}
++	p.aw.enqueueAsync(p.buildSnapshotLocked())
++	return nil
++}
++
++// saveLockedSync 旧路径：持锁直接写 sidecar + state.json。
++func (p *Pool) saveLockedSync() error {
+ 	if p.stateFp == "" {
+ 		return nil
+ 	}
+@@ -2767,13 +2840,29 @@ func (p *Pool) saveLocked() error {
+ 		_ = os.MkdirAll(dir, 0o755)
+ 	}
+ 	// safefile.WriteKeep：上一代留成 .bak，临时文件 fsync 后才 rename（掉电不留全零文件）。
+-	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
++	if err := p.writeFile(p.stateFp, raw, false); err != nil {
+ 		log.Printf("[pool] 状态落盘失败（冷却/禁用标记可能在重启后丢失）: %v", err)
+ 		return err
+ 	}
+ 	return nil
+ }
+ 
++// saveLockedNow 关键状态（运维可见）专用：**即使异步开关打开**也必须「调用返回即已落盘」。
++//
++// 打开时把一个带 done 通道的快照交给 writer 并等它写完——写盘仍由 writer 串行
++// （不会与排队中的异步快照交错），只是本调用会在 p.mu 内等到落盘完成。
++// 这些操作本来就是低频人工动作，等 20ms 与旧行为一致。
++// 关闭时就是旧的同步写，逐字节相同。调用方持 p.mu。
++func (p *Pool) saveLockedNow() error {
++	if p.stateFp == "" {
++		return nil
++	}
++	if !p.asyncSaveOn || p.aw == nil {
++		return p.saveLockedSync()
++	}
++	return p.aw.enqueueSync(p.buildSnapshotLocked())
++}
++
+ // validStateFile 状态文件可用口径：能解析成「accounts 是对象」的 JSON 才算。
+ //
+ // 只认**结构骨架**，不认具体字段类型：未来版本若在 state.json 里新增了本二进制
+diff --git a/internal/pool/queue_lane_cap_test.go b/internal/pool/queue_lane_cap_test.go
+new file mode 100644
+index 0000000..ef7aa05
+--- /dev/null
++++ b/internal/pool/queue_lane_cap_test.go
+@@ -0,0 +1,219 @@
++package pool
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++// ── 单模型车道上限（pool.queue_lane_cap，缺省 0 = 不限）──────────────────
++//
++// queue_cap 是总人数口径，热门模型能把全部排队位吃光。QueueLaneCap > 0 时
++// 每条模型车道单独封顶：本车道满了 → 该模型的新请求立刻 ErrQueueFull，
++// 冷门模型仍有空位。它与 queue_cap 是「与」关系。
++
++type laneOut struct {
++	lease *Lease
++	err   error
++}
++
++// laneLimits 车道上限测试的完整 Limits。ApplyLimits 对并发闸是「>=0 即覆盖」
++// （0 = 关闭/不限），所以每次热改都必须传全，不能只传变化项。
++func laneLimits(queueCap, laneCap int) Limits {
++	return Limits{
++		ModelMaxInFlight: 1,
++		QueueCap:         queueCap,
++		QueueWait:        5 * time.Second,
++		QueueLaneCap:     laneCap,
++	}
++}
++
++// holdLane 占住 model 的一个账号×模型在途名额（造出「容量满」的起点）。
++func holdLane(t *testing.T, p *Pool, model string) *Lease {
++	t.Helper()
++	res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: model})
++	if err != nil {
++		t.Fatalf("占位 %s 失败: %v", model, err)
++	}
++	return res.Lease
++}
++
++// queueAsync 后台发一个排队请求。
++func queueAsync(p *Pool, model string) <-chan laneOut {
++	ch := make(chan laneOut, 1)
++	go func() {
++		res, err := p.AcquireLease(context.Background(), AcquireRequest{Model: model})
++		ch <- laneOut{res.Lease, err}
++	}()
++	return ch
++}
++
++// queueAt 起一个后台排队请求，并等到它在队人数达到 want 才返回——
++// 保证多次调用之间 seq 严格递增（否则 goroutine 抢跑会让测试等错队首）。
++func queueAt(t *testing.T, p *Pool, model string, want int) <-chan laneOut {
++	t.Helper()
++	ch := queueAsync(p, model)
++	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == want })
++	return ch
++}
++
++// awaitLease 等后台请求拿到租约（未拿到即判失败），返回租约供调用方归还。
++func awaitLease(t *testing.T, ch <-chan laneOut) *Lease {
++	t.Helper()
++	select {
++	case o := <-ch:
++		if o.err != nil {
++			t.Fatalf("等待者应拿到租约，got %v", o.err)
++		}
++		return o.lease
++	case <-time.After(3 * time.Second):
++		t.Fatal("等待者超时未拿到租约")
++		return nil
++	}
++}
++
++// releaseChain 按队列顺序逐个「放行 → 归还」，确认车道闸不会把队伍锁死。
++func releaseChain(t *testing.T, p *Pool, held *Lease, chs ...<-chan laneOut) {
++	t.Helper()
++	p.ReleaseLease(held)
++	for _, ch := range chs {
++		p.ReleaseLease(awaitLease(t, ch))
++	}
++	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 0 })
++}
++
++// TestQueueLaneCapFullRejectsSameModel —— 车道满后该模型的新请求立刻队满，
++// 但冷模型仍有空位可以排队。
++func TestQueueLaneCapFullRejectsSameModel(t *testing.T) {
++	p := queuePool(t)
++	p.ApplyLimits(laneLimits(4, 1))
++	held := holdLane(t, p, "m1")
++
++	hot := queueAt(t, p, "m1", 1)
++
++	// 热模型车道已满：立刻队满，不等待、不占位。
++	start := time.Now()
++	_, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"})
++	if !errors.Is(err, ErrQueueFull) {
++		t.Fatalf("车道满应回 ErrQueueFull，got %v", err)
++	}
++	if d := time.Since(start); d > 200*time.Millisecond {
++		t.Fatalf("车道满不该等待，耗时 %v", d)
++	}
++	if n := p.Waiters(); n != 1 {
++		t.Fatalf("被拒的请求不该占排队位，waiters=%d", n)
++	}
++
++	// 冷模型：有空位 → 允许排队（不是 429）。
++	cold := queueAt(t, p, "m2", 2)
++
++	releaseChain(t, p, held, hot, cold)
++}
++
++// TestQueueLaneCapZeroKeepsOldBehavior —— 缺省 0 = 不限：同一个模型可以排多个，
++// 行为等于加这档之前。
++func TestQueueLaneCapZeroKeepsOldBehavior(t *testing.T) {
++	p := queuePool(t)
++	p.ApplyLimits(laneLimits(4, 0))
++	held := holdLane(t, p, "m1")
++
++	a := queueAt(t, p, "m1", 1)
++	b := queueAt(t, p, "m1", 2)
++	if got := p.WaitersByModel()["m1"]; got != 2 {
++		t.Fatalf("车道计数应为 2，got %d", got)
++	}
++
++	releaseChain(t, p, held, a, b)
++}
++
++// TestQueueLaneCapStillBoundedByQueueCap —— 与关系：总闸仍是硬上限。
++func TestQueueLaneCapStillBoundedByQueueCap(t *testing.T) {
++	p := queuePool(t)
++	p.ApplyLimits(laneLimits(2, 1))
++	held := holdLane(t, p, "m1")
++
++	a := queueAt(t, p, "m1", 1)
++	b := queueAt(t, p, "m2", 2)
++
++	// 总人数已到 queue_cap：任何模型的新请求都队满（总闸优先）。
++	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m3"}); !errors.Is(err, ErrQueueFull) {
++		t.Fatalf("总闸满应回 ErrQueueFull，got %v", err)
++	}
++	if n := p.Waiters(); n != 2 {
++		t.Fatalf("总闸满时不该再进队，waiters=%d", n)
++	}
++
++	releaseChain(t, p, held, a, b)
++}
++
++// TestQueueLaneCapShrinkDoesNotEvict —— 热改调小不驱逐已排队的等待者，
++// 只是不再接纳这条车道的新等待者；显式 0 立刻恢复不限。
++func TestQueueLaneCapShrinkDoesNotEvict(t *testing.T) {
++	p := queuePool(t)
++	p.ApplyLimits(laneLimits(8, 0))
++	held := holdLane(t, p, "m1")
++
++	a := queueAt(t, p, "m1", 1)
++	b := queueAt(t, p, "m1", 2)
++
++	// 热改：车道上限设成 1，已排队的 2 个必须原地不动。
++	p.ApplyLimits(laneLimits(8, 1))
++	if n := p.Waiters(); n != 2 {
++		t.Fatalf("调小车道上限不该驱逐已排队者，waiters=%d", n)
++	}
++	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"}); !errors.Is(err, ErrQueueFull) {
++		t.Fatalf("调小后新请求应被车道上限拒绝，got %v", err)
++	}
++	// 冷模型不受影响。
++	c := queueAt(t, p, "m2", 3)
++
++	// 热关（0 = 不限）后立刻恢复接纳。
++	p.ApplyLimits(laneLimits(8, 0))
++	d := queueAt(t, p, "m1", 4)
++
++	releaseChain(t, p, held, a, b, c, d)
++}
++
++// TestQueueLaneCapPerModelMode —— 分道模式下就是该模型那条车道封顶，
++// 冷模型的空闲名额立刻放行（不受热模型车道满影响）。
++func TestQueueLaneCapPerModelMode(t *testing.T) {
++	p := queuePool(t)
++	p.SetQueuePerModel(true)
++	p.ApplyLimits(laneLimits(8, 1))
++	held := holdLane(t, p, "m1")
++
++	hot := queueAt(t, p, "m1", 1)
++
++	if _, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m1"}); !errors.Is(err, ErrQueueFull) {
++		t.Fatalf("分道模式车道满应回 ErrQueueFull，got %v", err)
++	}
++
++	// 冷模型有空闲名额：分道快路径直接拿到租约，既不排队也不 429。
++	cold, err := p.AcquireLease(context.Background(), AcquireRequest{Model: "m2"})
++	if err != nil {
++		t.Fatalf("冷模型应立刻拿到租约，got %v", err)
++	}
++	p.ReleaseLease(cold.Lease)
++	if n := p.Waiters(); n != 1 {
++		t.Fatalf("冷模型不该进队，waiters=%d", n)
++	}
++
++	p.ReleaseLease(held)
++	p.ReleaseLease(awaitLease(t, hot))
++	waitFor(t, 2*time.Second, func() bool { return p.Waiters() == 0 })
++}
++
++// TestApplyLimitsLaneCapExplicitZeroDisables —— 热改语义：>=0 即覆盖，
++// 显式 0 就是关掉（与 queue_cap 一致）。
++func TestApplyLimitsLaneCapExplicitZeroDisables(t *testing.T) {
++	p := queuePool(t)
++	p.ApplyLimits(laneLimits(2, 3))
++	if got := p.Limits().QueueLaneCap; got != 3 {
++		t.Fatalf("应写入 3，got %d", got)
++	}
++	p.ApplyLimits(laneLimits(2, 0))
++	if got := p.Limits().QueueLaneCap; got != 0 {
++		t.Fatalf("显式 0 应关闭车道上限，got %d", got)
++	}
++}
+diff --git a/internal/pool/state_sidecar.go b/internal/pool/state_sidecar.go
+index 9f7af18..0ae3752 100644
+--- a/internal/pool/state_sidecar.go
++++ b/internal/pool/state_sidecar.go
+@@ -488,7 +488,7 @@ func (p *Pool) saveSidecarLocked() error {
+ 	if p.sidecarLast != nil && bytes.Equal(raw, p.sidecarLast) {
+ 		return nil
+ 	}
+-	if err := writeStateSidecarRaw(p.sidecarFp, raw); err != nil {
++	if err := p.writeFile(p.sidecarFp, raw, true); err != nil {
+ 		return err
+ 	}
+ 	p.sidecarLast = raw

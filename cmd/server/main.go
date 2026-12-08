@@ -117,6 +117,14 @@ func applyUpstream(up *upstream.Client, c *Config) {
 	up.SetAgentHosts(cn, intl)
 }
 
+// applyCheckinToggles 把签到域的两个两态开关（方案 D）落到池上。
+// 抽成函数是为了让 cmd/server 的端到端测试与启动/热改共用**同一份**接线：
+// 若这里写错（例如硬编码 true），启动与热改两条路会一起错，测试也能当场发现。
+func applyCheckinToggles(p *pool.Pool, c *Config) {
+	p.SetCheckinDualCooldown(c.Pool.CheckinDualCooldown)
+	p.SetCheckinDeviceRotation(c.Pool.CheckinDeviceRotation)
+}
+
 // usagePathFor 由 state 文件路径推出用量台账路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不用多加一个配置项。
 func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
@@ -180,12 +188,11 @@ func main() {
 	p.ApplyLimits(limitsOf(cfg))
 	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
 	p.SetFailLadder(cfg.Pool.FailLadder)
-	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline)         // 方案 C 选号管线（缺省关）
-	p.SetQueuePerModel(cfg.Pool.QueuePerModel)                 // 有界排队按模型分道（缺省关）
-	p.SetCheckinDualCooldown(cfg.Pool.CheckinDualCooldown)     // 方案 D（缺省关）
-	p.SetCheckinDeviceRotation(cfg.Pool.CheckinDeviceRotation) // 方案 D（缺省关）
-	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)               // 异步落盘（缺省关）
-	p.SyncToDir(auths)                                         // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline) // 方案 C 选号管线（缺省关）
+	p.SetQueuePerModel(cfg.Pool.QueuePerModel)         // 有界排队按模型分道（缺省关）
+	applyCheckinToggles(p, cfg)                        // 方案 D（缺省关）
+	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)       // 异步落盘（缺省关）
+	p.SyncToDir(auths)                                 // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
 	defer p.Close()
 
@@ -355,8 +362,7 @@ func main() {
 			p.SetFailLadder(next.Pool.FailLadder)
 			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
 			p.SetQueuePerModel(next.Pool.QueuePerModel)
-			p.SetCheckinDualCooldown(next.Pool.CheckinDualCooldown)
-			p.SetCheckinDeviceRotation(next.Pool.CheckinDeviceRotation)
+			applyCheckinToggles(p, next)
 			p.SetAsyncStateSave(next.Pool.AsyncStateSave) // 异步落盘（两态；关闭时持锁排空队列）
 			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
