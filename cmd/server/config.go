@@ -32,6 +32,23 @@ import (
 type Config struct {
 	Listen    string `json:"listen"`     // ":7864"
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权（仅本机用）；单一来源就是这一项
+	// Billing 缓存命中回查。
+	//
+	// Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，真实命中只在
+	// /api/v1/commercial/get_session_usage 的 extra_info 里（实测多轮会话 97~99%）。
+	// 开启后每条成功请求会异步多问一次账单，把命中数补进用量台账；
+	// 响应早已发给客户端，不受影响。
+	//
+	// 零值 = 关闭。要开就写 {"enabled": true}（timeout 缺省 5 秒）。
+	Billing struct {
+		Enabled bool `json:"enabled"`
+		// TimeoutSeconds 单次回查的超时（秒）。0 = 缺省 5s。只用这一个值：
+		// http.Client.Timeout 与调用方 context 必须同源，否则短的那个先截断。
+		TimeoutSeconds int `json:"timeout_seconds"`
+		// MaxConcurrency 同时在跑的回查数上限（0 = 缺省 16）。满则跳过本次回查，
+		// 不排队、不影响响应（复审 P1#5：无上限 goroutine 会被慢上游拖爆）。
+		MaxConcurrency int `json:"max_concurrency"`
+	} `json:"billing"`
 	AuthDir   string `json:"auth_dir"`   // "./auths"
 	StateFile string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
