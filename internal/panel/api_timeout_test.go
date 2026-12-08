@@ -7,6 +7,22 @@ import (
 	"testing"
 )
 
+// apiJSSource 读独立传输层 api.js。改抽后 app.js 的 api() 只是薄封装（分级
+// 超时 + 401 竞态判断），真正的 fetch/AbortController/错误归一都在这里。node 驱动
+// 必须先 eval 它，才能像改抽前一样把 api() 当完整入口来断言。
+// IIFE 挂 globalThis.API（浏览器里就是 window.API），node -e 顶层同样可见。
+func apiJSSource(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("api.js")
+	if err != nil {
+		t.Fatalf("读 api.js 失败: %v", err)
+	}
+	if !strings.Contains(string(raw), "root.API =") {
+		t.Fatal("api.js 没有把 API 挂到全局（node 驱动与页面都靠它）")
+	}
+	return string(raw)
+}
+
 // apiFuncText 把 app.js 里的 async function api(...) 原样抠出来。
 // extractJSFunc 只认 "function name("，会把 async 前缀切掉（node 里就成了
 // 非 async 函数却含 await → SyntaxError），所以这里单独处理。
@@ -65,7 +81,7 @@ let accRaw = [];
 const storedKey = () => '';
 const openKey = () => {};
 const abortErr = () => new DOMException('aborted', 'AbortError');
-` + timeoutBlock(t, "40") + "\n" + prelude + "\n" + apiFuncText(t) + "\n" + body
+` + timeoutBlock(t, "40") + "\n" + apiJSSource(t) + "\n" + prelude + "\n" + apiFuncText(t) + "\n" + body
 	out, err := exec.Command(node, "-e", driver).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node 断言失败: %v\n%s", err, out)
@@ -160,6 +176,7 @@ let accRaw = [];
 const storedKey = () => '';
 const openKey = () => {};
 ` + block + `
+` + apiJSSource(t) + `
 ` + apiFuncText(t) + `
 // 快预算 40ms 由上面的 block 定义；长跑预算缩到 250ms，避免等两分钟。
 longRunBudgetMs = () => 250;

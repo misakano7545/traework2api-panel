@@ -107,53 +107,17 @@ function apiTimeoutFor(path) {
 function overviewShapeOk(d) {
   return !!d && typeof d === 'object' && Array.isArray(d.accounts);
 }
+// 传输层已抽到 api.js（window.API）。这里保留同名 api() 薄封装，只负责本页面
+// 特有的两件事：端点分级超时（依赖当前账号池大小）与 401 时「本次发出的密钥
+// 是否还是当前密钥」的弹窗竞态判断。拼头/AbortController/错误归一都在 api.js。
 async function api(path, opts = {}) {
-  const h = Object.assign({}, opts.headers || {});
   const sent = storedKey();               // 本次实际发出的密钥（快照）
-  if (sent) h['Authorization'] = 'Bearer ' + sent;
-  if (opts.body) h['Content-Type'] = 'application/json';
-  // 计时器覆盖「等响应头 + 读 body」全程：只包 fetch 的话，响应头到了但 body
-  // 停在半路仍会挂死，finally 里清掉计时器就再也无人中止。
-  // 预算按端点分级：长跑批量给足，快端点仍 15s（A1 的挂起自愈不受影响）。
-  const budget = apiTimeoutFor(path);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), budget);
-  const timeoutErr = () => new Error('请求超时（' + Math.max(1, Math.round(budget / 1000)) + ' 秒无响应）');
-  try {
-    let r;
-    try {
-      r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h, signal: ctrl.signal }));
-    } catch (e) {
-      // 只把「我们主动中止」翻成超时；真正的网络错误原样抛给调用方。
-      if (ctrl.signal.aborted) throw timeoutErr();
-      throw e;
-    }
-    if (r.status === 401) {
-      // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
-      if (sent === storedKey()) openKey();
-      throw new Error('密钥无效或未填写');
-    }
-    // 先看 Content-Type：反代/网关的错误页常是 200 + text/html，直接 r.json() 会抛，
-    // 而「吞掉解析错误返回 {}」等于把故障伪装成空数据（表格被清空、还标成新鲜）。
-    const ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '');
-    if (ct && !/json/i.test(ct)) {
-      throw new Error('响应不是 JSON（' + (ct.split(';')[0] || '未知类型') + '，HTTP ' + r.status + '）');
-    }
-    let d;
-    try {
-      d = await r.json();
-    } catch (e) {
-      // 这里只处理「解析失败」。中止（body 停住/超时）必须还原成超时错误，
-      // 绝不能被当成「空响应」——失败不许伪装成空数据。
-      if (ctrl.signal.aborted || (e && e.name === 'AbortError')) throw timeoutErr();
-      throw new Error('响应解析失败（' + ((e && e.message) || '非法 JSON') + '）');
-    }
-    if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
-    if (d === null || typeof d !== 'object') throw new Error('响应格式异常（不是对象）');
-    return d;
-  } finally {
-    clearTimeout(timer);
-  }
+  return API.request(path, Object.assign({}, opts, {
+    basePath: '/panel/api/',
+    timeoutMs: apiTimeoutFor(path),
+    token: sent,
+    onUnauthorized: () => { if (sent === storedKey()) openKey(); },
+  }));
 }
 function toast(msg, cls) {
   const el = document.createElement('div');
