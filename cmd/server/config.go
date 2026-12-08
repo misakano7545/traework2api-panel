@@ -199,7 +199,11 @@ type Config struct {
 		// 两个开关都**缺省 false**（配置缺席 = 沿用旧行为，显式 true 才生效），
 		// 都是热项：走 Set* 两态设置（不进 ApplyLimits，零值≠不改），不在 RestartFields。
 		// CheckinPendingWindow pending 窗口的时长串（如 "12h"/"1d"）。空 = 旧行为：
-		// pending 到本地次日 00:00；非空 = now + 该时长。热生效，见 SetCheckinPendingWindow。
+		// pending 到本地次日 00:00；非空 = now + 该时长。
+		// **前置条件**：必须同时开 checkin_dual_cooldown=true——pending 读写只在双冷却
+		// 路径上（scheduler.CheckinUID 的 `if gate.Dual`），不开 dual 时窗口会被忽略。
+		// 为免「配了等于没配」，normalize() 对「窗口有值 + dual 关」直接报错（fail-closed）。
+		// 热生效，见 SetCheckinPendingWindow。
 		CheckinPendingWindow  string `json:"checkin_pending_window"`
 		CheckinDualCooldown   bool   `json:"checkin_dual_cooldown"`
 		CheckinDeviceRotation bool   `json:"checkin_device_rotation"`
@@ -651,17 +655,16 @@ func (c *Config) normalize() error {
 		if derr != nil {
 			log.Printf("config: pool.checkin_pending_window=%q 非法（%v），回落缺省「本地次日 00:00」", v, derr)
 			c.CheckinPendingWindowDur = 0
+		} else if !c.Pool.CheckinDualCooldown {
+			// fail-closed（2026-12-08 端到端测试发现的真实缺陷）：调度器只在双冷却打开时
+			// 才读写 pending（scheduler.CheckinUID 的 `if gate.Dual` 是唯一写入点），
+			// 所以「配了窗口却没开 dual」= 配了完全没生效，面板还会返回保存成功。
+			// 这种静默失效比启动报错危险得多（同 egress 的立场），故直接拒绝启动/保存，
+			// 让写错的人当场看到。默认路径（窗口为空）不受影响，旧行为逐字节不变。
+			return fmt.Errorf("pool.checkin_pending_window=%q 需要同时开启 pool.checkin_dual_cooldown=true："+
+				"pending 窗口只在双冷却下生效（不开 dual 时窗口会被忽略，签到仍按旧行为每轮重新 claim）", v)
 		} else {
 			c.CheckinPendingWindowDur = d
-			// 真实缺陷（2026-12-08 补端到端测试时发现）：调度器只在双冷却打开时才读写
-			// pending（scheduler.CheckinUID 的 `if gate.Dual` 是唯一写入点），而
-			// pool.checkin_dual_cooldown 缺省 false。只配窗口 = 配了等于没配，
-			// 且旧行为下每轮还会重新 claim。不能静默：运维会以为窗口在起作用。
-			// 只提示不改行为——dual 仍缺省 false（回滚门槛是旧行为逐字节不变）。
-			if !c.Pool.CheckinDualCooldown {
-				log.Printf("config: pool.checkin_pending_window=%q 已配置，但 pool.checkin_dual_cooldown 未开——"+
-					"pending 窗口只在双冷却下生效，当前仍按旧行为每轮重新 claim。要让它生效请同时设 checkin_dual_cooldown=true", v)
-			}
 		}
 	}
 

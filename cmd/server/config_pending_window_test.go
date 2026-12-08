@@ -26,7 +26,11 @@ func TestCheckinPendingWindowParse(t *testing.T) {
 	}
 	for _, tc := range cases {
 		base := Default()
-		body := `{"pool":{"checkin_pending_window":"` + tc.raw + `"}}`
+		// 有效窗口值必须同时开 dual（新契约：窗口只在双冷却下生效，配了不开 = fail-closed）。
+		body := `{"pool":{"checkin_pending_window":"` + tc.raw + `","checkin_dual_cooldown":true}}`
+		if tc.raw == "" {
+			body = `{"pool":{"checkin_pending_window":""}}`
+		}
 		next, err := ParseBody(base, []byte(body))
 		if err != nil {
 			t.Fatalf("%q: %v", tc.raw, err)
@@ -61,7 +65,7 @@ func TestCheckinPendingWindowIsHot(t *testing.T) {
 	if err := base.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	next, err := ParseBody(base, []byte(`{"pool":{"checkin_pending_window":"12h"}}`))
+	next, err := ParseBody(base, []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

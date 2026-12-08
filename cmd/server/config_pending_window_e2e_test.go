@@ -192,32 +192,33 @@ func TestPendingWindowE2EInvalidFallsBackAndLogs(t *testing.T) {
 // 不变量（2026-12-08 补测发现的真实缺陷）：pending 窗口只在双冷却打开时被调度器读取
 // （scheduler.CheckinUID 的 `if gate.Dual` 分支才是唯一写 pending 的地方）。而
 // pool.checkin_dual_cooldown 缺省 false —— 只配 window、不配 dual 时，窗口**完全不生效**，
-// 且旧行为会「每轮重新 claim」。这种「配了等于没配」必须留痕，否则运维以为窗口在起作用。
-// 只钉日志不钉行为：默认行为一个字都不改（dual 仍缺省 false）。
-func TestPendingWindowE2EWarnsWhenDualCooldownOff(t *testing.T) {
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
-
-	if _, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h"}}`)); err != nil {
-		t.Fatalf("解析不该失败：%v", err)
+// 且旧行为会「每轮重新 claim」。配置契约静默失效比启动报错危险得多，故 fail-closed：
+// 解析阶段直接报错，写错的人当场看到，而不是以为窗口在工作。
+//
+// 两面：该拦的（window 有值 + dual 缺省）必须报错且错误信息点出前置开关；
+// 该放行的（window 有值 + dual=true、以及 window 空 + dual 缺省）必须照旧成功。
+func TestPendingWindowE2EFailsClosedWithoutDualCooldown(t *testing.T) {
+	_, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h"}}`))
+	if err == nil {
+		t.Fatal("只配窗口不配 dual 必须 fail-closed 报错（否则窗口静默失效）")
 	}
-	out := buf.String()
-	if !strings.Contains(out, "checkin_pending_window") {
-		t.Fatalf("只配窗口不配 dual 时应留痕（日志里没有 checkin_pending_window）：%q", out)
-	}
-	if !strings.Contains(out, "checkin_dual_cooldown") {
-		t.Fatalf("提示必须点出真正的前置开关：%q", out)
+	msg := err.Error()
+	if !strings.Contains(msg, "checkin_pending_window") || !strings.Contains(msg, "checkin_dual_cooldown") {
+		t.Fatalf("错误信息必须同时点出这两个键，实得 %q", msg)
 	}
 
-	// 两面：两个都配上时不该再报这条提示（否则正常配置天天刷日志）。
-	buf.Reset()
-	if _, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`)); err != nil {
-		t.Fatalf("解析不该失败：%v", err)
+	// 放行面 1：两个都配上 → 成功，且窗口真的接上了。
+	next, err := ParseBody(Default(), []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`))
+	if err != nil {
+		t.Fatalf("dual 已开时不该报错：%v", err)
 	}
-	if strings.Contains(buf.String(), "checkin_pending_window") {
-		t.Fatalf("dual 已开时不该再提示：%q", buf.String())
+	if next.CheckinPendingWindowDur != 12*time.Hour {
+		t.Fatalf("窗口应解析为 12h，实得 %v", next.CheckinPendingWindowDur)
+	}
+
+	// 放行面 2：默认配置（窗口空、dual 缺省）→ 旧行为逐字节不变。
+	if _, err := ParseBody(Default(), []byte(`{"pool":{}}`)); err != nil {
+		t.Fatalf("默认组合（都不配）必须照旧成功：%v", err)
 	}
 }
 
