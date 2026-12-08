@@ -34,6 +34,10 @@ const (
 	// trayStatsRefreshInterval 后台统计快照刷新间隔。3s 是「点开菜单基本是新的」
 	// 与「台账聚合别太频繁」的折中；菜单本身永远读快照，不触发任何计算。
 	trayStatsRefreshInterval = 3 * time.Second
+
+	// trayShutdownBudget 关停时等托盘相关 goroutine 归队的预算。
+	// 与「图标清理」共用同一个上限：进程退出不该为了附加功能无限期挂住。
+	trayShutdownBudget = 2 * time.Second
 	// trayStatsLoading 快照尚未生成时的菜单占位。不能留空（菜单像缺功能），
 	// 更不能为了填它去同步算一次（那正是 P1-3 要修的卡顿源）。
 	trayStatsLoading = "统计加载中…"
@@ -78,12 +82,14 @@ type desktopStatsFunc func() desktopStats
 // 写侧只有刷新 goroutine（整份 struct 一次 Store），读侧是菜单回调（Load），
 // 所以 atomic.Pointer 足够；menu 路径不碰 pool/usage 的任何锁与 IO。
 type desktopStatsSnapshot struct {
-	source desktopStatsFunc // 刷新源；正常路径只由 run/refresh 调用
-	ptr    atomic.Pointer[desktopStats]
+	source  desktopStatsFunc // 刷新源；正常路径只由 run/refresh 调用
+	ptr     atomic.Pointer[desktopStats]
+	done    chan struct{} // run 退出时关闭；关停路径据此**等待**刷新 goroutine 真正停下
+	runOnce sync.Once
 }
 
 func newDesktopStatsSnapshot(source desktopStatsFunc) *desktopStatsSnapshot {
-	return &desktopStatsSnapshot{source: source}
+	return &desktopStatsSnapshot{source: source, done: make(chan struct{})}
 }
 
 // load 只读快照。没有快照（首轮还没算完 / 一直 panic）时返回 false，
@@ -112,23 +118,47 @@ func (s *desktopStatsSnapshot) refresh() {
 }
 
 // run 立即刷新一次，然后按 interval 轮询，直到 ctx 取消。
+//
+// 退出时关闭 s.done：只 cancel 不等待是不够的——refresh 里可能要等 pool/usage
+// 的锁，取消信号插不进去，调用方以为「托盘停了」其实还有一个 goroutine 在跑。
+// waitDone 让关停路径把「取消 + 等它真的返回」放进同一个有界预算。
 func (s *desktopStatsSnapshot) run(ctx context.Context, interval time.Duration) {
 	if s == nil {
 		return
 	}
-	if interval <= 0 {
-		interval = trayStatsRefreshInterval
-	}
-	s.refresh()
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			s.refresh()
+	s.runOnce.Do(func() {
+		defer close(s.done)
+		if interval <= 0 {
+			interval = trayStatsRefreshInterval
 		}
+		s.refresh()
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.refresh()
+			}
+		}
+	})
+}
+
+// waitDone 有界等待刷新 goroutine 退出。刷新正卡在锁上时不会无限等：
+// 超时就返回 false，交给调用方按「清理未确认完成」处理（托盘图标 2s 兜底同源）。
+func (s *desktopStatsSnapshot) waitDone(timeout time.Duration) bool {
+	if s == nil {
+		return true
+	}
+	if timeout <= 0 {
+		timeout = trayShutdownBudget
+	}
+	select {
+	case <-s.done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 

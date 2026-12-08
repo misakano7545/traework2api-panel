@@ -271,3 +271,40 @@ func TestHumanCount(t *testing.T) {
 		}
 	}
 }
+
+// waitDone 的两面：run 正常退出时**必须**立刻返回 true；refresh 卡死时
+// **必须**在预算内返回 false（不能无限期等，否则进程退出被附加功能拖住）。
+func TestSnapshotWaitDoneReturnsAfterCancel(t *testing.T) {
+	s := newDesktopStatsSnapshot(func() desktopStats { return desktopStats{CreditsLine: "x"} })
+	ctx, cancel := context.WithCancel(context.Background())
+	go s.run(ctx, 10*time.Millisecond)
+	time.Sleep(30 * time.Millisecond) // 让 run 至少跑一轮
+	cancel()
+	if !s.waitDone(2 * time.Second) {
+		t.Fatal("取消后 waitDone 应为 true：run 已经在 ctx.Done 分支返回")
+	}
+}
+
+func TestSnapshotWaitDoneTimesOutWhenStuck(t *testing.T) {
+	release := make(chan struct{})
+	s := newDesktopStatsSnapshot(func() desktopStats {
+		<-release // 永久卡住，模拟 refresh 卡在 pool/usage 的锁上
+		return desktopStats{}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go s.run(ctx, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // 确保 refresh 已进入阻塞
+
+	cancel() // 取消**不能**救出卡在锁上的 refresh
+	start := time.Now()
+	ok := s.waitDone(120 * time.Millisecond)
+	elapsed := time.Since(start)
+	if ok {
+		t.Fatal("refresh 卡死时 waitDone 应返回 false，而不是假装已退出")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("waitDone 超时失控：等了 %v，应≈120ms", elapsed)
+	}
+	close(release) // 放行，避免 goroutine 泄漏到其它用例
+	_ = s.waitDone(2 * time.Second)
+}
