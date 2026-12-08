@@ -155,8 +155,15 @@ func main() {
 	cfgPath := flag.String("config", "config.json", "path to config json")
 	flag.Parse()
 
+	// 必须在创建任何窗口之前声明 DPI 感知，否则原生托盘菜单在高分屏上会被系统
+	// 按位图放大、字体发虚。非 Windows 平台是空实现（见 desktop_other.go）。
+	prepareDesktopUI()
+
 	logs := panel.NewRing(400)
-	log.SetOutput(io.MultiWriter(os.Stderr, logs))
+	// 走 desktopLogTargets 而不是裸 io.MultiWriter：Windows 双击启动时控制台会被
+	// 脱离（见 prepareDesktopUI），stderr 句柄随之失效，裸 MultiWriter 会在第一个
+	// writer 报错时连日志环一起断掉。
+	log.SetOutput(io.MultiWriter(desktopLogTargets(logs)...))
 
 	// 首次运行自动落一份推荐配置（后面改配置就有文件可编辑/可版本化）。
 	if *cfgPath != "" {
@@ -420,11 +427,32 @@ func main() {
 	if strings.HasPrefix(host, ":") {
 		host = "127.0.0.1" + host
 	}
-	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	panelURL := "http://" + host + "/panel/"
+	log.Printf("traework2api listening on %s (api_key=%v) panel %s", cfg.Listen, cfg.APIKey != "", panelURL)
+
+	// 系统托盘（仅 Windows，其它平台是空实现）。放在独立 goroutine：
+	// 托盘内部任何一步失败/panic 只写日志并返回，HTTP 服务不受影响。
+	// WaitGroup 让退出路径能**有界等待**托盘清理（NIM_DELETE/DestroyWindow/
+	// UnregisterClass）跑完——否则通知区会残留图标。
+	var trayWG sync.WaitGroup
+	trayWG.Add(1)
+	go func() {
+		defer trayWG.Done()
+		startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), appVersion)
+	}()
+
+	serveErr := srv.ListenAndServe()
+	// 无论是信号关停还是监听失败，都先确保 ctx 已取消（幂等），再给托盘最多 2s
+	// 收尾；托盘卡死不能拖住整个进程退出。
+	stop()
+	if !waitDesktopShutdown(&trayWG, 2*time.Second) {
+		log.Printf("WARN: 托盘退出超时（2s），继续退出")
+	}
+
+	if serveErr != nil && serveErr != http.ErrServerClosed {
 		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
 		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
-		log.Printf("http: %v", err)
+		log.Printf("http: %v", serveErr)
 		if cerr := p.Close(); cerr != nil {
 			log.Printf("[pool] 退出前关池失败: %v", cerr)
 		}
