@@ -27,6 +27,14 @@ type failLadder struct {
 	Count    int       `json:"count,omitempty"`
 	Streak   int       `json:"streak,omitempty"`
 	LastFail time.Time `json:"last_fail,omitempty"`
+	// Until/Reason 这一族**自己**最近一次出池施加的冷却。
+	//
+	// 为什么不复用 entry.until/reason：账号级冷却只保留「最长的那个」，后来者会被
+	// setCooldownLocked 的 max 语义吞掉。诊断要回答「这一族什么时候恢复、当时为什么
+	// 出池」，必须按族各记一份；否则 breaker 的 2h 冷却被 degrade 的 5m 覆盖后就再也
+	// 看不到了。两个字段只增不改（omitempty），旧 sidecar 读进来为零值，下次出池补齐。
+	Until  time.Time `json:"until,omitempty"`
+	Reason string    `json:"reason,omitempty"`
 }
 
 // 阶梯键。模型软限流按账号×模型独立，键为 soft:<model>。
@@ -105,13 +113,16 @@ func (p *Pool) ladderApplyLocked(e *entry, key string, threshold int, base, max 
 		return
 	}
 	l := e.failLadders[key]
+	until := now.Add(d)
 	// 文案：只有 breaker 带档位（旧实现就是 "breaker xN"，面板按它认熔断原因）；
 	// degrade/soft 沿用各自原有文案，避免面板按原因串筛的地方突然失配。
+	text := reason
 	if key == ladderBreaker {
-		e.setCooldownLocked(now.Add(d), fmt.Sprintf("breaker x%d", l.Streak))
-	} else {
-		e.setCooldownLocked(now.Add(d), reason)
+		text = fmt.Sprintf("breaker x%d", l.Streak)
 	}
+	// 按族记冷却：账号级 until 取 max，短冷却会被长冷却盖住；诊断要按族看恢复点。
+	l.Until, l.Reason = until, text
+	e.setCooldownLocked(until, text)
 }
 
 // ladderApplyModelLocked 模型维度软限流：按账号×模型独立阶梯，冷却只写该模型。
@@ -125,7 +136,9 @@ func (p *Pool) ladderApplyModelLocked(e *entry, model, reason string) {
 	if e.modelCool == nil {
 		e.modelCool = make(map[string]time.Time, 4)
 	}
-	e.modelCool[model] = now.Add(d)
+	until := now.Add(d)
+	l.Until, l.Reason = until, reason
+	e.modelCool[model] = until
 }
 
 // ladderClear 清掉一族阶梯（成功即证明该族故障期结束）。返回是否真的有东西可清，

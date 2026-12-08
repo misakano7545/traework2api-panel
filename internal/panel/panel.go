@@ -124,6 +124,10 @@ func New(cfg Config) *Panel {
 	// 运维单号动作与批量导入（见 ops.go）。导入端点收「回调链接」或「凭证 JSON」裸文本。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.withAuth(p.accountRefreshToken))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/json", p.withAuth(p.accountCredential))
+	// 账号诊断（方案 B 第三段，2026-12-08，只读）：三族退避阶梯 + 模型级冷却 +
+	// 选号表摘要 + 签到三闸。刻意**不**进 overview——档位/到期时间只在「何时恢复、
+	// 要不要手动处理」时才有用，铺在首屏每行上只是噪声。
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/diagnostics", p.withAuth(p.accountDiagnostics))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.accountImport))
 	p.mux.HandleFunc("GET /panel/api/checkin_status", p.withAuth(p.checkinStatus))
 	// 设备凭证（DeviceProof，2026-12-07）：本机扫描 / 绑定 / 本地 dry-run。
