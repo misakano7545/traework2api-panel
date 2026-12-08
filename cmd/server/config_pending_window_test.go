@@ -75,3 +75,47 @@ func TestCheckinPendingWindowIsHot(t *testing.T) {
 		}
 	}
 }
+
+// P1（2026-12-08 复审发现的真实缺陷）：把窗口从 "12h" 清空后再保存，Dur 必须回到 0。
+//
+// Dur 是 `json:"-"` 的派生字段，ParseBody 以「上一份已生效的配置」为 base 做 Clone，
+// 会把它原样带过来。只清原始串而不复位，面板显示的是空（旧行为）、调度器却仍按
+// 12h 跑——热更新静默失效，且没有任何报错。
+func TestCheckinPendingWindowClearResetsDur(t *testing.T) {
+	base := Default()
+	if err := base.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	on, err := ParseBody(base, []byte(`{"pool":{"checkin_pending_window":"12h","checkin_dual_cooldown":true}}`))
+	if err != nil {
+		t.Fatalf("先配 12h 应成功：%v", err)
+	}
+	if on.CheckinPendingWindowDur != 12*time.Hour {
+		t.Fatalf("前置条件：12h 应解析成 %v，实得 %v", 12*time.Hour, on.CheckinPendingWindowDur)
+	}
+
+	off, err := ParseBody(on, []byte(`{"pool":{"checkin_pending_window":""}}`))
+	if err != nil {
+		t.Fatalf("清空窗口应成功（清空不要求 dual）：%v", err)
+	}
+	if off.CheckinPendingWindowDur != 0 {
+		t.Fatalf("清空后 Dur 必须复位为 0（旧行为），实得 %v（Clone 残留？）", off.CheckinPendingWindowDur)
+	}
+	if off.Pool.CheckinPendingWindow != "" {
+		t.Fatalf("原始串应保持清空，实得 %q", off.Pool.CheckinPendingWindow)
+	}
+}
+
+// 空配置默认路径：Dur==0 且不报错（「清空复位」不能把默认路径变成需要 dual 才放行）。
+func TestCheckinPendingWindowDefaultPathIsZero(t *testing.T) {
+	if d := Default(); d.CheckinPendingWindowDur != 0 {
+		t.Fatalf("Default() 的 Dur 应为 0，实得 %v", d.CheckinPendingWindowDur)
+	}
+	next, err := ParseBody(Default(), []byte(`{"pool":{}}`))
+	if err != nil {
+		t.Fatalf("默认空配置必须照旧成功：%v", err)
+	}
+	if next.CheckinPendingWindowDur != 0 {
+		t.Fatalf("默认空配置 Dur 应为 0，实得 %v", next.CheckinPendingWindowDur)
+	}
+}

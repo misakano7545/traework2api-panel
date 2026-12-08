@@ -194,7 +194,12 @@ func main() {
 	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)       // 异步落盘（缺省关）
 	p.SyncToDir(auths)                                 // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
-	defer p.Close()
+	// Close 在终态写失败时会返回错误（旧实现恒 nil），进程退出前必须留痕。
+	defer func() {
+		if err := p.Close(); err != nil {
+			log.Printf("[pool] 退出前关池失败: %v", err)
+		}
+	}()
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)

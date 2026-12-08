@@ -27,6 +27,7 @@ package pool
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -437,7 +438,7 @@ func (p *Pool) writeFile(path string, raw []byte, keep bool) error {
 // 开关 / 生命周期 / 对外状态
 // ---------------------------------------------------------------------------
 
-// SetAsyncStateSave 开关异步落盘（pool.async_state_save，缺省 false）。
+// SetAsyncStateSave 开关异步落盘（公开签名保持不变：错误只落日志）。
 //
 // 与 DeferredBlame/FailLadder/QueuePerModel 同口径：bool 两态，不进 ApplyLimits
 // （零值 ≠ 不改）；调用点只有启动装配与面板保存。
@@ -451,10 +452,19 @@ func (p *Pool) writeFile(path string, raw []byte, keep bool) error {
 // 「最后一次成功写之后的变更」不会因为写失败而随开关关闭一起丢。
 // writer 自己不取 p.mu，所以持锁 drain 不会死锁。
 func (p *Pool) SetAsyncStateSave(on bool) {
+	if err := p.setAsyncStateSave(on); err != nil {
+		log.Printf("[pool] 异步落盘开关切换失败: %v", err)
+	}
+}
+
+// setAsyncStateSave 是开关的真正实现。返回值只在**关闭**路径可能非空：
+// 终态写（或排空时最后一次写）失败。Close 用它把错误交给进程退出路径；
+// SetAsyncStateSave 保持旧行为（错误已在上面与下面各记一条日志）。
+func (p *Pool) setAsyncStateSave(on bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.asyncSaveOn.Load() == on {
-		return
+		return nil
 	}
 	if on {
 		p.asyncSaveOn.Store(true)
@@ -472,15 +482,18 @@ func (p *Pool) SetAsyncStateSave(on bool) {
 			}
 		}
 		log.Printf("[pool] 异步落盘已开启（锁内只取快照，写盘由专职 goroutine 串行；state=%s）", p.stateFp)
-		return
+		return nil
 	}
 	// 关闭：先终态写 + 排空，再放开写路径。顺序反了就会让旧快照覆盖新状态。
+	var closeErr error
 	if w := p.loadWriter(); w != nil {
 		// 终态写：把「最后一次成功写之后的变更」补上（失败由 writer 记进健康度，
 		// 这里再打一条日志，因为接下来要切回同步路径，面板可能不再看这个字段）。
 		if p.stateFp != "" {
 			if err := w.enqueueSync(p.buildSnapshotLocked()); err != nil {
 				log.Printf("[pool] 关闭异步落盘时的终态写失败（状态可能停在旧值）: %v", err)
+				// 带状态文件名：调用方（Close → 进程退出）只有这一条错误可依。
+				closeErr = fmt.Errorf("异步落盘关闭时终态写失败（%s）: %w", p.stateFp, err)
 			}
 		}
 		w.flushAndStop()
@@ -492,6 +505,9 @@ func (p *Pool) SetAsyncStateSave(on bool) {
 		// 记下最后一次错误（同步路径没有健康度字段，至少让日志说清楚）。
 		if st := w.status(); st.Error != "" {
 			log.Printf("[pool] 异步落盘关闭前最后一次写失败: %s (%s)", st.Error, st.ErrorAt.Format(time.RFC3339))
+			if closeErr == nil {
+				closeErr = fmt.Errorf("异步落盘关闭前最后一次写失败（%s）: %s", p.stateFp, st.Error)
+			}
 		}
 	}
 	p.awMu.Lock()
@@ -499,13 +515,16 @@ func (p *Pool) SetAsyncStateSave(on bool) {
 	p.awMu.Unlock()
 	p.asyncSaveOn.Store(false)
 	log.Printf("[pool] 异步落盘已关闭（回到同步写路径，产出与旧行为逐字节一致）")
+	return closeErr
 }
 
 // Close 停掉异步 writer 并排空队列。进程退出前调用（main 里 srv.Shutdown 之后）。
 // 幂等；异步开关没开过时是空操作。之后池仍可继续同步落盘（开关已回到同步语义）。
+//
+// 返回值 = 关闭路径的写盘错误（终态写/排空时最后一次写失败）。旧实现调用
+// SetAsyncStateSave(false) 后**恒返回 nil**，进程退出时磁盘停在失败前也没人知道。
 func (p *Pool) Close() error {
-	p.SetAsyncStateSave(false)
-	return nil
+	return p.setAsyncStateSave(false)
 }
 
 // StateSaveErrorStatus 异步落盘的健康摘要（面板 overview 的 state_save_error）。
