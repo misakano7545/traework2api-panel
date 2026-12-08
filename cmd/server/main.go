@@ -80,6 +80,7 @@ func limitsOf(c *Config) pool.Limits {
 		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
 		QueueCap:          c.Pool.QueueCap,
+		QueueLaneCap:      c.Pool.QueueLaneCap,
 		QueueWait:         c.QueueWaitDur,
 		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
 		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false

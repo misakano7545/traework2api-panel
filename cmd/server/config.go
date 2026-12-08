@@ -164,6 +164,16 @@ type Config struct {
 		QueueCap int `json:"queue_cap"`
 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
 		QueueWait string `json:"queue_wait"`
+		// QueueLaneCap 单条模型车道的排队人数上限（**缺省 0 = 不限**，行为同旧版）。
+		//
+		// queue_cap 是总人数口径；不设这一档时，一个热门模型可以把全部排队位吃光，
+		// 冷模型即使有空闲名额也排不进来。> 0 时每条模型车道最多容纳这么多等待者：
+		// 该模型的新请求一旦遇到本车道已满就立刻 429（不占位），别的模型仍有空位。
+		//
+		// 与 queue_cap 是「与」关系（两个条件都满足才能进队）。热生效（走
+		// ApplyLimits）；调小不驱逐已排队的等待者，只是不再接纳这条车道的新等待者。
+		// 两种排队模式都生效（分道时是该模型车道；不分道时按队列里同模型人数计数）。
+		QueueLaneCap int `json:"queue_lane_cap"`
 		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
 		//
 		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
@@ -635,6 +645,9 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.QueueCap < 0 {
 		return fmt.Errorf("pool.queue_cap must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.QueueLaneCap < 0 {
+		return fmt.Errorf("pool.queue_lane_cap must be >= 0 (0 = unlimited)")
 	}
 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
 		d, err := time.ParseDuration(c.Pool.QueueWait)

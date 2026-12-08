@@ -6,7 +6,9 @@
 > `pool.queue_wait` / `pool.queue_per_model`）」小节：默认**全局单队列严格 FIFO**，
 > 队列非空时新请求一律排队（可能牺牲空闲模型的容量）；`queue_per_model=true` 时
 > 改为**每模型一条车道**（各自 FIFO，消除 head-of-line blocking，容量闸不放松）。
-> `queue_cap` 的触发条件始终是「队列人数」而不是全池在途数。
+> `queue_cap` 的触发条件始终是「队列人数」而不是全池在途数。可选的
+> `queue_lane_cap`（缺省 0 = 不限）给单条模型车道单独封顶：只拦**新的**等待者，
+> 热改调小不驱逐已排队者，与 `queue_cap` 是「与」关系。
 
 版本号是上海时间，形如 `v2026.9.26.711`：
 

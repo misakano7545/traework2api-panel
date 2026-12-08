@@ -270,6 +270,18 @@ type Limits struct {
 	QueueCap int
 	// QueueWait 单次排队等待上限。<= 0 且 QueueCap > 0 时用 defaultQueueWait。
 	QueueWait time.Duration
+	// QueueLaneCap 单条模型车道的排队人数上限（0 = 不限，默认）。
+	//
+	// QueueCap 是**所有车道合计**的总闸；只靠它时，一个热门模型可以把全部排队位
+	// 吃光，冷模型即使有空闲名额也排不进来。这一档按「上游模型」给每条车道单独
+	// 限额：本模型等待者已达上限 → 新请求立刻 ErrQueueFull（429），不占排队位；
+	// 别的模型仍有空位。
+	//
+	// 与 QueueCap 是「与」关系：能进队 = 总人数 < QueueCap 且本车道 < QueueLaneCap。
+	// 热改调小**不驱逐**已排队的等待者，只是不再接纳这条车道的新等待者。
+	// 两种排队模式都生效：分道模式就是该模型那条车道；不分道模式按队列里同模型的
+	// 等待者计数（同一把总队列里给热门模型封顶，把空位留给冷模型）。
+	QueueLaneCap int
 	// ── 延迟归因（2026-12-07，方案 B 第一段）──────────────────────
 	// DeferredBlame 打开后，5xx/传输层与其余 4xx 不再"一试即罚"：失败先记进
 	// 请求内的 blame 账本，只有「同一出口同一模型换号后完整成功」才一次性结算；
@@ -645,6 +657,9 @@ func (p *Pool) ApplyLimits(l Limits) {
 	}
 	if l.QueueWait >= 0 {
 		cur.QueueWait = l.QueueWait
+	}
+	if l.QueueLaneCap >= 0 {
+		cur.QueueLaneCap = l.QueueLaneCap
 	}
 	p.lim = cur
 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
@@ -1251,9 +1266,16 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrCapacity
 	}
-	// QueueCap 是**总人数**口径（所有车道合计），不按车道分别限额：它是保护
-	// 进程内存/上游压力的总闸，不是公平性工具。
+	// QueueCap 是**总人数**口径（所有车道合计）：它是保护进程内存/上游压力的总闸，
+	// 不是公平性工具。公平性由可选的 QueueLaneCap 单独负责（缺省 0 = 不限）。
 	if p.waitersLocked() >= p.lim.QueueCap {
+		p.mu.Unlock()
+		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
+	}
+	// 单条模型车道上限（QueueLaneCap > 0 才生效）：本模型的等待者已满 → 立刻
+	// 队满，不占位也不排队，把空位留给冷门模型。只拦「新的等待者」——上限被热改
+	// 调小时，已经排队的请求继续按原顺序等号，不被驱逐。
+	if p.lim.QueueLaneCap > 0 && p.laneWaitersLocked(req.Model) >= p.lim.QueueLaneCap {
 		p.mu.Unlock()
 		return AcquireResult{StickyDropped: dropped}, ErrQueueFull
 	}
@@ -1373,6 +1395,24 @@ func (p *Pool) waitersLocked() int {
 	n := 0
 	for _, q := range p.waitQByModel {
 		n += len(q)
+	}
+	return n
+}
+
+// laneWaitersLocked 某条模型车道当前的等待者数（持锁）。QueueLaneCap 的判据。
+//
+// 两种模式同口径：分道时就是该模型那条 FIFO 的长度；不分道时数全局队列里
+// 同模型的等待者（waitModel 两条路径都在维护）。空模型名（无模型维度）也算
+// 一条独立车道，与选号/在途的键口径一致。
+func (p *Pool) laneWaitersLocked(model string) int {
+	if p.queuePerModel {
+		return len(p.waitQByModel[model])
+	}
+	n := 0
+	for _, m := range p.waitModel {
+		if m == model {
+			n++
+		}
 	}
 	return n
 }

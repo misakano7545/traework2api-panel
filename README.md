@@ -185,6 +185,7 @@ go build -o tw2api ./cmd/server
   "global_max_in_flight": 8,
   "model_max_in_flight": 2,
   "queue_cap": 16,
+  "queue_lane_cap": 4,
   "queue_wait": "3s"
 }
 ```
@@ -194,6 +195,7 @@ go build -o tw2api ./cmd/server
 | `pool.global_max_in_flight` | 全池在途上限（0 = 不限） |
 | `pool.model_max_in_flight` | 单账号 × 单模型在途上限（0 = 不限） |
 | `pool.queue_cap` | 队列人数上限（0 = 不排队，默认） |
+| `pool.queue_lane_cap` | 单条模型车道的排队人数上限（0 = 不限，默认） |
 | `pool.queue_wait` | 单次排队最长等待（空/`0s` 且开了排队 → 默认 `10s`） |
 | `pool.queue_per_model` | 排队按模型分道（false = 单队列，默认） |
 
@@ -217,6 +219,13 @@ go build -o tw2api ./cmd/server
    精确摘除，不会误删别人的排队位、也不会把别人的名额算到自己头上。
 5. 容量闸全关（`global_max_in_flight` / `model_max_in_flight` / `queue_cap`
    都是 0）时，容量满沿用旧语义回 `503`，不走排队。
+6. **`queue_lane_cap` 是可选的单模型车道上限**（缺省 0 = 不限，与加这档之前
+   完全一致）：`queue_cap` 只限总人数，一个热门模型能把全部排队位吃光。
+   设成大于 0 后，每条模型车道最多容纳这么多等待者；该模型的新请求遇到本车道
+   已满就立刻回 `429`（`ErrQueueFull`，不占排队位），冷门模型仍有空位。
+   两种队列模式都生效：`queue_per_model=false` 时按全局队列里同模型的人数计数，
+   `true` 时就是那条车道；与 `queue_cap` 是「与」关系。热改调小**不驱逐**已经
+   排队的等待者，只是不再接纳这条车道的新等待者（显式改回 0 立刻恢复不限）。
 
 ## 发版
 
