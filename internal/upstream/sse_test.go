@@ -25,6 +25,14 @@ func TestSOLOStreamErrorKind(t *testing.T) {
 		// 必须排在 quota/exceeded 那条之前，否则会给好号上软冷却。
 		{4026, "We're sorry, your context length has exceeded the maximum limit.", ErrNone},
 		{4026, "", ErrNone},
+		// 4054 = 模型请求失败，请稍后重试（实测文案）。此前无判据：HTTP 级落到 ErrClient
+		// → 降权，流内落到「认不出的业务码」→ ErrServer，两条路都罚过头。它是瞬态。
+		{4054, "", ErrSoftRate},
+		{4054, "模型请求失败，请稍后重试", ErrSoftRate},
+		{0, "模型请求失败，请稍后重试", ErrSoftRate},
+		// 反例：不能因为加了 4054 就把 4026（上下文超长）或 4008 误判。
+		{4026, "模型请求失败", ErrNone},
+		{4008, "", ErrSoftRate},
 		{4000, "quota exceeded", ErrSoftRate},
 		{0, "rate limited", ErrSoftRate},
 		{401, "", ErrSessionDead},

@@ -39,3 +39,6 @@ reference_workbuddy2api/
 
 # 逆向抓包工件（含真实 token / 设备号，绝不入库）
 .reverse/
+
+# 临时审查用 diff 产物（codex 只读沙箱读取用）
+_review/

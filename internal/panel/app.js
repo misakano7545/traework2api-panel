@@ -67,20 +67,57 @@ document.addEventListener('click', e => {
 addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
+// 请求超时：没有它，一个永不 settle 的 fetch 会让 ovBusy/usBusy 永远为真，
+// 轮询彻底停摆，而且因为没抛错，A2 的过期横幅也不会出现——页面静默冻结。
+// 15s > 轮询间隔(5s)，但小于「运维以为卡死」的阈值；超时按错误抛出，
+// 由 loadOverview/loadUsage 的 catch 走 markStale，横幅能覆盖「挂起」而不是只覆盖 HTTP 5xx。
+const API_TIMEOUT_MS = 15000;
+
+// ── 超时分级（长跑批量端点）──────────────────────────────────────
+// checkin / balance / keepalive / rotate-device-all / checkin_status 在服务端都是
+// **同步串行循环**（签到每号 3s gap + 0~3s jitter，18 个号就是 51~102s；
+// checkin_status 也是 for range Pool.List() 逐号打上游）。统一 15s 会让面板在
+// 服务端仍在正常干活时报「失败」：用户再点一次还会被 checkinRunLock 挡回，
+// 看起来像「点了没反应」。所以这几条按池大小估预算，其余端点（含全部轮询 GET）
+// 保持 15s——A1 的挂起自愈不受影响。
+const LONG_RUN_PATHS = ['checkin', 'balance', 'keepalive', 'accounts/rotate-device-all', 'checkin_status'];
+const LONG_RUN_PER_ACCOUNT_MS = 6000;   // 每号上限：3s gap + 3s jitter
+const LONG_RUN_BASE_MS = 30000;         // 网络/上游慢响应的余量
+// 下限必须 ≥ 典型池（18 号）按公式算出的预算：30s + 18×6s = 138s。
+// 若下限低于它，首屏 accRaw 还没加载（<1s）时点签到会落到下限，18 号池就可能
+// 在 120s 被误判超时——正是这次反复修的「假失败」。180s 留 42s 余量。
+const LONG_RUN_MIN_MS = 180000;
+const LONG_RUN_MAX_MS = 30 * 60000;
+
+// longRunBudgetMs 按账号数估长跑预算；账号数未知（还没拉到 overview）按 0 算，
+// 落到 MIN，宁可多等也不要假失败。
+function longRunBudgetMs(n) {
+  const per = Math.max(0, Number(n) || 0) * LONG_RUN_PER_ACCOUNT_MS;
+  return Math.min(LONG_RUN_MAX_MS, Math.max(LONG_RUN_MIN_MS, LONG_RUN_BASE_MS + per));
+}
+
+// apiTimeoutFor 单点决定本次请求的超时。快端点恒为 API_TIMEOUT_MS。
+function apiTimeoutFor(path) {
+  const p = String(path || '').split('?')[0];
+  return LONG_RUN_PATHS.indexOf(p) >= 0 ? longRunBudgetMs(accRaw.length) : API_TIMEOUT_MS;
+}
+// 响应形状闸（独立于 api() 的传输层修法）：后端/代理给出 200 但内容不是
+// 我们认识的形状时，调用方必须按失败处理，不能把「读不到」当成「就是空的」。
+// 单独成函数是为了能被 node 单测直接钉住，以后换传输层也不会失守。
+function overviewShapeOk(d) {
+  return !!d && typeof d === 'object' && Array.isArray(d.accounts);
+}
+// 传输层已抽到 api.js（window.API）。这里保留同名 api() 薄封装，只负责本页面
+// 特有的两件事：端点分级超时（依赖当前账号池大小）与 401 时「本次发出的密钥
+// 是否还是当前密钥」的弹窗竞态判断。拼头/AbortController/错误归一都在 api.js。
 async function api(path, opts = {}) {
-  const h = Object.assign({}, opts.headers || {});
   const sent = storedKey();               // 本次实际发出的密钥（快照）
-  if (sent) h['Authorization'] = 'Bearer ' + sent;
-  if (opts.body) h['Content-Type'] = 'application/json';
-  const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
-  if (r.status === 401) {
-    // 后台轮询发出时还没密钥，这次 401 回来时密钥已填好——不能把弹窗再盖上去。
-    if (sent === storedKey()) openKey();
-    throw new Error('密钥无效或未填写');
-  }
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-  return d;
+  return API.request(path, Object.assign({}, opts, {
+    basePath: '/panel/api/',
+    timeoutMs: apiTimeoutFor(path),
+    token: sent,
+    onUnauthorized: () => { if (sent === storedKey()) openKey(); },
+  }));
 }
 function toast(msg, cls) {
   const el = document.createElement('div');
@@ -256,30 +293,308 @@ function ago(t) {
 // uid → 今日是否已签。只在用户点「签到状态」后填充（按需拉取，不吃额度）；未拉取时行上无标记。
 let checkinState = {};
 
+// 账号表排序（2026-12-04 增加）：默认保持服务端顺序（状态优先，异常号浮上来）。
+// 「按剩余额度」用于回答「先把哪个号烧完」——泪痣那种快过期的号就该排最前。
+// 单位不同不混排：美元号（国际 Free）的 used/limit 与国内积分不可换算，
+// 排序时按「剩余占比」参与，缺失额度的一律排到最后（宁可让人看见"没数据"）。
+let accSortMode = 'default';
+
+function creditRatio(a) {
+  if (isUSD(a)) {
+    const lim = Number(a.limit_usd || 0);
+    if (!(lim > 0)) return -1;
+    return Math.max(0, 1 - Number(a.used_usd || 0) / lim);
+  }
+  const total = Number(a.credits_total || 0);
+  if (!(total > 0)) return -1;
+  return Math.max(0, Number(a.credits || 0) / total);
+}
+
+function sortAccounts(list) {
+  const arr = list.slice();
+  switch (accSortMode) {
+    case 'credit-desc':
+      // 剩余占比高的在前；同占比时剩余绝对值大的在前（更耐烧）。
+      arr.sort((x, y) => creditRatio(y) - creditRatio(x) || Number(y.credits || 0) - Number(x.credits || 0));
+      break;
+    case 'credit-asc':
+      arr.sort((x, y) => creditRatio(x) - creditRatio(y) || Number(x.credits || 0) - Number(y.credits || 0));
+      break;
+    case 'expire-asc':
+      // 0/缺失（永不过期或无数据）一律沉底，别让它冒充"今天到期"。
+      arr.sort((x, y) => {
+        const ex = Number(x.expire || 0), ey = Number(y.expire || 0);
+        if (!ex && !ey) return 0;
+        if (!ex) return 1;
+        if (!ey) return -1;
+        return ex - ey;
+      });
+      break;
+    case 'expire-desc':
+      arr.sort((x, y) => Number(y.expire || 0) - Number(x.expire || 0));
+      break;
+  }
+  return arr;
+}
+
 // 账号资料（备注名 / 分组）是面板本地数据，不进凭证；分组筛选也只影响这张表，
 // 不参与选号——网关继续按健康度/额度挑号。
 let accGroupFilter = '';
 let accGroups = [];
 // 最近一次 overview 的账号列表：资料弹窗按 uid 从这里取现值（不额外打接口）。
 let accCache = [];
+// alertBar 的快捷筛选（'' | checkin | disabled | cooling）：与分组筛选是 AND 关系。
+// 点同一 chip 再点一次取消，筛选状态不占 URL、刷新即清。
+let accQuickFilter = '';
+// 最近一次成功 overview 的原始账号列表：切快捷筛选时本地重绘，不再打一次接口。
+let accRaw = [];
+// 最近一次 overview 响应：alertBar 点击后本地点亮/重算，不重新拉接口。
+let lastOverview = null;
 
-// filterAccounts 只做分组筛选，不重排：列表顺序仍由服务端给（状态优先）。
+// filterAccounts 只做筛选，不重排：列表顺序仍由服务端给（状态优先）。
 function filterAccounts(list) {
-  if (!accGroupFilter) return list;
+  let out = list;
+  if (accQuickFilter === 'checkin') out = out.filter(a => !a.disabled &&
+    (a.checkin_cooling || untilMs(a.pending_checkin) || untilMs(a.checkin_pending_until) ||
+      untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until)));
+  else if (accQuickFilter === 'disabled') out = out.filter(a => a.disabled);
+  else if (accQuickFilter === 'cooling') out = out.filter(a => !a.disabled && a.cooling);
+  if (!accGroupFilter) return out;
   const keep = accGroupFilter === '__ungrouped__'
     ? a => !a.group
     : a => a.group === accGroupFilter;
-  return list.filter(keep);
+  return out.filter(keep);
 }
 
+// untilMs 返回「距离目标时刻还有多少毫秒」；空/过期一律 0。
+// 注意返回的是**剩余量**而不是绝对时间戳：调用方拿它直接除 60000 就是分钟数。
+function untilMs(t) {
+  if (!t) return 0;
+  const ms = new Date(t).getTime() - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
+// untilText 把剩余时间写成「3h12m / 47m / 2m」。只用于确实存在的未来时刻；
+// 字段缺失/已到点返回空串（调用方据此不显示，绝不造假）。
+function untilText(t) {
+  const ms = untilMs(t);
+  if (!ms) return '';
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins < 60) return mins + 'm';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h + 'h' + (m ? String(m).padStart(2, '0') + 'm' : '');
+}
+
+// ── 账号诊断（方案 B 第三段）──────────────────────────────────────────
+// 只在点「诊断」时拉一次 GET accounts/<uid>/diagnostics。三族阶梯不铺在首屏：
+// 档位/到期时间只在判断「何时恢复、要不要手动处理」时才有用，常驻列就是噪声。
+//
+// 倒计时一律用**服务端**的 now 作基准（d.now），避免客户端时钟快/慢把
+// 「还剩 3 分钟」显示成「已到期」，反过来也会把已恢复的说成还在冷却。
+function diagLeft(until, nowMs) {
+  if (!until) return '';
+  const ms = new Date(until).getTime() - nowMs;
+  if (!(ms > 0)) return '已到期';
+  const mins = Math.ceil(ms / 60000);
+  if (mins < 60) return mins + 'm';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h + 'h' + (m ? String(m).padStart(2, '0') + 'm' : '');
+}
+
+// go 的 time.Time 零值会序列化成 "0001-01-01T00:00:00Z"（omitempty 对结构体无效），
+// 直接 new Date() 会得到「已到期」——事实上是「这一族没有冷却」。必须单独判零值，
+// 否则空数据页会满屏「已到期」，把「没有冷却」误报成「冷却刚结束」。
+function diagSet(t) {
+  if (!t) return false;
+  const y = new Date(t).getFullYear();
+  return y > 1;
+}
+
+// 族名 → 展示文案。顺序固定，先讲账号级熔断（最影响可用性），再降权、再模型软限流。
+const DIAG_FAMILY = {
+  breaker: '熔断（5xx/传输层）',
+  degrade: '降权（4xx 业务失败）',
+  soft: '模型软限流（429/404）',
+};
+
+function diagLadderRow(l, nowMs) {
+  const left = diagLeft(l.until, nowMs);
+  const who = l.model ? '<span class="tag mute">' + esc(l.model) + '</span> ' : '';
+  // 档位 0 = 还在攒失败没出池；档位 ≥1 = 已出池 n 次，冷却按 base×2^(n-1)。
+  const tier = l.tier > 0 ? '<span class="tag warn">档位 ' + l.tier + '</span> ' : '';
+  const cnt = l.count ? '<span class="xs" style="color:var(--ink-3)">失败 ' + l.count + '</span> ' : '';
+  const st = diagSet(l.until)
+    ? (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag bad">剩 ' + left + '</span>')
+    : '<span class="tag mute">无冷却</span>';
+  const why = l.reason ? '<div class="hint">' + esc(l.reason) + '</div>' : '';
+  return '<div style="padding:5px 0;border-bottom:1px solid var(--line-soft)">' + who + tier + cnt + st + why + '</div>';
+}
+
+function renderDiagnostics(d) {
+  const nowMs = d.now ? new Date(d.now).getTime() : Date.now();
+  const ladders = Array.isArray(d.fail_ladders) ? d.fail_ladders : [];
+  const out = [];
+
+  // ① 账号级冷却 + 三族阶梯。
+  // 账号级 e.until 不一定来自阶梯表：fail_ladder 关闭时的旧退避、CooldownPlan（1005
+  // 权益不足 12h）、以及 NoteSuccess 后残留的 until 都只写它。只渲染阶梯表会把
+  // 「正在冷却」显示成「无冷却」，所以先单独铺一行账号级。
+  const ac = d.account_cool || {};
+  const acSet = diagSet(ac.until);
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin-bottom:6px">退避阶梯</div>');
+  if (acSet) {
+    const left = diagLeft(ac.until, nowMs);
+    // cooling 由服务端算：until 在过去的残留条目显示「已到期」，不能说成还在冷却。
+    out.push('<div style="padding:5px 0;border-bottom:1px solid var(--line-soft)">' +
+      '<span class="tag" title="账号级冷却：Pick 直接挡住，与哪一族触发无关">账号级</span> ' +
+      (ac.cooling
+        ? '<span class="tag bad">剩 ' + left + '</span>'
+        : '<span class="tag ok">已到期</span>') +
+      (ac.reason ? ' <span class="hint">' + esc(ac.reason) + '</span>' : '') +
+      '</div>');
+  }
+  if (!ladders.length) {
+    // 明确写「无冷却」而不是留空：空白会被误读成「接口没返回」。
+    // 只有账号级也没有残留 until 时才叫「无冷却」。
+    if (!acSet) out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
+  } else {
+    const groups = {};
+    for (const l of ladders) (groups[l.family] = groups[l.family] || []).push(l);
+    for (const fam of Object.keys(DIAG_FAMILY)) {
+      const items = groups[fam];
+      if (!items || !items.length) continue;
+      out.push('<div style="margin:8px 0 2px;font-size:12.5px;font-weight:600">' + esc(DIAG_FAMILY[fam]) + '</div>');
+      out.push(items.map(l => diagLadderRow(l, nowMs)).join(''));
+    }
+    // 后端以后加了新族：原样列出，不吞掉（诊断页宁可多一行也别看不见）。
+    for (const fam of Object.keys(groups)) {
+      if (DIAG_FAMILY[fam]) continue;
+      out.push('<div style="margin:8px 0 2px;font-size:12.5px;font-weight:600">' + esc(fam) + '</div>');
+      out.push(groups[fam].map(l => diagLadderRow(l, nowMs)).join(''));
+    }
+  }
+
+  // ② 模型级冷却（Status.model_cool_until 同源）。
+  const mc = d.model_cool && typeof d.model_cool === 'object' ? d.model_cool : {};
+  const mcKeys = Object.keys(mc);
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">模型级冷却</div>');
+  if (!mcKeys.length) {
+    out.push('<div class="state" style="color:var(--ink-3)">无冷却</div>');
+  } else {
+    out.push(mcKeys.map(m => {
+      const left = diagLeft(mc[m], nowMs);
+      return '<div style="padding:4px 0"><span class="tag mute">' + esc(m) + '</span> ' +
+        (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag bad">剩 ' + left + '</span>') + '</div>';
+    }).join(''));
+  }
+
+  // ③ 选号摘要：管线关闭时四字段恒 0，必须说清楚「没开」而不是「权重是 0」。
+  const sel = d.selection || {};
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">选号管线</div>');
+  if (!sel.pipeline_on) {
+    out.push('<div class="state" style="color:var(--ink-3)">管线未开启（人工权重不参与选号）</div>');
+  } else {
+    const ema = Number(sel.ema || 0);
+    const under = Number(sel.under_service || 0);
+    out.push('<div class="state" style="flex-wrap:wrap">' +
+      '<span class="tag">人工权重 ' + (sel.manual_weight || 0) + '</span>' +
+      '<span class="tag mute">60s 份额 ' + (sel.window_count || 0) + ' 次</span>' +
+      '<span class="tag mute">平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—') + '</span>' +
+      '<span class="tag mute">欠服务度 ' + (ema > 0 ? under.toFixed(3) : '—') + '</span>' +
+      '</div>');
+  }
+
+  // ④ 签到三闸：claim/status/pending 各自独立，卡在哪一段要能一眼看出。
+  const ck = d.checkin || {};
+  out.push('<div class="lb" style="font-size:12.5px;color:var(--ink-2);margin:14px 0 6px">签到闸</div>');
+  const legs = [['claim', '领取'], ['status', '复核'], ['pending', '待翻转']];
+  const legRows = legs.map(([k, name]) => {
+    const g = ck[k] || {};
+    const left = diagLeft(g.until, nowMs);
+    const st = diagSet(g.until)
+      ? (left === '已到期' ? '<span class="tag ok">已到期</span>' : '<span class="tag warn">剩 ' + left + '</span>')
+      : '<span class="tag mute">无</span>';
+    const why = g.reason ? ' <span class="hint">' + esc(g.reason) + '</span>' : '';
+    return '<div style="padding:3px 0">' + esc(name) + ' ' + st + why + '</div>';
+  }).join('');
+  // 三闸都没设时不重复列三行「无」：一句话说清，行只在有闸时展开。
+  out.push(ck.cooling ? legRows : '<div class="state" style="color:var(--ink-3)">三闸均无冷却</div>');
+
+  return out.join('');
+}
+
+// 诊断弹窗请求序号：菜单里连点两个账号时，两个 GET 并发在飞。没有序号时
+// 「先发的后到」会把后点的账号内容覆盖成前一个（diagWho 也一起错），用户看到的
+// 是 A 的标题配 B 的数据或反之。每次 open/close 都推进序号，响应回来只认自己那一版。
+let diagSeq = 0;
+
+// closeDiag 收起诊断弹窗，并让所有在飞的诊断响应作废（序号推进）：
+// 否则点开→立刻关掉→响应回来仍会写进隐藏弹窗，下次打开先闪一下上一账号的数据。
+function closeDiag() {
+  const veil = $('diagVeil');
+  if (!veil) return;
+  veil.dataset.seq = String(++diagSeq);
+  veil.classList.remove('on');
+}
+
+async function openDiag(uid) {
+  const veil = $('diagVeil');
+  if (!veil) return;
+  const body = $('diagBody');
+  const seq = ++diagSeq;
+  // 序号写到弹窗上：关闭动作（closeDiag）只需推进这个值即可让在飞的响应作废，
+  // 不必去追踪每一个 pending promise。
+  veil.dataset.seq = String(seq);
+  veil.dataset.uid = uid;
+  $('diagWho').textContent = uid;
+  body.innerHTML = '<div class="state">读取中…</div>';
+  veil.classList.add('on');
+  try {
+    const d = await api('accounts/' + encodeURIComponent(uid) + '/diagnostics');
+    // 期间又点开了别的账号（或关掉了弹窗）：这份响应已过期，**整段丢弃**——
+    // 包括 diagWho，否则标题会显示旧账号、正文是新账号，比不刷新更难排查。
+    if (veil.dataset.seq !== String(seq)) return;
+    // 形状闸：200 但拿不到 uid 说明不是我们认识的响应（代理/旧后端），按失败报。
+    if (!d || !d.uid) throw new Error('诊断响应形状不对');
+    $('diagWho').textContent = uid + ' · ' + new Date(d.now || Date.now()).toLocaleTimeString();
+    body.innerHTML = renderDiagnostics(d);
+  } catch (e) {
+    // 过期响应连错误也不写：它描述的不是当前这个账号。
+    if (veil.dataset.seq !== String(seq)) return;
+    // 失败态必须与「空数据」视觉上分开：错误色 + 明确文案。
+    body.innerHTML = '<div class="state err">诊断读取失败：' + esc(e.message) + '</div>';
+  }
+}
+
+// 选号管线是否开启（overview.pipeline_enabled）：关闭时人工权重配了也不参与选号，
+// 所以整块控件都不渲染，避免「配了却没生效」的误解。
+let pipelineOn = false;
+
+// 正在编辑的权重输入框（方案 C 的人工权重）。
+//
+// 为什么需要：账号表每 5s 由轮询整体重渲染 tbody，输入框会被移除——浏览器在移除
+// 聚焦元素时会派发 change，于是「想输 30、刚敲了 3」会在 5s 后被当成 weight=3
+// 静默落库，而且焦点一起丢。这里把「用户正在编辑」这件事显式记下来：
+//   - 有编辑中的输入时，本轮 overview 只更新数据、不重渲染这张表（输入框与焦点保留）；
+//   - 轮询/重建引起的 change 一律不提交（只有用户自己 blur/Enter 才算数）。
+let wgtEditing = null;   // { uid: string }；非 nil = 本轮轮询跳过 tbody 重绘
+
+// wgtIsEditing 当前是否有权重输入正在被编辑（轮询据此跳过重渲染）。
+function wgtIsEditing() { return !!wgtEditing; }
+
 function renderAccounts(raw) {
+  // 用户正在编辑人工权重：**本轮不重建 tbody**。重建会把输入框从 DOM 里摘掉——
+  // 浏览器对「被移除的聚焦控件」会补发 change，半截值（想输 30 时的 3）就会被当成
+  // 最终值提交，焦点也一起丢。轮询 5s 一次，所以这不是小概率。
+  // 跳过渲染只影响这一张表；顶部统计/到期卡仍按最新数据更新，下一轮（失焦后）再对齐。
+  if (wgtIsEditing()) return;
   const list = filterAccounts(raw);
   const tb = $('accBody');
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 Trae 账号</div></td></tr>';
     return;
   }
-  tb.innerHTML = list.map(a => {
+  tb.innerHTML = sortAccounts(list).map(a => {
     const cls = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
     const st = [];
     if (a.disabled) st.push(tag('bad', '已禁用'));
@@ -288,8 +603,20 @@ function renderAccounts(raw) {
     else st.push(tag('ok', '可用'));
     if (a.paused && !a.disabled) st.push(tag('mute', '签到照常'));
     // 签到域冷却与网关冷却分开显示：签到接口拥塞不影响对话选号，反之亦然。
+    // 双冷却（2026-12-07）后有三个精确到点的字段：overview 有哪个就显示哪个的
+    // 倒计时（剩余 3h12m）；没有字段的旧后端只保留原 tag，不编造时间。
+    const claimLeft = untilText(a.checkin_claim_until);
+    const statusLeft = untilText(a.checkin_status_until);
+    const pendingLeft = untilText(a.checkin_pending_until) || untilText(a.pending_checkin);
     if (!a.disabled && a.checkin_cooling) {
-      st.push(tag('warn', '签到冷却', a.checkin_reason || '签到失败，已暂停自动签到'));
+      st.push(tag('warn', '签到冷却' + (claimLeft ? ' · 剩余 ' + claimLeft : ''),
+        a.checkin_reason || '签到失败，已暂停自动签到'));
+    }
+    if (!a.disabled && pendingLeft) {
+      st.push(tag('warn', '待复核 · 剩余 ' + pendingLeft, '签到已回执，等 status 复核翻转'));
+    }
+    if (!a.disabled && statusLeft) {
+      st.push(tag('mute', '复核冷却 · 剩余 ' + statusLeft, 'status 域冷却，claim 不受影响'));
     }
     // 今日签到状态：只读查询过一次才显示（按需拉取，不点就没标记，也没额外上游请求）。
     const cs = checkinState[String(a.uid)];
@@ -307,6 +634,10 @@ function renderAccounts(raw) {
       // 凭证预览：只回 token 前缀与长度，用来确认「盘上这份是谁、什么时候过期」。
       '<button class="xs" data-a="cred" data-u="' + esc(a.uid) +
         '" title="看盘上这份凭证（脱敏）">凭证</button>',
+      // 诊断：三族退避阶梯/模型冷却/签到三闸只在点开时拉一次（纯读 GET）。
+      // 刻意不做常驻列——档位与到期时间只有「要不要手动处理」时才有用。
+      '<button class="xs" data-a="diag" data-u="' + esc(a.uid) +
+        '" title="按需查看退避阶梯、模型冷却、签到三闸（只读）">诊断</button>',
       // 换指纹 = 手动解 9074（设备维度风控）。设备号直接挂 tooltip：排障时要看得见当前值。
       '<button class="xs" data-a="rotate-device" data-u="' + esc(a.uid) +
         '" title="换一套签到/积分用的设备指纹；当前 ' + esc(a.device_id || '—') +
@@ -316,6 +647,21 @@ function renderAccounts(raw) {
     if (!a.disabled) acts.push('<button class="xs danger" data-a="disable" data-u="' + esc(a.uid) + '">禁用</button>');
     if (!a.paused) acts.push('<button class="xs" data-a="pause" data-u="' + esc(a.uid) + '" title="不上对话流量；签到/保活/领权益照常">暂停选号</button>');
     if (a.paused) acts.push('<button class="xs" data-a="unpause" data-u="' + esc(a.uid) + '">恢复选号</button>');
+    // 人工权重（方案 C 的 manual 表）：只在管线开启时出现——关闭时写了不生效。
+    // 输入框里是「已生效」的值（服务端回读，超上限已被夹到 100），旁边顺带摊开
+    // 60s 份额窗与欠服务度，方便判断该不该动手。
+    if (pipelineOn && !a.disabled) {
+      // 欠服务度 = (窗口计数+1)/EMA，数学上恒 >0：0 只代表「还没观测到 EMA」，
+      // 不是「最该优先」。EMA<=0 时显示 —，别把无数据说成最优。
+      const ema = Number(a.ema || 0);
+      const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
+      const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
+        + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
+        + ' · 平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—')
+        + ' · 欠服务度 ' + (under != null ? under.toFixed(3) + '（越小越优先）' : '—（未观测）');
+      acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
+        + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
+    }
     acts.push('<button class="xs danger" data-a="remove" data-u="' + esc(a.uid) + '">移除</button>');
     return '<tr class="' + cls + '"><td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.remark || a.nickname || a.uid) +
@@ -399,10 +745,266 @@ function applyExpToggle() {
   btn.textContent = (expOpen ? '收起其余 ' : '其余 ') + n + ' 个账号' + (expOpen ? '' : '，展开');
 }
 
+// ── 轮询并发保护（A1）────────────────────────────────────────────
+// 5s 轮询与手动刷新会并发：慢响应晚到如果直接写 DOM，会把新数据覆盖成旧状态。
+// seq 单调递增，响应回来只认「当前最后一次请求」；quiet（轮询）在途时直接跳过，
+// 避免慢接口排队堆积。non-quiet（点刷新/动作后）照常发起，由 seq 保证最新者胜。
+let ovSeq = 0, ovBusy = false, usSeq = 0, usBusy = false;
+
+// 数据新鲜度（A2）：quiet 失败时没有任何提示，用户会把几分钟前的数字当实时。
+// 顶部 banner 常驻到下一次成功，不用 toast（3.6s 就没了）。
+const freshAt = { overview: 0, usage: 0 };
+const staleSrc = {};
+function fmtClock(ts) {
+  return new Date(ts).toTimeString().slice(0, 8);
+}
+function syncStaleBanner() {
+  const b = $('staleBanner');
+  if (!b) return;
+  const srcs = Object.keys(staleSrc);
+  if (!srcs.length) {
+    b.hidden = true;
+    b.textContent = '';
+    b.removeAttribute('title');
+    return;
+  }
+  let last = 0;
+  for (const s of srcs) last = Math.max(last, freshAt[s] || 0);
+  b.hidden = false;
+  b.textContent = '⚠ 数据已过期（最后成功 ' + (last ? fmtClock(last) : '—') + '）';
+  b.title = srcs.map(s => (s === 'overview' ? '账号池' : '用量') + '：' + staleSrc[s].msg).join('\n');
+}
+function markFresh(src) {
+  freshAt[src] = Date.now();
+  delete staleSrc[src];
+  syncStaleBanner();
+}
+function markStale(src, err) {
+  staleSrc[src] = { msg: err ? String(err.message || err) : '' };
+  syncStaleBanner();
+}
+
+// ── 需处理事项（alertBar，任务 B）────────────────────────────────
+// 只回答「我现在要不要动手」：全部正常时整条隐藏（不占空白）。
+// 顺序**严格按任务书**：无可用账号 > 签到待处理 > 已禁用 > 冷却中 > 排队 > 出口目录过期。
+// 每条 chip 都可点击：账号类跳到账号表并套快捷筛选；排队/出口展开各自明细。
+function alertChip(cls, text, act, title) {
+  return '<span class="alert-chip ' + cls + '"' +
+    (act ? ' data-act="' + act + '"' : '') +
+    (title ? ' title="' + esc(title) + '"' : '') + '>' +
+    '<i class="dot"></i>' + esc(text) + '</span>';
+}
+
+function renderAlertBar(d) {
+  const bar = $('alertBar');
+  if (!bar) return;
+  const list = d.accounts || [];
+  const total = Number(d.total || 0);
+  const healthy = Number(d.healthy || 0);
+  const chips = [];
+
+  if (total > 0 && healthy === 0) {
+    chips.push(alertChip('bad', '无可用账号', 'all-disabled', '全部账号都在冷却或已禁用，网关已无法接单'));
+  }
+  // 签到待处理：签到冷却中（未禁用）、claim 已回执等复核，或任一冷却窗未到点。
+  const checkinPending = list.filter(a => !a.disabled &&
+    (a.checkin_cooling || untilMs(a.pending_checkin) || untilMs(a.checkin_pending_until) ||
+      untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until))).length;
+  if (checkinPending > 0) chips.push(alertChip('warn', checkinPending + ' 个号签到待处理', 'filter-checkin', '签到冷却或等待复核翻转；不影响对话选号'));
+  const disabled = list.filter(a => a.disabled).length;
+  if (disabled > 0) chips.push(alertChip('bad', disabled + ' 个号已禁用', 'filter-disabled', '这些号完全下线：不接对话、不签到、不保活'));
+  const cooling = list.filter(a => !a.disabled && a.cooling).length;
+  if (cooling > 0) chips.push(alertChip('mute', cooling + ' 个号冷却中', 'filter-cooling', '临时熔断，等窗口结束自动恢复'));
+  const pr = d.pressure || null;
+  if (pr && Number(pr.queue_len || 0) > 0) {
+    const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
+    const full = qc > 0 && ql >= qc;
+    chips.push(alertChip('warn', '排队 ' + ql + ' 人' + (full ? ' / 队列满' : ''),
+      'pressure', '有请求在等号：容量已打满' + (qc > 0 ? '（队列上限 ' + qc + '）' : '') +
+      '，看压力明细判断要不要加号'));
+  }
+  const eg = d.egress || null;
+  // 只在真有问题时提示；「拉取时间 + 来源 + 版本」放 tooltip，正文不占地方。
+  // 点击 chip 展开 #egressDetail（含完整状态表），不是死按钮。
+  const egVer = eg ? (eg.catalog_version || eg.graph_version || '') : '';
+  if (eg && eg.catalog_state === 'stale') {
+    chips.push(alertChip('warn', '出口目录过期', 'egress',
+      '出口回退目录快照已过期。来源 ' + (eg.catalog_source || '—') +
+      ' · 拉取于 ' + (eg.catalog_fetched_at || '—') +
+      ' · 版本 ' + (egVer || '—') + '。仍按旧目录兜底。'));
+  } else if (eg && eg.enabled && Number(eg.edges || 0) === 0) {
+    chips.push(alertChip('warn', '出口目录无可用边', 'egress',
+      '目录已加载但没有任何可回退的出口边。来源 ' + (eg.catalog_source || '—') +
+      ' · 拉取于 ' + (eg.catalog_fetched_at || '—') + ' · 版本 ' + (egVer || '—')));
+  }
+
+  bar.innerHTML = chips.join('');
+  bar.hidden = chips.length === 0;
+}
+
+// 快捷筛选是隐式状态：不提示的话，被滤掉的账号看起来像「数据丢了」。
+// 在账号池标题栏留一枚可清除的提示。
+function updateQuickNote() {
+  const n = $('accQuick');
+  if (!n) return;
+  const label = { checkin: '签到待处理', disabled: '已禁用', cooling: '冷却中' }[accQuickFilter] || '';
+  if (!label) { n.hidden = true; n.innerHTML = ''; return; }
+  n.hidden = false;
+  n.innerHTML = '筛选：' + esc(label) + ' <button class="xs" data-clear="1" title="清除快捷筛选">清除</button>';
+}
+
+// ── 出口目录详情（任务 F 的「可点击」落地）────────────────────────
+// alertBar 的出口 chip 不能是死按钮：点击展开这张只读状态表并滚动到位。
+// 正常时整块隐藏（任务书：正常时完全不显示）。
+let lastEgress = null, egressOpen = false;
+function egressProblem(eg) {
+  return !!eg && (eg.catalog_state === 'stale' || (eg.enabled && Number(eg.edges || 0) === 0));
+}
+function renderEgress(eg) {
+  const box = $('egressDetail');
+  if (!box) return;
+  lastEgress = eg || null;
+  if (!egressProblem(eg)) {
+    egressOpen = false;
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  const state = { ok: '正常', stale: '过期（stale）', missing: '从未拉到（missing）', disabled: '已关闭（disabled）' }[eg.catalog_state] || eg.catalog_state || '—';
+  const ver = eg.catalog_version || eg.graph_version || '';
+  box.innerHTML = '<div class="mini-detail-title">出口回退目录</div>' +
+    '<table><tbody>' +
+    '<tr><th>状态</th><td>' + esc(state) + '</td></tr>' +
+    '<tr><th>来源</th><td>' + esc(eg.catalog_source || '—') + '</td></tr>' +
+    '<tr><th>拉取时间</th><td>' + esc(eg.catalog_fetched_at || '—') + '</td></tr>' +
+    '<tr><th>版本</th><td>' + esc(ver || '—') + '</td></tr>' +
+    '<tr><th>可用边</th><td>' + esc(String(eg.edges == null ? '—' : eg.edges)) + '</td></tr>' +
+    '<tr><th>失败放行</th><td>' + (eg.catalog_fail_open ? '是（按旧目录兜底）' : '否') + '</td></tr>' +
+    '</tbody></table>' +
+    '<div class="mini-note">' + esc(eg.catalog_state === 'stale'
+      ? '快照已过期，但回退仍按旧目录工作；每一步都缺少「目标地区确实有该模型」的证据。'
+      : '目录已加载但没有可回退的出口边，跨区回退不会生效。') + '</div>';
+  box.hidden = !egressOpen;
+}
+
+function toggleEgress(forceOpen) {
+  const box = $('egressDetail');
+  if (!box || !lastEgress) return;
+  egressOpen = typeof forceOpen === 'boolean' ? forceOpen : !egressOpen;
+  box.hidden = !egressOpen;
+  if (!egressOpen) return;
+  box.classList.remove('flash');
+  void box.offsetWidth;          // 强制回流，连点两次也能重新闪
+  box.classList.add('flash');
+  setTimeout(() => box.classList.remove('flash'), 1300);
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+function onAlertBarClick(ev) {
+  const c = ev.target.closest('.alert-chip');
+  if (!c) return;
+  const act = c.dataset.act;
+  if (!act) return;
+  if (act === 'pressure') { if (typeof togglePressure === 'function') togglePressure(true); return; }
+  if (act === 'egress') { if (typeof toggleEgress === 'function') toggleEgress(true); return; }
+  accQuickFilter = act === 'filter-disabled' ? 'disabled'
+    : act === 'filter-checkin' ? 'checkin'
+    : act === 'filter-cooling' ? 'cooling' : '';
+  if (act === 'all-disabled') accQuickFilter = 'disabled';
+  updateQuickNote();
+  renderAccounts(accRaw);
+}
+
+function clearQuickFilter() {
+  if (!accQuickFilter) return;
+  accQuickFilter = '';
+  updateQuickNote();
+  renderAccounts(accRaw);
+}
+
+// ── 公平度摘要（任务 C）───────────────────────────────────────────
+// overview.fairness = {accounts,total,gini,peak_ratio,top_share,...}。全部本地计算，
+// 零上游请求。阈值：Gini>0.5 或 Top1>30% 说明流量明显压在少数号上 → 标黄。
+function renderFairness(f) {
+  const row = $('fairRow'), card = $('fairCard');
+  if (!row || !card) return;
+  if (!f || f.accounts == null || !Number(f.total || 0)) { row.hidden = true; return; }
+  const gini = Number(f.gini || 0), peak = Number(f.peak_ratio || 0);
+  // 后端 TopShare 是 0~1 的份额（b.Max/sum），阈值 30% 要换成百分数再比。
+  const topPct = Number(f.top_share || 0) * 100;
+  const bad = gini > 0.5 || topPct > 30;
+  card.className = 'mini' + (bad ? ' warn' : '');
+  card.innerHTML = 'Gini <b>' + gini.toFixed(2) + '</b> · 峰均 <b>' + peak.toFixed(2) + 'x</b>' +
+    ' · Top1 <b>' + topPct.toFixed(1) + '%</b>' +
+    (bad ? '<span>· 分布偏斜</span>' : '');
+  card.title = 'Gini 越小越均匀（0=完全平均）；峰均比=最忙号是平均的几倍；Top1=最忙号吃的份额。'
+    + ' 当前基于 ' + f.accounts + ' 个号、共 ' + f.total + ' 次请求。'
+    + ' Gini>0.5 或 Top1>30% 时标黄。';
+  row.hidden = false;
+}
+
+// ── 并发压力（任务 D）────────────────────────────────────────────
+// overview.pressure = {global_in_flight,global_max,queue_len,queue_cap,models:[...]}。
+// 老后端没有这个字段 → 整块隐藏，不占位。明细放展开区，默认收起。
+let pressureOpen = false;
+
+function renderPressure(pr) {
+  const row = $('pressureRow'), btn = $('pressureCard'), det = $('pressureDetail');
+  if (!row || !btn || !det) return;
+  if (!pr) {
+    row.hidden = true;
+    btn.hidden = true;
+    det.hidden = true;
+    // 后端字段消失时把展开态一起复位：否则下次出现会「自动弹开」，
+    // 用户没点过却多出一块明细。
+    pressureOpen = false;
+    btn.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  row.hidden = false;
+  btn.hidden = false;
+  const gf = Number(pr.global_in_flight || 0), gm = Number(pr.global_max || 0);
+  const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
+  btn.innerHTML = '在途 <b>' + gf + '</b>/' + (gm > 0 ? gm : '不限') +
+    ' · 排队 <b>' + ql + '</b>' + (qc > 0 ? '/' + qc : '');
+  // 只有真的有请求在等才标黄：在途接近上限是正常吞吐，排队才是「已经慢了」。
+  btn.classList.toggle('warn', ql > 0);
+  btn.title = '全池在途 ' + gf + ' / 上限 ' + (gm > 0 ? gm : '不限') +
+    '；排队 ' + ql + ' / 上限 ' + (qc > 0 ? qc : '关闭') + '。点击展开分模型明细。';
+
+  const models = Array.isArray(pr.models) ? pr.models : [];
+  const body = models.length
+    ? models.map(m => '<tr><td>' + esc(m.model || '—') + '</td>' +
+      '<td>' + Number(m.in_flight || 0) + '</td>' +
+      '<td>' + (Number(m.max || 0) > 0 ? Number(m.max) : '不限') + '</td>' +
+      '<td>' + Number(m.waiting || 0) + '</td></tr>').join('')
+    : '<tr><td colspan="4" class="empty">当前没有在途或排队的模型</td></tr>';
+  det.innerHTML = '<table><thead><tr><th>模型</th><th>在途（全池）</th>' +
+    '<th>单号上限</th><th>等待</th></tr></thead><tbody>' + body + '</tbody></table>';
+  det.hidden = !pressureOpen;
+}
+
+function togglePressure(forceOpen) {
+  const det = $('pressureDetail'), btn = $('pressureCard');
+  if (!det || !btn) return;
+  pressureOpen = typeof forceOpen === 'boolean' ? forceOpen : !pressureOpen;
+  det.hidden = !pressureOpen;
+  btn.setAttribute('aria-expanded', String(pressureOpen));
+  if (pressureOpen) det.scrollIntoView({ block: 'nearest' });
+}
+
 async function loadOverview(quiet) {
+  if (quiet && ovBusy) return;           // 轮询去重：上一次还没回来就不再压一条
+  const seq = ++ovSeq;
+  ovBusy = true;
   try {
     const d = await api('overview');
-    const list = d.accounts || [];
+    if (seq !== ovSeq) return;           // 旧响应：已有更新的请求发出，直接丢弃
+    // 形状闸：200 但 accounts 缺失/不是数组（代理错误页、截断 JSON 解析成 {}、
+    // 未来接口改名）一律按失败处理。若退化成 `d.accounts || []`，就会把「读不到」
+    // 渲染成「账号池是空的」：清空表格 + markFresh，比直接报错更危险。
+    if (!overviewShapeOk(d)) throw new Error('overview 响应缺少 accounts 数组');
+    const list = d.accounts;
     if (d.usage_hours) usageHours = d.usage_hours;
     $('sTotal').textContent = d.total;
     $('sHealthy').textContent = d.healthy;
@@ -452,6 +1054,13 @@ async function loadOverview(quiet) {
     // 资料缓存与分组下拉：分组名只来自账号行（服务端按 UID 的 profiles.json 汇总），
     // 这里按字典序去重，末尾固定补「未分组」。
     accCache = list;
+    accRaw = list;
+    lastOverview = d;
+    renderAlertBar(d);
+    renderFairness(d.fairness);
+    renderPressure(d.pressure);
+    renderEgress(d.egress);
+    pipelineOn = !!d.pipeline_enabled;
     accGroups = Array.from(new Set(list.map(a => a.group).filter(Boolean))).sort();
     const gsel = $('accGroup');
     if (gsel) {
@@ -466,7 +1075,13 @@ async function loadOverview(quiet) {
       }
     }
     renderAccounts(list);
-  } catch (e) { if (!quiet) toast(e.message, 'err'); }
+    markFresh('overview');
+  } catch (e) {
+    if (seq === ovSeq) markStale('overview', e);
+    if (!quiet) toast(e.message, 'err');
+  } finally {
+    if (seq === ovSeq) ovBusy = false;
+  }
 }
 
 /* ── 模型 ─────────────────────────────────────────────────────────── */
@@ -784,6 +1399,7 @@ function usStat(v, k, cls) {
 
 function renderRequestMetrics(m, entries) {
   m = m || {};
+  reqError = '';                 // 成功即清错误态（重试成功后表格必须恢复正常）
   const a = m.archive || {};
   $('reqStats').innerHTML =
     usStat(fmtTok(m.completed), '已完成') +
@@ -798,6 +1414,17 @@ function renderRequestMetrics(m, entries) {
     : '仅内存指标，JSONL 归档已关闭';
 
   reqEntries = entries || [];
+  renderRequestTable();
+}
+
+// 请求记录接口失败：清掉上一轮的统计卡（否则数字继续留在页面上，看起来像本轮结果），
+// 表格区渲染原因 + 重试。重试走 loadLogs（顺带刷新运行日志）。
+function renderRequestError(err) {
+  reqError = err ? String(err.message || err) : '未知错误';
+  reqEntries = [];
+  $('reqStats').innerHTML = '';
+  $('reqNote').textContent = '请求记录接口读取失败';
+  $('reqNote').className = 'note src-off';
   renderRequestTable();
 }
 
@@ -845,9 +1472,21 @@ function reqCreditCell(e) {
 }
 
 function renderRequestTable() {
-  const list = reqEntries.filter(e => reqMatch(e));
   const tb = $('reqBody');
   if (!tb) return;
+  // 接口失败优先显示错误态：此时 reqEntries 是上一轮残留，拿它渲染会让「接口坏了」
+  // 看起来像「数据就是这样」。只有成功且确实为空才说「暂无」。
+  if (reqError) {
+    tb.innerHTML = '<tr><td colspan="11" class="empty">' +
+      '<div class="big" style="color:var(--bad)">读取失败：' + esc(reqError) + '</div>' +
+      '<button class="xs" id="btnReqRetry">重试</button></td></tr>';
+    const rb = tb.querySelector('#btnReqRetry');
+    if (rb) rb.onclick = loadLogs;
+    $('reqCount').textContent = '读取失败';
+    $('reqCount').className = 'note src-off';
+    return;
+  }
+  const list = reqEntries.filter(e => reqMatch(e));
   tb.innerHTML = list.map(e => {
     const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
     const ip = e && e.client_ip ? e.client_ip : '';
@@ -908,6 +1547,9 @@ function requestLogText(e) {
 let reqQTimer = null;
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
+// 请求记录接口的错误文本（空 = 上一轮成功）。与 reqEntries 分开存：失败时 entries
+// 可能还是上一轮的残留，不能拿它冒充本轮结果。
+let reqError = '';
 function bindRequestLogControls() {
   if ($('reqQ')) $('reqQ').oninput = () => {
     clearTimeout(reqQTimer);
@@ -1179,17 +1821,23 @@ async function loadLogs() {
   const rq = trangeQuery('reqRange');
   rq.set('limit', limit);
   try {
-    const [d, requestRows] = await Promise.all([
-      api('logs'),
-      api('request_logs?' + rq.toString()).catch(() => ({ metrics: {}, entries: [] })),
-    ]);
-    // 条目一律用服务端这一次返回的 entries：本仓 /panel/api/request_logs 在归档关闭时
-    // 会**自己**回落到进程内最近事件并按同一套条件筛选（见 internal/panel/panel.go）。
-    // 与 WB 面板唯一的差别就在这里——WB 的后端在归档关闭时不回落（回空），所以它必须
-    // 自己改读 metrics.recent；本仓读了就会把筛选条件之外的请求显示出来。
-    const metrics = requestRows.metrics || {};
-    const recent = requestRows.entries || [];
-    renderRequestMetrics(metrics, recent);
+    // 请求记录单独 catch：失败必须如实显示「读取失败」，不能吞成空数组——
+    // 那会让「接口坏了」和「真的没有请求」长得一模一样（旧实现就是这个 bug）。
+    const reqP = api('request_logs?' + rq.toString()).then(
+      rows => ({ ok: true, rows }),
+      err => ({ ok: false, err }));
+    const [d, reqRes] = await Promise.all([api('logs'), reqP]);
+    if (reqRes.ok) {
+      // 条目一律用服务端这一次返回的 entries：本仓 /panel/api/request_logs 在归档关闭时
+      // 会**自己**回落到进程内最近事件并按同一套条件筛选（见 internal/panel/panel.go）。
+      // 与 WB 面板唯一的差别就在这里——WB 的后端在归档关闭时不回落（回空），所以它必须
+      // 自己改读 metrics.recent；本仓读了就会把筛选条件之外的请求显示出来。
+      const metrics = reqRes.rows.metrics || {};
+      const recent = reqRes.rows.entries || [];
+      renderRequestMetrics(metrics, recent);
+    } else {
+      renderRequestError(reqRes.err);
+    }
     const all = d.entries || [];
     const entries = all.filter(e => logCh === 'all' || e.ch === logCh);
     box.innerHTML = entries.length
@@ -1530,11 +2178,23 @@ function renderUsage(d) {
 }
 
 async function loadUsage(quiet) {
+  if (quiet && usBusy) return;            // 轮询去重（同 loadOverview）
+  const seq = ++usSeq;
+  usBusy = true;
   try {
     const d = await api('usage?hours=' + encodeURIComponent(usHours));
+    if (seq !== usSeq) return;            // 旧响应丢弃
+    // 同 overview 的形状闸：缺 totals 的 200 不能渲染成「0 请求」。
+    if (!d || typeof d !== 'object' || !d.totals || typeof d.totals !== 'object') {
+      throw new Error('usage 响应缺少 totals');
+    }
     renderUsage(d);
+    markFresh('usage');
   } catch (e) {
+    if (seq === usSeq) markStale('usage', e);
     if (!quiet) toast('读取用量失败：' + e.message, 'err');
+  } finally {
+    if (seq === usSeq) usBusy = false;
   }
 }
 
@@ -2188,43 +2848,89 @@ function checkinMsg(rs, accounts) {
   return msg;
 }
 
+// 长跑批量操作：进入即禁用按钮并每秒更新「签到中… 12s」。
+// 用户看不到进度条时至少能看到“在动”，也不会再点第二次（disabled 后点击不触发；
+// 即使触发了，下面还会返回 null 兜底）。返回 {value, elapsed} 供 toast 摘要。
+async function withBusy(btn, label, fn) {
+  if (btn && btn.disabled) return null;      // 防重复点击的第一道闸
+  const orig = btn ? btn.textContent : '';
+  const t0 = Date.now();
+  let timer = null;
+  if (btn) {
+    btn.disabled = true;
+    const tick = () => { btn.textContent = label + '… ' + Math.round((Date.now() - t0) / 1000) + 's'; };
+    tick();
+    timer = setInterval(tick, 1000);
+  }
+  try {
+    return { value: await fn(), elapsed: Date.now() - t0 };
+  } finally {
+    if (timer) clearInterval(timer);
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 1000)) + 's）'; }
+
   $('btnCheckinAll').onclick = async () => {
     try {
-      const d = await api('checkin', { method: 'POST', body: '{}' });
-      toast(checkinMsg(d.checkin || [], d.accounts || []), 'ok');
+      const r = await withBusy($('btnCheckinAll'), '签到中', () => api('checkin', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      toast(checkinMsg(r.value.checkin || [], r.value.accounts || []) + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnBalanceAll').onclick = async () => {
     try {
-      const d = await api('balance', { method: 'POST', body: '{}' });
-      if (d.failed) toast('刷新完成，' + d.failed + ' 个账号失败', 'err');
-      else toast('积分已刷新', 'ok');
+      const r = await withBusy($('btnBalanceAll'), '刷新积分', () => api('balance', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      if (r.value.failed) toast('刷新完成，' + r.value.failed + ' 个账号失败' + elapsedNote(r.elapsed), 'err');
+      else toast('积分已刷新' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnKeepalive').onclick = async () => {
     try {
-      await api('keepalive', { method: 'POST', body: '{}' });
-      toast('token 已刷新（保活）', 'ok');
+      const r = await withBusy($('btnKeepalive'), '保活中', () => api('keepalive', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      toast('token 已刷新（保活）' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
   $('btnRotateDeviceAll').onclick = async () => {
     if (!confirm('给全部账号换一套设备指纹？签到/积分身份会变成全新的（服务端按设备重新计数）。')) return;
     try {
-      const d = await api('accounts/rotate-device-all', { method: 'POST', body: '{}' });
-      if (d.rotated_failed) toast('已换指纹，' + d.rotated_failed + ' 个失败（看运行日志）', 'err');
-      else toast('已全部换指纹', 'ok');
+      const r = await withBusy($('btnRotateDeviceAll'), '换指纹中', () => api('accounts/rotate-device-all', { method: 'POST', body: '{}' }));
+      if (!r) return;
+      if (r.value.rotated_failed) toast('已换指纹，' + r.value.rotated_failed + ' 个失败（看运行日志）' + elapsedNote(r.elapsed), 'err');
+      else toast('已全部换指纹' + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
     loadOverview(true);
   };
+  // 排序控件：只改本地渲染顺序，不重新拉数据（轮询会继续按当前模式排）。
+  const accSortSel = $('accSort');
+  if (accSortSel) {
+    accSortSel.onchange = () => { accSortMode = accSortSel.value; loadOverview(true); };
+  }
   // 分组筛选：值来自 overview 返回的 groups（真实分组名 + 末尾补的「未分组」）。
   // 重建选项时保留当前选中，否则轮询一次就把用户选的组弹回「全部分组」。
   const accGroupSel = $('accGroup');
   if (accGroupSel) {
     accGroupSel.onchange = () => { accGroupFilter = accGroupSel.value; loadOverview(true); };
+  // 需处理事项 chips：点击定位/筛选账号表（不重新拉接口，本地点亮）。
+  const ab = $('alertBar');
+  if (ab) ab.addEventListener('click', onAlertBarClick);
+  const aq = $('accQuick');
+  if (aq) aq.addEventListener('click', ev => {
+    if (ev.target.closest('[data-clear]')) clearQuickFilter();
+  });
+  const pc = $('pressureCard');
+  if (pc) pc.addEventListener('click', () => togglePressure());
   }
+  // 诊断弹窗：只读，点开时拉一次；关闭只收起，不缓存（冷却状态随时在变）。
+  const diagVeil = $('diagVeil');
+  if ($('btnDiagClose')) $('btnDiagClose').onclick = closeDiag;
+  if (diagVeil) diagVeil.addEventListener('click', ev => { if (ev.target === diagVeil) closeDiag(); });
   // 资料弹窗：只写本地面板（PATCH .../profile）。保存后立即刷新，让行上的备注/组标签跟上。
   const profVeil = $('profVeil');
   const closeProf = () => { if (profVeil) profVeil.classList.remove('on'); };
@@ -2263,21 +2969,77 @@ function checkinMsg(rs, accounts) {
     loadOverview(true);
   };
   // 签到状态：只读查一次（不领取、不吃额度），结果落在行上的「今日已签/未签」标记里。
+  // 服务端逐号串行打上游，18 号可能 >15s，所以既走长跑预算也走 withBusy：
+  // 按钮禁用 + 秒级文案，避免上游劣化/9074 限流时假超时、连点并发两轮。
   $('btnCheckinState').onclick = async () => {
-    const b = $('btnCheckinState');
-    b.disabled = true;
     try {
-      const d = await api('checkin_status');
+      const r = await withBusy($('btnCheckinState'), '查询签到中', () => api('checkin_status'));
+      if (!r) return;
+      const d = r.value;
       checkinState = {};
-      for (const r of (d.accounts || [])) checkinState[String(r.uid)] = !!r.checked_in;
+      for (const rr of (d.accounts || [])) checkinState[String(rr.uid)] = !!rr.checked_in;
       const parts = ['已签 ' + d.checked, '未签 ' + d.unchecked];
       if (d.failed) parts.push('查询失败 ' + d.failed);
-      const skipped = (d.accounts || []).filter(r => r.skipped).length;
+      const skipped = (d.accounts || []).filter(rr => rr.skipped).length;
       if (skipped) parts.push('无签到接口 ' + skipped);
-      $('accNote').textContent = '签到状态：' + parts.join(' · ');
+      // 结果走 toast：accNote 会被紧随其后的 loadOverview 重写，写在那里等于看不见。
+      toast('签到状态：' + parts.join(' · ') + elapsedNote(r.elapsed), 'ok');
     } catch (e) { toast(e.message, 'err'); }
-    finally { b.disabled = false; loadOverview(true); }
+    finally { loadOverview(true); }
   };
+  // 人工权重的编辑状态：focusin/focusout 记「谁在编辑」。轮询重建据此跳过整表重绘，
+  // 既保住输入框和焦点，也从源头避免「移除控件 → 补发 change → 半截值落库」。
+  $('accBody').addEventListener('focusin', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    wgtEditing = { uid: inp.dataset.u };
+  });
+  $('accBody').addEventListener('focusout', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // change 在 focusout 之前派发（同一轮 blur），这里只是清标记；真正的提交/忽略
+    // 由 change 处理器里的 isConnected 判据决定。
+    wgtEditing = null;
+  });
+  // 回车 = 显式提交，与失焦走同一条路径（change 事件）。
+  $('accBody').addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter') return;
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    ev.preventDefault();
+    inp.blur();
+  });
+  // 人工权重的「失焦保存」：委托在 tbody 上（行是每轮 overview 重建的，绑到行上会丢）。
+  // 只有值真的变了才发请求，避免每点一次表格就刷一轮 POST。
+  $('accBody').addEventListener('change', async ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // 轮询/重建把输入框摘掉时，浏览器可能对已移除的控件补发 change——那不是用户
+    // 失焦，绝不能拿半截值落库。只接受仍在 DOM 里的输入框的 change（= 用户自己
+    // blur/Enter 造成的）。
+    if (!inp.isConnected) return;
+    const u = inp.dataset.u;
+    const raw = (inp.value || '').trim();
+    const v = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(v) || v < 0) {
+      toast('权重必须是 >= 0 的数字', 'err');
+      loadOverview(true);   // 回读服务端值，把非法输入抹掉
+      return;
+    }
+    const acc = (accCache || []).find(x => String(x.uid) === String(u));
+    if (acc && Number(acc.manual_weight || 0) === v) return;  // 没变，不打扰
+    inp.disabled = true;
+    try {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/weight',
+        { method: 'POST', body: JSON.stringify({ weight: v }) });
+      const applied = Number(r.manual_weight || 0);
+      toast(applied > 0
+        ? '人工权重已设为 ' + applied + (applied !== v ? '（已按上限夹取）' : '')
+        : '已取消人工权重', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { inp.disabled = false; loadOverview(true); }
+  });
+
   $('accBody').addEventListener('click', async ev => {
     const b = ev.target.closest('button[data-a]');
     if (!b) return;
@@ -2312,6 +3074,8 @@ function checkinMsg(rs, accounts) {
       } catch (e) { toast(e.message, 'err'); }
       return;
     }
+    // 诊断同样是只读 GET，而且**按需**：每次点都重新拉一份（冷却随时间变化）。
+    if (a === 'diag') { await openDiag(u); return; }
     b.disabled = true;
     try {
       const r = await api('accounts/' + encodeURIComponent(u) + '/' + a, { method: 'POST', body: '{}' });

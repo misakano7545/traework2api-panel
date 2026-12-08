@@ -17,15 +17,27 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 )
 
 // sseCommitWriter 包一层 ResponseWriter，记住有没有写过字节（含注释帧）。
+//
+// 两个标记的语义必须分开（2026-12-06，伪流式/聚合重试引入）：
+//   - wrote：写过任意字节，含 `: keepalive` 注释帧。它只说明「HTTP 200 已经开出去了，
+//     不能再改状态码、不能再写裸 JSON 错误体」；
+//   - dataWrote：写过**真正的数据帧**（chat.completion.chunk / [DONE] / event: error）。
+//     它才说明「内容已经交给客户端了」。
+//
+// 换号重试的判据必须是 dataWrote，不能用 wrote：首帧心跳会在等上游第一个数据帧的空窗里
+// 先写注释帧，那时客户端一个字都还没收到，完全来得及换号。早期拿 wrote 当判据，
+// 等于让一个纯保活帧把重试能力吃掉。
 type sseCommitWriter struct {
 	http.ResponseWriter
-	wrote bool
+	wrote     bool
+	dataWrote bool
 }
 
 func (c *sseCommitWriter) WriteHeader(code int) {
@@ -35,7 +47,31 @@ func (c *sseCommitWriter) WriteHeader(code int) {
 
 func (c *sseCommitWriter) Write(p []byte) (int, error) {
 	c.wrote = true
+	if isSSEDataFrame(p) {
+		c.dataWrote = true
+	}
 	return c.ResponseWriter.Write(p)
+}
+
+// isSSEDataFrame 判定这一段字节是否构成「数据已下发」。
+//
+// 只认真正会让客户端渲染内容的帧：`data: {...}` / `data: [DONE]` / `event: error`。
+// 注释帧（以 ':' 开头）不算。同时容忍一次写入里混着注释帧与数据帧（保活与首帧
+// 可能被同一个 bufio 刷出）。
+func isSSEDataFrame(p []byte) bool {
+	for _, line := range bytes.Split(p, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == ':' { // 注释帧 / keepalive
+			continue
+		}
+		if bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *sseCommitWriter) Flush() {
@@ -47,8 +83,13 @@ func (c *sseCommitWriter) Flush() {
 // Unwrap 让 http.ResponseController 与测试能拿到原始 writer。
 func (c *sseCommitWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 
-// committed 响应是否已经开始（写过任何字节）。
+// committed 响应是否已经开始（写过任何字节，含保活注释帧）。
+// 只用于「还能不能改状态码 / 写裸 JSON 错误体」，**不要**拿它当换号判据。
 func (c *sseCommitWriter) committed() bool { return c.wrote }
+
+// dataCommitted 是否已经把**真正的数据帧**下发给客户端。
+// 这才是换号重试的判据：保活注释帧不算，客户端那时还没看到任何内容。
+func (c *sseCommitWriter) dataCommitted() bool { return c.dataWrote }
 
 // writeSSEErrorFrame 在已开始的 SSE 流里收尾：error 事件 + [DONE]。
 //

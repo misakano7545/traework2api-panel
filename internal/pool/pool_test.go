@@ -153,7 +153,7 @@ func TestEnableRevivesDisabled(t *testing.T) {
 	if p.Pick() != nil {
 		t.Fatal("禁用号不该被选中")
 	}
-	if !p.Enable("u1") {
+	if ok, err := p.Enable("u1"); !ok || err != nil {
 		t.Fatal("Enable 应返回 true")
 	}
 	if got := p.Pick(); got == nil || got.UID != "u1" {
@@ -222,6 +222,39 @@ func TestNoteSuccessResetsCounter(t *testing.T) {
 	p.NoteError("u1")
 	if p.Pick() == nil {
 		t.Fatal("success should reset error counter")
+	}
+}
+
+// NoteSuccessModel 只清**本模型**的软冷却档位。
+//
+// 为什么必须有这条：模型级冷却的全部意义是「模型 A 挂了不影响模型 B」。
+// 若成功一次就把整张 modelCool 清空，那么同账号上模型 B 的一次成功会立刻
+// 把模型 A 的 429/4054 冷却抹掉、退避档位也归零，下一轮又撞上同一个墙——
+// 模型隔离形同虚设，且退避永远涨不上去。
+func TestNoteSuccessModelOnlyClearsThatModel(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+
+	p.CooldownSoftModel("u1", "modelA", "429 rate limit")
+	p.CooldownSoftModel("u1", "modelB", "4054 transient")
+
+	if p.ModelCooledUntil("u1", "modelA").IsZero() || p.ModelCooledUntil("u1", "modelB").IsZero() {
+		t.Fatal("两个模型都该处于冷却")
+	}
+
+	// 模型 A 成功 → 只解 A，B 的冷却必须留着。
+	p.NoteSuccessModel("u1", "modelA")
+	if u := p.ModelCooledUntil("u1", "modelA"); !u.IsZero() {
+		t.Fatalf("modelA 成功后应解除冷却，实际 %v", u)
+	}
+	if u := p.ModelCooledUntil("u1", "modelB"); u.IsZero() {
+		t.Fatal("modelB 的冷却被误清——模型隔离失效")
+	}
+
+	// 反例：账号级 NoteSuccess（无模型参数）仍清全部，保持旧语义。
+	p.NoteSuccess("u1")
+	if u := p.ModelCooledUntil("u1", "modelB"); !u.IsZero() {
+		t.Fatalf("账号级 NoteSuccess 应清全部模型冷却，实际 modelB=%v", u)
 	}
 }
 
@@ -317,7 +350,7 @@ func TestClearCooldownAndRemove(t *testing.T) {
 	p := New(filepath.Join(t.TempDir(), "state.json"))
 	p.Add(&auth.Auth{UID: "u1", Nickname: "n"})
 	p.Cooldown("u1", CoolSoft, time.Hour, "429")
-	if !p.ClearCooldown("u1") {
+	if ok, err := p.ClearCooldown("u1"); !ok || err != nil {
 		t.Fatal("clear")
 	}
 	st, _ := p.Status("u1")
@@ -325,16 +358,16 @@ func TestClearCooldownAndRemove(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 	p.Disable("u1", "nope")
-	if p.ClearCooldown("u1") {
+	if ok, _ := p.ClearCooldown("u1"); ok {
 		t.Fatal("disabled account must stay disabled")
 	}
-	if _, ok := p.Remove("u1"); !ok {
+	if _, ok, err := p.Remove("u1"); !ok || err != nil {
 		t.Fatal("remove")
 	}
 	if _, ok := p.Status("u1"); ok {
 		t.Fatal("u1 still present")
 	}
-	if _, ok := p.Remove("missing"); ok {
+	if _, ok, _ := p.Remove("missing"); ok {
 		t.Fatal("missing uid removed")
 	}
 }
@@ -461,5 +494,30 @@ func TestCooldownPlanConcurrentWithApplyLimits(t *testing.T) {
 
 	if st, ok := p.Status("u1"); !ok || st.Reason != "plan 权益不足" {
 		t.Fatalf("硬冷却没落上: %+v ok=%v", st, ok)
+	}
+}
+
+// AcquireIfHealthyModel 是**会话粘性专用入口**，不走 pickLocked。
+// 它必须自己检查日上限，否则粘住的会话会无限命中同一个号，
+// 日上限形同虚设（2026-12-07 实测：上限 600 的池子出现 2485 次/天的号）。
+func TestAcquireIfHealthyModelRespectsDailyCap(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.ApplyLimits(Limits{DailyReqCap: 2, ExpiringSoon: 168 * time.Hour})
+
+	for i := 0; i < 2; i++ {
+		a, ok := p.AcquireIfHealthyModel("u1", "m")
+		if !ok || a == nil {
+			t.Fatalf("第 %d 次应能取到号", i+1)
+		}
+		p.Release("u1")
+	}
+	// 第 3 次：日计数已到 2，必须拒绝
+	if a, ok := p.AcquireIfHealthyModel("u1", "m"); ok || a != nil {
+		t.Fatalf("日上限已到，不该再放出账号（拿到 %v）", a)
+	}
+	// 反例：pickLocked 这条路本来就挡（对照组，防止上面是因为别的原因才失败）
+	if a := p.Pick(); a != nil {
+		t.Fatalf("选号路径也不该给出已到日上限的号")
 	}
 }

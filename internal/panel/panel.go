@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +52,8 @@ type Config struct {
 	ConfigPath string
 	LoadConfig func() (any, error)
 	SaveConfig func(raw []byte) ([]string, error)
+	// Egress 可选，出口回退状态摘要（overview 的 egress 字段）。nil = 不展示。
+	Egress func() map[string]any
 }
 
 // Panel 挂在 /panel/ 下，pattern 使用完整路径。
@@ -82,6 +86,7 @@ func New(cfg Config) *Panel {
 		logins:  map[string]loginSession{},
 	}
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
+	p.mux.HandleFunc("GET /panel/api.js", p.apiScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
@@ -112,13 +117,28 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/rotate-device", p.withAuth(p.accountRotateDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/rotate-device-all", p.withAuth(p.rotateDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
+	// 人工权重（方案 C 的三张表之一）：面板唯一的入口。0 = 取消配置。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/weight", p.withAuth(p.accountWeight))
 	// 资料是面板本地维护的展示信息，与凭证、运行状态互不影响，因此单独走 PATCH。
 	p.mux.HandleFunc("PATCH /panel/api/accounts/{uid}/profile", p.withAuth(p.accountProfile))
 	// 运维单号动作与批量导入（见 ops.go）。导入端点收「回调链接」或「凭证 JSON」裸文本。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.withAuth(p.accountRefreshToken))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/json", p.withAuth(p.accountCredential))
+	// 账号诊断（方案 B 第三段，2026-12-08，只读）：三族退避阶梯 + 模型级冷却 +
+	// 选号表摘要 + 签到三闸。刻意**不**进 overview——档位/到期时间只在「何时恢复、
+	// 要不要手动处理」时才有用，铺在首屏每行上只是噪声。
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/diagnostics", p.withAuth(p.accountDiagnostics))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.accountImport))
 	p.mux.HandleFunc("GET /panel/api/checkin_status", p.withAuth(p.checkinStatus))
+	// 设备凭证（DeviceProof，2026-12-07）：本机扫描 / 绑定 / 本地 dry-run。
+	// 三个端点都不返回私钥，只回 deviceId 与公钥指纹。
+	p.mux.HandleFunc("GET /panel/api/device_credentials", p.withAuth(p.listDeviceCredentials))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/device-bind", p.withAuth(p.accountBindDevice))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/device-dryrun", p.withAuth(p.accountDeviceProof))
+	// 指纹诊断（2026-12-04，只读）：把「哪套指纹真的发给了哪个上游」摊开。
+	// 起因：面板只有 device_seed 一个旋钮，看起来像「换指纹」，但 SOLO 主链路
+	// 的 X-Device-Id 来自登录时固化的 DeviceID，换 seed 对它完全无效。
+	p.mux.HandleFunc("GET /panel/api/fingerprint", p.withAuth(p.fingerprintReport))
 	return p
 }
 
@@ -232,9 +252,78 @@ type accountRow struct {
 	// 混在一起会让所有读 Status 的地方都多背两个展示字段。
 	Remark string `json:"remark,omitempty"`
 	Group  string `json:"group,omitempty"`
+	// 方案 C 选号管线摘要（manual 表）。
+	// manual_weight=配置的人工权重；window_count=60s 份额窗计数；
+	// under_service=(计数+1)/EMA（越小越欠服务）；ema=平滑权重。
+	// 契约（2026-12-08 起）：
+	//   - window_count / under_service / ema **不带 omitempty**：管线关闭时固定输出 0，
+	//     前端据此区分「字段存在但为 0」与「旧后端没有这个字段」。
+	//   - under_service 数学上恒 >0（(count+1)/EMA），0 只表示「EMA 未观测」，
+	//     前端在 ema<=0 时显示「—」而不是「0.000（越小越优先）」。
+	//   - manual_weight 仍 omitempty：未配置就不出现，避免把「没设过」渲染成 0。
+	ManualWeight float64 `json:"manual_weight,omitempty"`
+	WindowCount  int     `json:"window_count"`
+	UnderService float64 `json:"under_service"`
+	EMA          float64 `json:"ema"`
 }
 
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) { p.writeOverview(w, nil) }
+
+// pressureRow 分模型的并发压力（只读快照）。
+type pressureRow struct {
+	Model    string `json:"model"`
+	InFlight int    `json:"in_flight"`
+	Max      int    `json:"max"`
+	Waiting  int    `json:"waiting"`
+}
+
+// pressure 组装 overview.pressure。
+//
+// 三个数字回答的是「现在能不能接单、要不要加号」：全池在途 vs 全池上限、
+// 排队人数 vs 队列上限；models 给出「哪个模型压住了」。全部读池已有的只读
+// 方法（TotalInFlight/InFlightByModel/WaitersByModel），不新增任何池状态；
+// 上限每次现取 Limits()，面板热改后下一轮轮询即反映。
+//
+// models 只列有在途或有等待的模型，按在途降序，最多 8 项——面板是给人看的，
+// 把几十个 0/0 的模型铺上去只会淹没真正有压力的那两三个。
+func (p *Panel) pressure() map[string]any {
+	lim := p.cfg.Pool.Limits()
+	inFlight := p.cfg.Pool.InFlightByModel()
+	waiting := p.cfg.Pool.WaitersByModel()
+
+	rows := make([]pressureRow, 0, len(inFlight)+len(waiting))
+	seen := make(map[string]bool, len(inFlight)+len(waiting))
+	for m, n := range inFlight {
+		if n <= 0 && waiting[m] <= 0 {
+			continue
+		}
+		seen[m] = true
+		rows = append(rows, pressureRow{Model: m, InFlight: n, Max: lim.ModelMaxInFlight, Waiting: waiting[m]})
+	}
+	for m, w := range waiting {
+		if seen[m] || w <= 0 {
+			continue
+		}
+		rows = append(rows, pressureRow{Model: m, InFlight: inFlight[m], Max: lim.ModelMaxInFlight, Waiting: w})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].InFlight != rows[j].InFlight {
+			return rows[i].InFlight > rows[j].InFlight
+		}
+		return rows[i].Waiting > rows[j].Waiting
+	})
+	if len(rows) > 8 {
+		rows = rows[:8]
+	}
+
+	return map[string]any{
+		"global_in_flight": p.cfg.Pool.TotalInFlight(),
+		"global_max":       lim.GlobalMaxInFlight,
+		"queue_len":        p.cfg.Pool.Waiters(),
+		"queue_cap":        lim.QueueCap,
+		"models":           rows,
+	}
+}
 
 // writeOverview 面板首屏 JSON。extra 让动作类端点（签到）把「本次发生了什么」搭车带回：
 // 前端一次请求就拿到账号状态 + 结果，不必再猜本次拿了多少分。
@@ -256,6 +345,14 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 	rows := make([]accountRow, len(list))
 	for i, st := range list {
 		rows[i] = accountRow{Status: st}
+		// 选号摘要：管线开启时填真实快照；关闭时 SelectionSnapshot 返回零值，
+		// 三字段按契约固定输出 0（不带 omitempty），manual_weight 因 omitempty 省略。
+		if sel := p.cfg.Pool.SelectionSnapshot(st.UID); sel.Manual != (pool.SelectionTableSnapshot{}) {
+			rows[i].ManualWeight = sel.Manual.Weight
+			rows[i].WindowCount = sel.Manual.WindowCount
+			rows[i].UnderService = sel.Manual.UnderService
+			rows[i].EMA = sel.Manual.EMA
+		}
 		if a := p.cfg.Pool.AuthByUID(st.UID); a != nil {
 			rows[i].DeviceID = upstream.UGDeviceID(a)
 			rows[i].DeviceSeed = a.DeviceSeedValue()
@@ -315,13 +412,32 @@ func (p *Panel) writeOverview(w http.ResponseWriter, extra map[string]any) {
 		"disabled":      disabled,
 		"usage_hours":   usagePanelHours,
 		"accounts":      rows,
+		// 调度均衡度（G7）：只看请求数分布，不改任何池状态。
+		// 实测 2026-12-07：18 号 12651 请求，Gini 0.4318 / 峰均比 3.85x / Top1 21.4%
+		// ——之前面板上没有任何数字能暴露"调度偏心"这件事。
+		"fairness": fairnessOf(rows),
+		// 选号管线是否开启：前端据此决定要不要显示「人工权重」输入框
+		// （管线关闭时权重配了也不参与选号，显示会误导）。
+		"pipeline_enabled": p.cfg.Pool.Limits().SelectionPipeline,
+		// 并发压力（D）：全池在途/上限、排队人数/上限、分模型明细。全部读池的
+		// 只读快照方法，不新增池状态；global_max/queue_cap 每次现取 Limits，
+		// 面板热改后下一轮轮询立即反映（不用重启）。
+		"pressure": p.pressure(),
 	}
+	// 异步落盘健康度：开关打开时这里给出最近一次写失败（含时刻）与最近成功时刻。
+	// 写失败绝不能静默——磁盘满/权限坏时状态会停在旧值，运维必须看得见。
+	// 开关关闭时这个对象只有 enabled=false 一项（同步写的错误仍由调用方日志体现）。
+	body["state_save_error"] = p.cfg.Pool.StateSaveErrorStatus()
 	for k, v := range hostInfo {
 		body[k] = v
 	}
 	// 排程现状（下次签到/保活几点）：面板首屏就能看到，不必翻日志猜。
 	if p.cfg.Scheduler != nil {
 		body["schedule"] = p.cfg.Scheduler.Status()
+	}
+	// 出口回退摘要（egress）：目录证据是否新鲜、fail-open 是否开着。
+	if p.cfg.Egress != nil {
+		body["egress"] = p.cfg.Egress()
 	}
 	for k, v := range extra {
 		body[k] = v
@@ -674,7 +790,10 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	p.cfg.Pool.Disable(uid, "disabled from panel")
+	if err := p.cfg.Pool.Disable(uid, "disabled from panel"); err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
 	log.Printf("panel: disabled uid=%s", uid)
 	st, _ := p.cfg.Pool.Status(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
@@ -695,7 +814,12 @@ func (p *Panel) accountEnable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account not disabled")
 		return
 	}
-	if !p.cfg.Pool.Enable(uid) {
+	ok, err := p.cfg.Pool.Enable(uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -714,7 +838,12 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if !p.cfg.Pool.Pause(uid, "paused from panel") {
+	ok, err := p.cfg.Pool.Pause(uid, "paused from panel")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
@@ -738,7 +867,10 @@ func (p *Panel) accountUnpause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account not paused")
 		return
 	}
-	p.cfg.Pool.Unpause(uid)
+	if _, err := p.cfg.Pool.Unpause(uid); err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
 	log.Printf("panel: unpaused uid=%s", uid)
 	st, _ := p.cfg.Pool.Status(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
@@ -758,13 +890,106 @@ func (p *Panel) accountClear(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "account disabled")
 		return
 	}
-	if !p.cfg.Pool.ClearCooldown(uid) {
+	ok, err := p.cfg.Pool.ClearCooldown(uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusConflict, "not cooling")
 		return
 	}
 	log.Printf("panel: cooldown cleared uid=%s", uid)
 	st, _ = p.cfg.Pool.Status(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": st})
+}
+
+// accountWeight 设置人工权重（方案 C 的 manual 表）。0 = 取消配置。
+//
+// 管线关闭时直接 409：manual 表只有管线会读，此时写进去既不生效也不可见，
+// 静默接受会让人以为「配了权重就按权重分流」，而实际仍走旧的加权随机。
+func (p *Panel) accountWeight(w http.ResponseWriter, r *http.Request) {
+	uid, ok := p.uidFrom(w, r)
+	if !ok {
+		return
+	}
+	if _, exists := p.cfg.Pool.Status(uid); !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if !p.cfg.Pool.Limits().SelectionPipeline {
+		writeErr(w, http.StatusConflict, "selection pipeline disabled")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body failed")
+		return
+	}
+	wgt, err := parseWeightPatch(raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ok, err = p.cfg.Pool.SetManualWeight(uid, wgt)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "已生效但落盘失败（重启会回退）: "+publicErr(err))
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	// 回读而不是回显入参：池内会把超过上限的值夹到 manualWeightCap，
+	// 前端要显示真正生效的那个数。
+	applied := p.cfg.Pool.ManualWeight(uid)
+	log.Printf("panel: manual weight uid=%s requested=%v applied=%v", uid, wgt, applied)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "manual_weight": applied})
+}
+
+// parseWeightPatch 只认 {"weight": <number>}，其余键一律拒绝：
+// 手滑多发一个字段却静默忽略，会让人以为改成功了（与 profile 的契约同口径）。
+func parseWeightPatch(raw []byte) (float64, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var body map[string]json.RawMessage
+	if err := dec.Decode(&body); err != nil {
+		return 0, fmt.Errorf("请求体不是合法 JSON 对象")
+	}
+	if dec.More() {
+		return 0, fmt.Errorf("请求体只能有一个 JSON 对象")
+	}
+	rawW, ok := body["weight"]
+	if !ok {
+		return 0, fmt.Errorf("缺少 weight 字段")
+	}
+	for k := range body {
+		if k != "weight" {
+			return 0, fmt.Errorf("不认识的字段 %q（只认 weight）", k)
+		}
+	}
+	// json.Number 的坑：Unmarshal 到 json.Number **也接受 JSON 字符串**（"5" 会被
+	// 原样塞进 Number 再 Float64 成功），于是「非法值 400」的口径被绕过。先按 token
+	// 形状判：必须以数字或负号开头、且不是字符串/布尔/null。
+	tok := bytes.TrimSpace(rawW)
+	if len(tok) == 0 || (tok[0] != '-' && (tok[0] < '0' || tok[0] > '9')) {
+		return 0, fmt.Errorf("weight 必须是 JSON 数字（不接受字符串 %s）", tok)
+	}
+	var num json.Number
+	if err := json.Unmarshal(rawW, &num); err != nil {
+		return 0, fmt.Errorf("weight 必须是数字")
+	}
+	v, err := num.Float64()
+	if err != nil {
+		return 0, fmt.Errorf("weight 必须是数字")
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("weight 必须是有限数字")
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("weight 不能为负（0 = 取消配置）")
+	}
+	return v, nil
 }
 
 // accountProfile 改本地资料（备注名 / 分组）。契约见 profile 包注释：
@@ -866,7 +1091,8 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad uid")
 		return
 	}
-	if _, found := p.cfg.Pool.Remove(uid); !found {
+	_, found, saveErr := p.cfg.Pool.Remove(uid)
+	if !found {
 		if _, statErr := os.Stat(path); statErr != nil {
 			writeErr(w, http.StatusNotFound, "account not found")
 			return
@@ -880,6 +1106,12 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	// Remove 内部失败只记日志，不影响删除本身（凭证已经删掉，资料残留最多是脏数据）。
 	if p.cfg.Profile != nil {
 		p.cfg.Profile.Remove(uid)
+	}
+	if saveErr != nil {
+		// 文件已删（重启按目录重建，账号不会回来），但状态文件没写上：
+		// 仍然报错，让运维知道运行期状态与磁盘不一致。
+		writeErr(w, http.StatusInternalServerError, "账号已删除，但状态落盘失败: "+publicErr(saveErr))
+		return
 	}
 	log.Printf("panel: removed uid=%s", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1022,4 +1254,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+// fairnessOf 从账号行提取请求数，算均衡指标。
+// 只取有成功/失败记录（SuccessCount+ErrTotal>0）的号：从未被选中的号请求数为 0，
+// 它们的"没被用到"由 ActiveRatio 表达，不混进 Gini 的分母。
+func fairnessOf(rows []accountRow) pool.Fairness {
+	counts := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		n := r.SuccessCount + r.ErrTotal
+		if r.Usage != nil {
+			n = r.Usage.Requests
+		}
+		counts = append(counts, n)
+	}
+	return pool.ComputeFairness(counts)
 }

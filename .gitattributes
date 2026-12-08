@@ -1,0 +1,9 @@
+# 统一用 LF 存进仓库（core.autocrlf=true 时工作区可以是 CRLF，但 blob 必须是 LF）。
+# 2026-12-07：字节级改写曾把 client.go 整文件变成 CRLF，git 视作全文件重写，
+# 4024 行 diff 里真正的改动只有 10 行，审查成本被白白抬高。
+* text=auto eol=lf
+*.go text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

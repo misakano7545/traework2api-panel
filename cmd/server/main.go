@@ -18,6 +18,7 @@ import (
 
 	"traework2api/internal/auth"
 	"traework2api/internal/billing"
+	"traework2api/internal/keyquota"
 	"traework2api/internal/panel"
 	"traework2api/internal/pool"
 	"traework2api/internal/profile"
@@ -32,6 +33,31 @@ import (
 // appVersion 面板版本，透出到 /panel/api/overview 的 version（与 workbuddy2api-panel 同口径）。
 // 本地构建/源码跑显示 dev；发版由 CI 用 -X main.appVersion=<tag 版本> 注入。
 var appVersion = "dev"
+
+// fallbackPolicy 把配置翻成 server 侧的回退策略（唯一转换点：启动与热改走同一个函数）。
+// 缺省值在这里兜一层，避免「热改时字段为空」把 MaxHops 变成 0 而静默关掉回退。
+func fallbackPolicy(c *Config) server.FallbackPolicy {
+	return server.FallbackPolicy{
+		Enabled:     c.Egress.Enabled,
+		CatalogTTL:  c.EgressCatalogTTL,
+		MaxHops:     c.Egress.MaxHops,
+		MaxSteps:    c.Egress.MaxSteps,
+		TotalBudget: c.EgressTotalBudget,
+		// 目录 fail-open 是热项：面板保存后下一次重建策略就生效。
+		CatalogFailOpen: c.Egress.CatalogFailOpen,
+	}
+}
+
+// applyEgress 编译并安装回退图。配置非法返回错误（启动路径 fail fast，
+// 热改路径在落盘前就报错）。
+func applyEgress(h *server.Handler, c *Config) error {
+	g, err := server.NewFallbackGraph(c.Egress.Edges, c.Egress.Mappings)
+	if err != nil {
+		return err
+	}
+	h.SetFallback(fallbackPolicy(c), g)
+	return nil
+}
 
 // limitsOf 把配置翻成池参数（唯一转换点：启动与热改走同一个函数，不会两处漂移）。
 func limitsOf(c *Config) pool.Limits {
@@ -49,6 +75,16 @@ func limitsOf(c *Config) pool.Limits {
 		PlanCooldown:       c.PlanCreditDur,
 		SoftCooldown:       c.SoftRateDur,
 		SoftCooldownMax:    c.SoftRateMaxDur,
+		DailyReqCap:        c.Pool.DailyReqCap,
+		// 并发闸（0 = 关闭，负值在 normalize 已拦）。
+		GlobalMaxInFlight: c.Pool.GlobalMaxInFlight,
+		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
+		QueueCap:          c.Pool.QueueCap,
+		QueueLaneCap:      c.Pool.QueueLaneCap,
+		QueueWait:         c.QueueWaitDur,
+		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
+		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false
+		// 无法区分「不改」与「关掉」。它们由调用点在 ApplyLimits 之后显式 Set*。
 	}
 }
 
@@ -84,6 +120,14 @@ func applyUpstream(up *upstream.Client, c *Config) {
 		intl = upstream.AgentHostIntl
 	}
 	up.SetAgentHosts(cn, intl)
+}
+
+// applyCheckinToggles 把签到域的两个两态开关（方案 D）落到池上。
+// 抽成函数是为了让 cmd/server 的端到端测试与启动/热改共用**同一份**接线：
+// 若这里写错（例如硬编码 true），启动与热改两条路会一起错，测试也能当场发现。
+func applyCheckinToggles(p *pool.Pool, c *Config) {
+	p.SetCheckinDualCooldown(c.Pool.CheckinDualCooldown)
+	p.SetCheckinDeviceRotation(c.Pool.CheckinDeviceRotation)
 }
 
 // usagePathFor 由 state 文件路径推出用量台账路径：同目录、文件名 usage.json。
@@ -143,8 +187,24 @@ func main() {
 	var cfgMu sync.Mutex
 
 	p := pool.New(cfg.StateFile)
+	if sp := pool.SidecarPath(cfg.StateFile); sp != "" {
+		log.Printf("[pool] 新增状态 sidecar: %s（版本 %d；旧版只读写 state.json 时保持原样）", sp, pool.StateSidecarVersion)
+	}
 	p.ApplyLimits(limitsOf(cfg))
-	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	p.SetDeferredBlame(cfg.Pool.DeferredBlame) // 两态开关不进 ApplyLimits（零值≠不改）
+	p.SetFailLadder(cfg.Pool.FailLadder)
+	p.SetSelectionPipeline(cfg.Pool.SelectionPipeline) // 方案 C 选号管线（缺省关）
+	p.SetQueuePerModel(cfg.Pool.QueuePerModel)         // 有界排队按模型分道（缺省关）
+	applyCheckinToggles(p, cfg)                        // 方案 D（缺省关）
+	p.SetAsyncStateSave(cfg.Pool.AsyncStateSave)       // 异步落盘（缺省关）
+	p.SyncToDir(auths)                                 // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
+	// 退出前排空异步落盘的队列：未写完的快照不能随进程一起丢。
+	// Close 在终态写失败时会返回错误（旧实现恒 nil），进程退出前必须留痕。
+	defer func() {
+		if err := p.Close(); err != nil {
+			log.Printf("[pool] 退出前关池失败: %v", err)
+		}
+	}()
 
 	// 用量台账：进程内累计 + 防抖原子落盘，面板「用量」视图读它。
 	usagePath := usagePathFor(cfg.StateFile)
@@ -153,20 +213,25 @@ func main() {
 	defer rec.Stop()
 	log.Printf("[usage] 用量台账 %s（%s）", usagePath, rec.Describe())
 
-	// 缓存命中回查：默认关闭，配置 billing.enabled=true 才生效。
+	// Key 级日配额：与 usage 台账分开落盘（不同维度，复用会污染聚合口径）。
+	kqPath := cfg.KeyQuotaFile
+	if strings.TrimSpace(kqPath) == "" {
+		kqPath = filepath.Join(filepath.Dir(cfg.StateFile), "keyquota.json")
+	}
+	// 缓存命中回查（2026-12-04）：默认关闭，配置 billing.enabled=true 才生效。
 	var billc *billing.Client
 	if cfg.Billing.Enabled {
 		to := time.Duration(cfg.Billing.TimeoutSeconds) * time.Second
 		billc = billing.New(to)
-		// 并发上限按**实际生效值**打日志（复审 P2）：handler 在 <=0 时回落
-		// billConcurrencyDefault，这里必须与 server.NewHandler 同一口径，
-		// 否则配置写 0 时日志显示 0、实际却是 16。
-		billConc := cfg.Billing.MaxConcurrency
-		if billConc <= 0 {
-			billConc = server.BillConcurrencyDefault
+		n := cfg.Billing.MaxConcurrency
+		if n <= 0 {
+			n = server.BillConcurrencyDefault
 		}
-		log.Printf("[billing] 缓存命中回查已启用（超时 %v，并发上限 %d）——SSE 报 0 时异步补真值",
-			billc.Timeout(), billConc)
+		log.Printf("[billing] 缓存命中回查已启用（超时 %v，并发上限 %d）——SSE 报 0 时异步补真值", to, n)
+	}
+	kq := keyquota.New(kqPath)
+	if len(cfg.Keys) > 0 {
+		log.Printf("[keyquota] 多密钥 %d 把，配额台账 %s", len(cfg.Keys), kqPath)
 	}
 
 	// 请求记录：内存指标 + 可选 JSONL 归档（面板「运行日志」页的请求记录）。
@@ -193,6 +258,7 @@ func main() {
 		Enabled:    cfg.SessionSticky.Enabled,
 		TTL:        cfg.SessionTTL,
 		GCInterval: cfg.SessionGCInterval,
+		IdleTTL:    cfg.SessionIdleTTL,
 	})
 	defer sess.Stop()
 
@@ -204,24 +270,42 @@ func main() {
 		CheckinEnabled:         cfg.Schedule.CheckinEnabled,
 		KeepaliveEnabled:       cfg.Schedule.KeepaliveEnabled,
 		BalanceRefreshInterval: cfg.BalanceRefreshInt,
+		CheckinPendingWindow:   cfg.CheckinPendingWindowDur,
 	})
 
 	h := server.NewHandler(server.Config{
-		Pool:              p,
-		Upstream:          up,
-		APIKey:            cfg.APIKey,
-		DefaultModel:      cfg.DefaultModel,
-		PromptMode:        cfg.Prompt.Mode,
-		PromptText:        cfg.PromptText,
-		MaxFunction:       cfg.Upstream.MaxFunction,
-		Session:           sess,
-		Usage:             rec,
-		RequestLog:        rlog,
-		RequestClientInfo: cfg.Logging.RequestClientInfo,
-		Billing:           billc,
-
-		BillingMaxConcurrency: cfg.Billing.MaxConcurrency,
+		Pool:                    p,
+		Upstream:                up,
+		APIKey:                  cfg.APIKey,
+		DefaultModel:            cfg.DefaultModel,
+		PromptMode:              cfg.Prompt.Mode,
+		PromptText:              cfg.PromptText,
+		MaxFunction:             cfg.Upstream.MaxFunction,
+		Session:                 sess,
+		Usage:                   rec,
+		RequestLog:              rlog,
+		RequestClientInfo:       cfg.Logging.RequestClientInfo,
+		Keys:                    cfg.Keys,
+		KeyQuota:                kq,
+		Billing:                 billc,
+		BillingMaxConcurrency:   cfg.Billing.MaxConcurrency,
+		StreamMode:              cfg.StreamRecovery.Mode,
+		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
+		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
+		QuotaTotal:              cfg.KeyQuotaTotalDaily,
 	})
+	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
+	// 缺省（enabled=false / edges 为空）完全关闭，行为与旧版逐位一致。
+	if err := applyEgress(h, cfg); err != nil {
+		log.Fatalf("egress: %v", err)
+	}
+	if cfg.Egress.Enabled && len(cfg.Egress.Edges) > 0 {
+		log.Printf("[egress] 出口回退已启用：%d 条边 / %d 条映射（catalog_ttl=%v max_hops=%d max_steps=%d budget=%v）",
+			len(cfg.Egress.Edges), len(cfg.Egress.Mappings),
+			cfg.EgressCatalogTTL, cfg.Egress.MaxHops, cfg.Egress.MaxSteps, cfg.EgressTotalBudget)
+	} else {
+		log.Printf("[egress] 出口回退关闭（默认；单出口轮转，失败回 503）")
+	}
 	// 账号资料（备注名/分组）：独立文件，与凭证/池状态互不干扰。
 	// 落点跟 state_file 同目录：改 state_file 就是改整个数据目录。
 	prof := profile.New(filepath.Join(filepath.Dir(cfg.StateFile), "profiles.json"))
@@ -252,6 +336,8 @@ func main() {
 		Usage:      rec,
 		RequestLog: rlog,
 		ConfigPath: *cfgPath,
+		// 出口回退摘要：每次 overview 现算（目录快照/图都是原子的，不持锁）。
+		Egress: h.EgressSummary,
 		LoadConfig: func() (any, error) {
 			cfgMu.Lock()
 			defer cfgMu.Unlock()
@@ -269,6 +355,12 @@ func main() {
 			if path == "" {
 				path = "config.json"
 			}
+			// 图先在内存里编译成功再落盘：否则文件已改、运行态没改，
+			// 面板显示的和实际跑的对不上（egress 是热项，不靠重启兜底）。
+			graph, err := server.NewFallbackGraph(next.Egress.Edges, next.Egress.Mappings)
+			if err != nil {
+				return nil, fmt.Errorf("egress: %w", err)
+			}
 			if err := SaveFile(path, next); err != nil {
 				return nil, err
 			}
@@ -276,6 +368,15 @@ func main() {
 			// 热生效：池参数、运行期设置、出站身份/超时、会话粘性开关。
 			// 排程（时点/开关/余额周期）不走这里，如实报"需重启"（RestartFields）。
 			p.ApplyLimits(limitsOf(next))
+			p.SetDeferredBlame(next.Pool.DeferredBlame)
+			p.SetFailLadder(next.Pool.FailLadder)
+			p.SetSelectionPipeline(next.Pool.SelectionPipeline)
+			p.SetQueuePerModel(next.Pool.QueuePerModel)
+			applyCheckinToggles(p, next)
+			p.SetAsyncStateSave(next.Pool.AsyncStateSave) // 异步落盘（两态；关闭时持锁排空队列）
+			// pending 窗口是热项：改完下一轮 pending 就按新时长，不要求重启。
+			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
+			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
 				DefaultModel: next.DefaultModel,
 				PromptMode:   next.Prompt.Mode,
@@ -285,7 +386,7 @@ func main() {
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)
-			sess.Apply(session.Config{Enabled: next.SessionSticky.Enabled, TTL: next.SessionTTL})
+			sess.Apply(session.Config{Enabled: next.SessionSticky.Enabled, TTL: next.SessionTTL, IdleTTL: next.SessionIdleTTL})
 			// 来源记录开关是热项（每次请求现读）；归档段需重启，由 RestartFields 如实报出。
 			h.SetRequestClientInfo(next.Logging.RequestClientInfo)
 			return RestartFields(bound, next), nil
@@ -321,7 +422,13 @@ func main() {
 	}
 	log.Printf("traework2api listening on %s (api_key=%v) panel http://%s/panel/", cfg.Listen, cfg.APIKey != "", host)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http: %v", err)
+		// 不能用 log.Fatalf：它走 os.Exit，会跳过所有 defer——包括 p.Close()
+		// （异步落盘未排空的快照就此丢失）。先显式关池再以同样的非零码退出。
+		log.Printf("http: %v", err)
+		if cerr := p.Close(); cerr != nil {
+			log.Printf("[pool] 退出前关池失败: %v", cerr)
+		}
+		os.Exit(1)
 	}
 	log.Printf("bye")
 }

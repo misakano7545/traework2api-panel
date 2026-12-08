@@ -26,6 +26,7 @@ func TestKeyStorageHelpersRuntime(t *testing.T) {
 	driver := `
 const assert = require('assert');
 const LS_KEY = 'tw2a_key';
+let accRaw = [];
 // 假存储：可正常读写，也可切换成「访问即抛」（浏览器禁用存储的形态）
 let throwOnAccess = false;
 const mk = () => ({
@@ -46,6 +47,8 @@ globalThis.openKey = () => { gateOpened++; };
 ` + extractJSFunc(t, src, "storedKey") + "\n" +
 		extractJSFunc(t, src, "saveKey") + "\n" +
 		extractJSFunc(t, src, "clearKey") + "\n" +
+		timeoutBlock(t, "15000") + "\n" +
+		apiJSSource(t) + "\n" +
 		apiSrc + `
 // 空存储 → 空串（不是 null/undefined：调用方直接拿去拼 Bearer）
 assert.strictEqual(storedKey(), '', '空存储应回空串');

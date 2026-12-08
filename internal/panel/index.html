@@ -195,6 +195,79 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .stat .k { color: var(--ink-3); font-size: 11.5px; margin-top: 5px; }
 .stat.good .v { color: var(--ok); } .stat.warn .v { color: var(--warn); } .stat.bad .v { color: var(--bad); }
 
+/* 数据过期横幅：只在轮询失败时出现，成功即消失。用 warn 语义色，不做装饰。 */
+.stale-banner {
+  display: flex; align-items: center; gap: 8px;
+  margin: 0 0 14px; padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
+  border-radius: 8px; background: var(--warn-soft); color: var(--warn);
+  font-size: 12.5px; line-height: 1.4;
+}
+.stale-banner[hidden] { display: none; }
+
+/* ── 需处理事项（alertBar）──────────────────────────────────────────
+   只在真有异常时出现；默认 hidden 不占位。每条是一个可点击的 chip，
+   颜色只表达「要不要我处理」：红=必须动手，黄=该看一眼，灰=仅提示。 */
+.alertbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+.alertbar[hidden] { display: none; }
+.alert-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: 8px; cursor: pointer;
+  font: 600 12.5px/1.35 var(--sans);
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2);
+  transition: border-color .12s, background .12s;
+}
+.alert-chip:hover { border-color: currentColor; }
+/* 没有 data-act 的 chip 只承载 tooltip（如出口目录），不做成可点的样子。 */
+.alert-chip:not([data-act]) { cursor: default; }
+.alert-chip:not([data-act]):hover { border-color: var(--line); }
+.alert-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.alert-chip.bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+.alert-chip.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
+.alert-chip.mute { color: var(--ink-3); }
+
+/* KPI 降为第二层：视觉上弱化一档（数值仍可读，不再抢首屏视线）。 */
+.stats.quiet .stat .v { font-size: 19px; font-weight: 600; }
+.stats.quiet .stat .k { font-size: 11px; }
+.stats.quiet .stat { padding: 9px 12px; }
+
+/* 第二层提示行：公平度等摘要小卡。 */
+.insight-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 14px; }
+.insight-row[hidden] { display: none; }
+.mini {
+  display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 7px 12px; border-radius: 8px; cursor: default;
+  border: 1px solid var(--line); background: var(--surface-2);
+  font: 500 12px/1.4 var(--sans); color: var(--ink-2);
+}
+.mini b { font-weight: 650; color: var(--ink-1); }
+.mini.warn { border-color: color-mix(in srgb, var(--warn) 32%, var(--line)); background: var(--warn-soft); color: var(--warn); }
+.mini.warn b { color: var(--warn); }
+
+/* 压力卡：button 元素（可点开明细），保持 .mini 的视觉但去掉按钮默认外观。 */
+button.mini { cursor: pointer; text-align: left; }
+button.mini:hover { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
+button.mini[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); }
+.mini-hint { align-self: center; color: var(--ink-3); font-size: 11.5px; }
+.mini-detail {
+  display: inline-block; margin: 0 0 14px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+}
+.mini-detail[hidden] { display: none; }
+.mini-detail table { border-collapse: collapse; font-size: 12px; }
+.mini-detail th, .mini-detail td { padding: 4px 10px; text-align: right; }
+.mini-detail th:first-child, .mini-detail td:first-child { text-align: left; }
+.mini-detail th { color: var(--ink-3); font-weight: 500; border-bottom: 1px solid var(--line); }
+.mini-detail td { font-variant-numeric: tabular-nums; }
+.mini-detail .empty { color: var(--ink-3); text-align: left; }
+.mini-detail-title { font-weight: 650; color: var(--ink-2); margin-bottom: 6px; }
+.mini-detail .mini-note { margin-top: 6px; color: var(--ink-3); font-size: 11.5px; line-height: 1.5; max-width: 520px; }
+.mini-detail.flash { animation: detail-flash 1.2s ease-out 1; }
+@keyframes detail-flash {
+  0% { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  100% { border-color: var(--line); box-shadow: none; }
+}
+
 /* ── 面板块 ───────────────────────────────────────────────────────── */
 .box { background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow); margin-bottom: 20px; overflow: hidden; }
 .box > header { display: flex; align-items: center; gap: 12px; padding: 12px 17px; border-bottom: 1px solid var(--line-soft); }
@@ -291,6 +364,10 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .rate-limit span { color: var(--ink-2); }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
 .acts button { padding: 3.5px 8px; font-size: 12.5px; white-space: nowrap; flex: none; }
+/* 人工权重（方案 C）：行内小输入框 + 设权重按钮，只占一行不换行 */
+.wgt { display: inline-flex; gap: 4px; align-items: center; }
+.wgt-inp { width: 58px; padding: 3px 5px; font-size: 12.5px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg2); color: var(--fg); }
 
 .empty { padding: 40px 20px; text-align: center; color: var(--ink-3); }
 .empty .big { font-size: 14px; color: var(--ink-2); margin-bottom: 6px; }
@@ -730,9 +807,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       </button>
     </div>
 
+    <!-- 数据新鲜度：轮询（quiet）失败时不能只靠 toast（3.6s 就没），否则用户会把
+         几分钟前的数字当实时。常驻到下一次成功为止，成功即隐藏。 -->
+    <div class="stale-banner" id="staleBanner" hidden role="status"></div>
+
     <!-- 账号池 -->
     <section class="view" id="view-accounts">
-      <div class="stats">
+      <!-- 需处理事项：只在真有异常时出现（默认隐藏，不占空白）。信息层级在 KPI 之上：
+           先回答「要不要我动手」，再给统计数字。每条可点击定位/筛选账号行。 -->
+      <div class="alertbar" id="alertBar" hidden></div>
+      <div class="stats quiet">
         <div class="stat"><div class="v" id="sTotal">-</div><div class="k">账号总数</div></div>
         <div class="stat good"><div class="v" id="sHealthy">-</div><div class="k">可用</div></div>
         <div class="stat warn"><div class="v" id="sCooling">-</div><div class="k">冷却中</div></div>
@@ -745,6 +829,19 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <!-- 排程现状：下次签到/保活几点（时点在服务端配置里，改排程要重启）。 -->
         <div class="stat" title="排程现状（面板只读）"><div class="v" id="sSchedule">-</div><div class="k">下次签到</div></div>
       </div>
+      <!-- 第二层提示：公平度摘要。纯前端读 overview.fairness，后端无字段时整块隐藏。 -->
+      <div class="insight-row" id="fairRow" hidden>
+        <div class="mini" id="fairCard" title=""></div>
+      </div>
+      <!-- 并发压力（D）：overview.pressure 不存在（旧后端）时整块隐藏。 -->
+      <div class="insight-row" id="pressureRow" hidden>
+        <button class="mini press" id="pressureCard" type="button" aria-expanded="false"
+          title="全池在途/上限与排队人数；点击展开分模型明细"></button>
+        <span class="mini-hint" id="pressureHint">点开看分模型明细</span>
+      </div>
+      <div class="mini-detail" id="pressureDetail" hidden></div>
+      <!-- 出口目录详情：正常时隐藏；alertBar 的出口 chip 点击后展开并滚动到这里。 -->
+      <div class="mini-detail" id="egressDetail" hidden></div>
       <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
            打开页面零上游请求。上游按失效时刻先后扣减（FEFO），所以「最近到期」
            那一行最该先看：它的余额会在那天作废。 -->
@@ -771,6 +868,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <h3>账号池</h3>
           <span class="grow"></span>
           <span class="note" id="agHostNote" title="当前生效的 agent 基址与来源（自动发现 > 显式配置 > 内置常量）"></span>
+          <span class="note" id="accQuick" hidden></span>
           <span class="note" id="accNote"></span>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnCheckinState" title="只读查询各账号今天签了没（不领取、不吃额度）">签到状态</button>
@@ -778,6 +876,13 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <button class="xs" id="btnKeepalive" title="立刻对全账号刷新 token（不花积分）">全部保活</button>
           <button class="xs" id="btnImport" title="粘贴「登录回调链接」或「凭证 JSON」导入账号（与「添加账号」同一条换票/落盘管线）">导入凭证</button>
           <button class="xs" id="btnRotateDeviceAll" title="给每个号换一套签到/积分用的设备指纹（9074 风控标记时用；服务端按设备记账，换号即重新计数）">全部换指纹</button>
+          <select id="accSort" title="账号表排序方式" style="font-size:12px;padding:2px 4px">
+            <option value="default">默认（状态优先）</option>
+            <option value="credit-desc">剩余额度 多→少</option>
+            <option value="credit-asc">剩余额度 少→多</option>
+            <option value="expire-asc">到期 近→远</option>
+            <option value="expire-desc">到期 远→近</option>
+          </select>
           <select id="accGroup" title="按分组筛选（分组是本地面板资料，不影响选号）" style="font-size:12px;padding:2px 4px">
             <option value="">全部分组</option>
             <option value="__ungrouped__">未分组</option>
@@ -1349,6 +1454,24 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   </div>
 </div>
 
+<!-- 账号诊断（方案 B 第三段）：三族退避阶梯 + 模型级冷却 + 选号摘要 + 签到三闸。
+     只在点「诊断」时打开并拉一次（GET .../diagnostics，纯读），首屏不渲染任何阶梯。 -->
+<div class="veil" id="diagVeil">
+  <div class="dlg" style="width:560px">
+    <header>
+      <h3>账号诊断</h3>
+      <div class="hint" id="diagWho"></div>
+    </header>
+    <div class="body" id="diagBody">
+      <div class="state" id="diagLoad">读取中…</div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnDiagClose">关闭</button>
+    </footer>
+  </div>
+</div>
+
 <!-- 密钥 -->
 <div class="veil" id="keyVeil">
   <div class="dlg" style="width:420px">
@@ -1383,6 +1506,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 </div>
 
 <div id="toasts"></div>
+<script src="api.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

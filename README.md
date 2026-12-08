@@ -155,7 +155,7 @@ go build -o tw2api ./cmd/server
 | `cooldown` | `plan_credit`（1005 硬冷却，Trae 扩展）、`soft_rate` + `soft_rate_max`（限流指数退避封顶） |
 | `schedule` | `checkin_hours` / `keepalive_hours` 时点数组 + `*_enabled` 开关，`balance_refresh_*` 周期刷余额 |
 | `upstream` | 超时三元组（短请求 / 首字节 / 流内空闲）+ `user_agent` / `client_version` 覆盖 |
-| `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口 |
+| `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口、**有界排队**（见下） |
 | `session_sticky` | 会话粘性开关 / TTL / GC 周期 |
 | `prompt` | 系统提示词改写模式与文件 |
 
@@ -175,6 +175,58 @@ go build -o tw2api ./cmd/server
 （共享状态）、`features.sanitize_blacklist_fingerprints`、`pool.max_in_flight_global`、
 `pool.cost_explore_interval`（成本分层探索）、`upstream.device_token*/cli_version` 未提供——
 写成空壳字段只会让人以为改了有效果。
+
+## 有界排队（`pool.queue_cap` / `pool.queue_wait`）
+
+默认 `queue_cap=0`：容量满直接回 429，不排队（与旧版一致）。设成大于 0 后，
+容量满的请求会进队列等号，等到号就继续，等到超时或队满才回 429。
+
+```json
+"pool": {
+  "global_max_in_flight": 8,
+  "model_max_in_flight": 2,
+  "queue_cap": 16,
+  "queue_lane_cap": 4,
+  "queue_wait": "3s"
+}
+```
+
+| 键 | 含义 |
+|---|---|
+| `pool.global_max_in_flight` | 全池在途上限（0 = 不限） |
+| `pool.model_max_in_flight` | 单账号 × 单模型在途上限（0 = 不限） |
+| `pool.queue_cap` | 队列人数上限（0 = 不排队，默认） |
+| `pool.queue_lane_cap` | 单条模型车道的排队人数上限（0 = 不限，默认） |
+| `pool.queue_wait` | 单次排队最长等待（空/`0s` 且开了排队 → 默认 `10s`） |
+| `pool.queue_per_model` | 排队按模型分道（false = 单队列，默认） |
+
+**排队语义（严格 FIFO，务必先读这段）**：
+
+1. **默认只有一条全局队列**（`queue_per_model=false`）。队列里已经有人等号时，
+   新到的请求一律排到队尾，**即使此刻正好有名额空着**。这样名额永远先给队首，
+   后来的请求无法靠「抢先拿锁」插队（否则持续流量下队首会被反复插队直到超时饿死）。
+2. **单队列的代价是可能牺牲空闲模型的容量**：模型 `A` 的在途名额占满、队列里有人
+   在等 `A` 时，一个只想要 `B` 的请求（而 `B` 明明有空闲号）也要排在同一条队里，
+   `queue_cap` 满了甚至直接 429 —— 这就是 head-of-line blocking。
+   把 `queue_per_model` 设成 `true` 可消除它：每个上游模型一条自己的 FIFO 车道，
+   队首门控只在车道内生效，`A` 满额只堵 `A`，`B` 有空位立刻放行。
+   分道**不放松任何容量闸**：`global_max_in_flight` 满时所有车道一起等，
+   `queue_cap` 仍是所有车道合计的人数上限（保护进程内存/上游压力）。
+   代价是跨模型的先来后到不再保证 —— 这是有意的取舍。
+3. **`queue_cap` 的触发条件**是「队列人数」而不是「全池在途数」：队列人数已达
+   `queue_cap` 时新请求立刻回 `429`（`ErrQueueFull`）；排队超过 `queue_wait`
+   回 `429`（`ErrQueueTimeout`）；请求方 `ctx` 取消则按取消处理并撤队。
+4. 排队期间**不持锁**，每轮被唤醒后重新检查自己是不是队首；撤队按自己的序号
+   精确摘除，不会误删别人的排队位、也不会把别人的名额算到自己头上。
+5. 容量闸全关（`global_max_in_flight` / `model_max_in_flight` / `queue_cap`
+   都是 0）时，容量满沿用旧语义回 `503`，不走排队。
+6. **`queue_lane_cap` 是可选的单模型车道上限**（缺省 0 = 不限，与加这档之前
+   完全一致）：`queue_cap` 只限总人数，一个热门模型能把全部排队位吃光。
+   设成大于 0 后，每条模型车道最多容纳这么多等待者；该模型的新请求遇到本车道
+   已满就立刻回 `429`（`ErrQueueFull`，不占排队位），冷门模型仍有空位。
+   两种队列模式都生效：`queue_per_model=false` 时按全局队列里同模型的人数计数，
+   `true` 时就是那条车道；与 `queue_cap` 是「与」关系。热改调小**不驱逐**已经
+   排队的等待者，只是不再接纳这条车道的新等待者（显式改回 0 立刻恢复不限）。
 
 ## 发版
 
@@ -196,6 +248,34 @@ git tag "v$VERSION" && git push origin "v$VERSION"
   注入真实版本号；不要手改它。
 
 ## 运维
+
+### 落盘健康度（`pool.async_state_save` / overview 的 `state_save_error`）
+
+`pool.async_state_save` 缺省 `false`（锁内同步写，与旧版逐字节一致）。设为 `true` 后，
+取号热路径只做「锁内深拷贝快照」，写盘交给单个 goroutine 串行执行：`state.json` 的
+mtime 不再随每次取号刷新，取号也不再被磁盘 20ms 串行化。
+
+代价与边界：
+
+- 快照最多积压 **1** 个（新的覆盖旧的），崩溃最多丢「最后一次成功写之后」的约一次写盘；
+- **关键状态仍同步落盘**：人工权重、删号、禁用/启用、暂停、清冷却、签到 claim/status/pending
+  闸门、设备轮换计数——这些调用返回时值已经在盘上；
+- 退出（含 `SIGINT`/`SIGTERM` 与 `ListenAndServe` 异常）都会先 flush 队列再退出。
+
+**监控口径（必须外部消费）**：`GET /panel/api/overview` 的 `state_save_error` 是异步落盘的
+健康摘要，前端目前**不渲染**它，需要外部监控/告警读取：
+
+```json
+{"enabled": true, "pending": false, "error": "", "error_at": "0001-01-01T00:00:00Z",
+ "last_ok_at": "2026-12-08T10:00:00+08:00", "err_count": 0, "saved_seq": 42,
+ "healthy": true, "lagging": false, "writing": false}
+```
+
+- `error != ""` = **当前**写盘失败（成功一次即自动清空，`err_count` 是累计失败次数）；
+- `pending`/`writing` = 队列里还有快照 / 正在写盘，此刻磁盘可能略落后于内存；
+- `lagging` = `saved_seq` 落后于内存最新快照序号（等价于「磁盘还没追上内存」）。
+
+建议告警：`error != ""` 持续 1 分钟，或 `lagging && pending` 持续 5 分钟。
 
 ```bash
 ./signin.sh             # 批量签到（全账号，自动 refresh 过期 token）
@@ -1146,7 +1226,7 @@ internal/prompt/  系统提示词（内置默认 + 文件覆盖 + 改写）
 internal/usage/   调用用量台账（分桶 + 持久化）
 login.sh / signin.sh / credit.sh  运维脚本
 auths/            （gitignored）trae-*.json 凭证
-data/             （gitignored）state.json 池状态、usage.json 用量台账
+data/             （gitignored）state.json 池状态、state.sidecar.json 新增状态、usage.json 用量台账
 ```
 
 ## 脱敏说明

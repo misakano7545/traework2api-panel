@@ -41,10 +41,28 @@ func TestThemePreheat(t *testing.T) {
 // TestAssetURLCarriesFingerprint：脚本 URL 带内容指纹，缓存回放旧 app.js 时 URL 必然不同。
 func TestAssetURLCarriesFingerprint(t *testing.T) {
 	html := string(indexHTML)
-	for _, want := range []string{"src=\"app.js?v=" + fingerprint(appJS) + "\"", "src=\"theme.js?v=" + fingerprint(themeJS) + "\""} {
+	for _, want := range []string{"src=\"app.js?v=" + fingerprint(appJS) + "\"", "src=\"theme.js?v=" + fingerprint(themeJS) + "\"", "src=\"api.js?v=" + fingerprint(apiJS) + "\""} {
 		if !strings.Contains(html, want) {
 			t.Errorf("注入后的页面缺少 %s", want)
 		}
+	}
+}
+
+// TestAPIScriptLoadsBeforeApp：api.js 必须排在 app.js 之前。app.js 的 api()
+// 薄封装直接调 API.request，顺序反了就是首屏 ReferenceError（白屏，且只有真
+// 浏览器能看出来——node 单测里两者是分开 eval 的）。
+func TestAPIScriptLoadsBeforeApp(t *testing.T) {
+	html := string(indexHTMLRaw)
+	api := strings.Index(html, `src="api.js"`)
+	app := strings.Index(html, `src="app.js"`)
+	if api < 0 {
+		t.Fatal("index.html 没有引用 api.js")
+	}
+	if app < 0 || api > app {
+		t.Fatal("api.js 必须在 app.js 之前加载")
+	}
+	if strings.Contains(html, "<script>") {
+		t.Fatal("页面不能有内联脚本（CSP script-src 'self'）")
 	}
 }
 

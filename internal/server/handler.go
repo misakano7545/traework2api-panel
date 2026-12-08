@@ -17,6 +17,7 @@ import (
 	"traework2api/internal/auth"
 	"traework2api/internal/billing"
 	"traework2api/internal/httpauth"
+	"traework2api/internal/keyquota"
 	"traework2api/internal/pool"
 	"traework2api/internal/prompt"
 	"traework2api/internal/reqlog"
@@ -49,13 +50,28 @@ type Config struct {
 	// 是否填调用来源（IP/UA）——比 token 计数敏感，运营可自行决定是否落盘。
 	RequestLog        *reqlog.Recorder
 	RequestClientInfo bool
+	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey，每把可带每日请求上限。
+	// 与 APIKey 同时存在时 Keys 生效（APIKey 留作单一密钥的兼容入口）。
+	Keys []keyquota.Key
+	// KeyQuota Key 级日用量计数器；nil = 不做 Key 级限流。
+	KeyQuota *keyquota.Counter
+	// QuotaTotal 百分比配额的分母（所有 key 合计的日请求总量）。
+	// 0 = 未配置：此时 "30%" 这类写法解析不出绝对值，按「不限」处理。
+	QuotaTotal int64
 	// Billing 计费账单回查（2026-12-04）：把上游 SSE 报 0 的缓存命中，
 	// 事后从 /api/v1/commercial/get_session_usage 补回来。
-	// nil = 不启用。回查是异步的，绝不阻塞响应。
+	// nil = 不启用。回查是**异步**的，绝不阻塞响应。
 	Billing *billing.Client
 	// BillingMaxConcurrency 同时在跑的回查数上限（0 = 用缺省 16）。
 	// 名额满时这次回查直接跳过并计一次 skipped，不排队、不阻塞响应。
 	BillingMaxConcurrency int
+	// StreamMode 流式失败恢复模式：off（默认，现行为）/ aggregate / hybrid。
+	// 见 cmd/server/config.go 的 StreamRecovery 注释。
+	StreamMode string
+	// StreamFirstTokenTimeout 仅 hybrid 用：首字等待上限，超时转聚合。
+	StreamFirstTokenTimeout time.Duration
+	// StreamMaxAggregateBytes 聚合缓冲上限（0 = 用缺省 64 MiB）。
+	StreamMaxAggregateBytes int64
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -95,6 +111,14 @@ type Handler struct {
 
 	// billSem 回查并发名额（复审 P1#5）。nil = 不启用回查。
 	billSem chan struct{}
+
+	// realmCat 出口目录快照（方案 E 第 1 层）。每次 fetchDynamicModels 成功时
+	// 冻结一版不可变快照；跨区回退只能拿它当「目标地区有这个模型」的证据。
+	// 与 dynamicModelsCache 不同：那是可变在线索引，这是请求内固定版本的只读副本。
+	realmCat realmCatalogHolder
+
+	// fallback 出口回退有向图 + 策略（方案 E 第 2/3 层）。零值 = 空图 = 关闭。
+	fallback fallbackState
 }
 
 // NewHandler 构建 handler。
@@ -163,6 +187,43 @@ type Runtime struct {
 	MaxFunction string
 	// APIKey 空 = 不鉴权。整份 Runtime 一起套用，所以"面板里把密钥清空"也能立即生效。
 	APIKey string
+	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
+	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
+	// 为空 = 退回单 APIKey 的老行为（含「都不配 = 不鉴权」）。
+	Keys []keyquota.Key
+	// Quota 多密钥的日用量计数器；nil = 不做 Key 级限流。
+	Quota *keyquota.Counter
+	// QuotaTotal 百分比配额的**分母**（所有 key 合计的日请求总量）。
+	// 0 = 未配置：此时 "30%" 这类写法解析不出绝对值，按「不限」处理。
+	QuotaTotal int64
+}
+
+// keyList 返回 runtime 里的密钥明文列表与对应名字（无多密钥配置时退回单 APIKey）。
+func (rt Runtime) keyList() (secrets, names []string) {
+	if len(rt.Keys) > 0 {
+		for _, k := range rt.Keys {
+			secrets = append(secrets, k.Secret)
+			names = append(names, k.Name)
+		}
+		return secrets, names
+	}
+	if rt.APIKey != "" {
+		return []string{rt.APIKey}, []string{"default"}
+	}
+	return nil, nil
+}
+
+// quotaOf 该 Key 名字的日上限（**已解析成绝对次数**）；找不到返回 0 = 不限。
+//
+// 百分比形态在这里落地：以 Runtime.QuotaTotal 为分母。总量没配（<=0）时
+// Resolve 返回 0 = 不限（由启动日志告警，见 main.go）。
+func (rt Runtime) quotaOf(name string) int64 {
+	for _, k := range rt.Keys {
+		if k.Name == name {
+			return k.DailyRequests.Resolve(rt.QuotaTotal)
+		}
+	}
+	return 0
 }
 
 // DefaultMaxFunction 未配置时用哪个面上发 Max（客户端自己的主对话面）。
@@ -182,6 +243,13 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.PromptMode, h.cfg.PromptText = rt.PromptMode, rt.PromptText
 	h.cfg.MaxFunction = rt.MaxFunction
 	h.cfg.APIKey = rt.APIKey
+	// 多密钥：面板保存配置时一并套用（与 api_key 同一条路，热生效）。
+	// 注意 Keys 用「传了就覆盖」而不是「非空才覆盖」：否则面板上清空 Keys、
+	// 退回单密钥这条路径永远走不通。
+	h.cfg.Keys = rt.Keys
+	if rt.Quota != nil {
+		h.cfg.KeyQuota = rt.Quota
+	}
 }
 
 func (h *Handler) runtime() Runtime {
@@ -193,6 +261,13 @@ func (h *Handler) runtime() Runtime {
 		PromptText:   h.cfg.PromptText,
 		MaxFunction:  h.cfg.MaxFunction,
 		APIKey:       h.cfg.APIKey,
+		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
+		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
+		Keys:  h.cfg.Keys,
+		Quota: h.cfg.KeyQuota,
+		// QuotaTotal 也要一起返回：quotaOf 用它解析百分比，漏了就等于
+		// 所有 "30%" 都退化成「不限」（这是 Keys 漏读同一个坑）。
+		QuotaTotal: h.cfg.QuotaTotal,
 	}
 }
 
@@ -216,21 +291,45 @@ func (h *Handler) applyPrompt(body []byte) []byte {
 	return body
 }
 
-// authOK 校验 Bearer 密钥；未设密钥（want 空）= 放行（仅本机）。
-// 各入站协议的 withAuth 包装只负责把失败写成自己协议形状的错误体，比较逻辑只此一份。
-func (h *Handler) authOK(r *http.Request) bool {
-	// 密钥随配置热改（面板改了立刻用新的），所以每次都从 runtime 读，不缓存到局部闭包。
-	want := h.runtime().APIKey
-	if want == "" {
-		return true
+// authOK 校验 Bearer 密钥并顺带做 **Key 级日配额**判定（2026-12-04）。
+//
+// 与旧行为的关系：
+//   - 无多密钥配置时退化为「单 APIKey」原逻辑，配额不生效（quotaOf 返回 0 = 不限）；
+//   - 两者都不配 = 不鉴权，恒放行。
+//
+// 配额是**预占**语义：放行即 +1，不等请求结束（见 keyquota.Counter.Allow）。
+// 超限时调用方回 429（与上游限流同一码，客户端天然知道要退避）。
+//
+// 返回 (放行, Key 名)。Key 名用于台账/面板；未鉴权时为 ""。
+func (h *Handler) authOK(r *http.Request) (string, bool) {
+	rt := h.runtime()
+	secrets, names := rt.keyList()
+	if len(secrets) == 0 {
+		return "", true // 未启用鉴权（仅本机用）
 	}
-	return httpauth.VerifyBearer(r, want)
+	name, ok := httpauth.MatchKey(r, secrets, names)
+	if !ok {
+		return "", false
+	}
+	// 单密钥（旧配置）不记配额：没配上限，也就没有记账的意义。
+	if len(rt.Keys) == 0 || rt.Quota == nil {
+		return name, true
+	}
+	allow, _, _ := rt.Quota.Allow(name, time.Now(), rt.quotaOf(name))
+	return name, allow
 }
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !h.authOK(r) {
-			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+		name, ok := h.authOK(r)
+		if !ok {
+			// 密钥本身无效与「额度用尽」是两件事，必须分开回：
+			// 前者改 key 才能解决，后者等到明天就恢复（客户端可按 429 退避）。
+			if name == "" {
+				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+				return
+			}
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "daily request quota exhausted for this API key")
 			return
 		}
 		next(w, r)
@@ -599,6 +698,10 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.fetched = time.Now()
 	dynamicModelsCache.lastFail = time.Time{}
 	dynamicModelsCache.Unlock()
+	// 目录证据（方案 E）：同一份结果冻结成不可变快照，供跨区回退判定使用。
+	// 必须放在上面释放 dynamicModelsCache 之后——快照构造只读 merged，不需要那把锁；
+	// 反过来在锁内做（并可能被下游读到）就会给「目录锁 → 取池锁」留出路径。
+	h.installRealmCatalog(merged)
 	return merged
 }
 
@@ -836,6 +939,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 地区前缀（[realm:]model）在这里剥掉：后面 mapModel / 出站 body / 台账都用裸名。
 	realm, bareModel := resolveModel(peek.Model)
+	// 显式出口（方案 E）：Header / query 与模型前缀同级——客户端明确指定了走哪个区，
+	// 这个请求就**永不回退**（前缀在下面判定，两者任一出现都算否决）。
+	// 值合法时同时改路由；值非法时只否决回退、不改路由（客户端表态了，就别猜）。
+	explicitRealm, explicitByHeader := explicitRealmFromRequest(r)
 	// 请求记录 = 最终地区 + 客户端要的名字（-max 后缀下面会被剥掉，先留一份）。realm 要等
 	// 两次兜底才定死，所以闭包复写：mapModel 报 400 提前返回时也要带上名字。
 	shownModel := bareModel
@@ -846,8 +953,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	prefixed := bareModel != peek.Model
 	if !prefixed {
-		// 裸名：按模型表里该名字的归属地区兜底（表里没有 = 国内版，老客户端零回归）。
-		if r := h.modelRealm(strings.TrimSpace(bareModel)); r != "" {
+		if explicitRealm != "" {
+			// Header/query 指定的出口优先于目录归属猜测：客户端比目录更知道
+			// 自己要哪个区（例如用国内号调只有国际版才有的别名）。
+			realm = explicitRealm
+		} else if r := h.modelRealm(strings.TrimSpace(bareModel)); r != "" {
+			// 裸名：按模型表里该名字的归属地区兜底（表里没有 = 国内版，老客户端零回归）。
 			realm = r
 		}
 	}
@@ -877,8 +988,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 裸名经别名落到别的地区（如 Gemini-3.1-Pro-Preview → gemini-3.1-pro）：地区以模型为准，
-	// 否则会拿国内号去接国际模型。带前缀的请求_prefix 权威，不动。
-	if !prefixed {
+	// 否则会拿国内号去接国际模型。带前缀/显式 Header 的请求由客户端定地区，不动。
+	if !prefixed && !explicitByHeader {
 		if r := h.modelRealm(configName); r != "" {
 			realm = r
 		}
@@ -890,11 +1001,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 12 小时。实测（2026-10-21，单国际号）4 个免费模型连打 4/4 全 200，再打一次
 	// gpt-6.1-sol 就把整个号冷却到次日，剩下 34 个能用的国际模型一起 503。
 	// 计划是按模型给的，罚却是按号罚的，这里把它挡在发请求之前。
-	// 例外：走国际版槽位旁路的模型（gpt-6-sol / gpt-6-luna）。目录里的 identity_list 只描述
-	// 「直调这个模型名」那条路，槽位里挂的是 openai/gpt-5.6-sol|luna，Free 号实测能出正文。
-	// 闸门按目录判会把这条路一起挡掉（本地实测：升级前 200/2.9s，升级后 403）。
-	_, slotRouted := upstream.IntlSlotRoute(configName)
-	if h.modelPaidOnly(realm, configName) && !h.realmHasPaidAccount(realm) && !(slotRouted && realm == auth.RealmIntl) {
+	// 判据与回退候选过滤共用 modelBlockedByPlan（同一条件只写一遍）。
+	if h.modelBlockedByPlan(realm, configName) {
 		log.Printf("拒绝订阅专享模型 %s：%s 地区没有订阅档账号（Free 号调它必 1005，不罚号）", configName, realm)
 		writeOpenAIError(w, http.StatusForbidden, "model_requires_subscription",
 			"model "+configName+" requires a paid Trae subscription; every account in this realm is a Free plan")
@@ -908,30 +1016,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	setTraceModel()
 	peek.Model = configName
 
-	body = setModelInBody(body, configName, h.modelPickOnly(realm, configName))
-	body = h.applyPrompt(body)
-	// 国际版：没开档位的模型走租户槽位（config_name=槽位 + model=具体模型）。
-	if route, ok := upstream.IntlSlotRoute(configName); ok && realm == auth.RealmIntl {
-		body = setSlotInBody(body, route)
-	}
-	// 出站通道跟着模型走：网页端那批（gemini-3.1-pro / minimax-m2.7 / kimi-k2.5 …）在
-	// solo_coder 通道，发在 Work 通道会被判 4001。
-	if fn := h.modelFunction(realm, configName); fn != "" {
-		body = setFunctionInBody(body, fn)
-	}
+	// 出站报文一律从**入站原始 body** 构造：换区时会用同一份 origBody 重建，
+	// 不在上一轮出站结果上叠加（槽位/通道/function 都是地区相关的）。
+	// 显式拷贝一份：即使某个改写函数复用了底层数组，也不会污染重建源。
+	origBody := append([]byte(nil), body...)
+	body, maxApplied := h.buildOutboundBody(origBody, outboundSpec{realm: realm, configName: configName, maxOn: maxOn}, sessKey)
 	// Max 上下文：两种开法等价——模型名后缀 __max（客户端原生写法，mapModel 会把后缀
 	// 剥掉，所以判定必须在剥之前用 bareModel）或请求体 max_context:true。
 	//
 	// 没有更大窗口的模型**如实忽略**并留日志，不报错也不硬发：上游表里 solo_work_lite
 	// 面有 12 个条目带 __max 名却与 dev 同窗口，发了等于没发，报错又会让客户端白挂。
 	if maxOn {
-		if v := h.modelMaxVariant(realm, configName); v != "" {
-			body = setModelNameInBody(body, v)
-			// Max 只在部分面上被声明（chat_v3 20/20 更大；solo_work_lite 0/12）。
-			// 面上换到哪儿由 max_function 配，默认 chat_v3。function 不是可调用性约束
-			// （本仓 2026-10-04 实测 4 模型 × 4 轴 16/16 全 200），只影响窗口声明。
-			body = setFunctionInBody(body, h.maxFunction())
-			log.Printf("[max] uid入站模型=%s 出站 model=%s function=%s", configName, v, h.maxFunction())
+		if maxApplied {
+			log.Printf("[max] uid入站模型=%s 出站 model=%s function=%s", configName, h.modelMaxVariant(realm, configName), h.maxFunction())
 		} else {
 			log.Printf("WARN: [max] %s 没有更大的 Max 窗口（上游表无 __max 或与 dev 同窗口），本请求按默认档发出", configName)
 		}
@@ -939,45 +1036,150 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
-	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 按地区选号：国际版模型只有国际号能做，反之亦然。
-		acct, release := h.acquireAccount(tried, sessKey, realm)
-		if acct == nil {
-			break
+	// capacityErr 记「健康号都在忙」造成的失败（新并发闸开启时才可能出现）：
+	// 这种情况一个号都没试过，结尾要回 429 + Retry-After，而不是谎报 503。
+	var capacityErr error
+	// 延迟归因账本（方案 B）：失败先记在这里，只有换号后完整成功才结算。
+	// 请求结束（成功已结算/耗尽/取消）时把剩下的丢弃——没有反例就不定罪。
+	// 开关关闭时账本为 nil（noteFailure 直接走旧的即时记账），行为与旧版逐位一致。
+	var bl *blameLedger
+	if h.cfg.Pool != nil && h.cfg.Pool.Limits().DeferredBlame {
+		bl = &blameLedger{}
+	}
+	defer h.discardBlames(bl, traceFrom(r))
+	// 出口序列（方案 E）：第一跳永远是入站地区；后面的跳必须有图 + 目录证据 +
+	// 客户端未显式指定出口。空图/开关关闭/显式出口时 hops 为空 —— 下面就是原来的
+	// 单区轮转，行为逐位不变。
+	pending := h.fallbackSnapshot()
+	fallbackAt := time.Now()
+	var hops []FallbackStep
+	if pending.Enabled() && !prefixed && !explicitByHeader {
+		catalogState := pending.CatalogState(fallbackAt)
+		hops = pending.Steps(realm, configName, false, fallbackAt)
+		if len(hops) > 0 {
+			// fail-open 真的生效了（目录不可用但仍有回退）：必须打 WARN，否则运维
+			// 只会看到「回退在工作」，不知道每一步都是没有目录证据的盲跳。
+			if catalogState == "stale" || catalogState == "missing" {
+				log.Printf("WARN egress fallback: 目录证据不可用（%s），catalog_fail_open=true，"+
+					"按 edges 继续回退 %s:%s 备选出口 %d 个（目标模型未经目录验证）",
+					catalogState, realm, configName, len(hops))
+			}
+			log.Printf("[fallback] %s:%s 备选出口 %d 个（图v%d 目录v%d）",
+				realm, configName, len(hops), pending.Graph.Version(), pending.Catalog.Version())
 		}
-		tried[acct.UID] = true
-		if tr := traceFrom(r); tr != nil && tr.Account == "" {
-			tr.Account = accountLabel(acct.UID, acct.Nickname)
+	}
+
+	type egressTarget struct{ realm, model string }
+	targets := make([]egressTarget, 0, 1+len(hops))
+	targets = append(targets, egressTarget{realm: realm, model: configName})
+	for _, st := range hops {
+		targets = append(targets, egressTarget{realm: st.Realm, model: st.Model})
+	}
+
+	for hi, tgt := range targets {
+		hopBody := body
+		hopPeek := peek
+		hopSess := sessKey
+		if hi > 0 {
+			// 总时限只挡「开始新的出口」，不硬砍正在跑的流。
+			if pending.Policy.TotalBudget > 0 && time.Since(fallbackAt) > pending.Policy.TotalBudget {
+				log.Printf("[fallback] 总时限 %v 用尽，停止后续出口", pending.Policy.TotalBudget)
+				break
+			}
+			// 目标地区「订阅专享 + 无槽位旁路」必回 1005：跳过，别把另一个号也罚一遍。
+			// 这里只读内存目录，不查 pay_status（回退路径不联网）。
+			if h.fallbackBlockedByPlan(tgt.realm, tgt.model) {
+				log.Printf("[fallback] 跳过 %s:%s（目录标记订阅专享，且无槽位旁路）", tgt.realm, tgt.model)
+				continue
+			}
+			// 换区必须从**原始请求**重建报文（不能用上一跳改写过的 body）。
+			// 粘性键按出口分域，但分域键只用于本地的选号/绑定，不写进上游报文：
+			// 把 \x00exit:xxx 塞进 session_id 会让上游的会话归并/账单看到一个
+			// 从未返回过的 id，是跨区路径不该引入的副作用。
+			hopSess = sessionKeyForExit(sessKey, tgt.realm)
+			hopBody, _ = h.buildOutboundBody(origBody,
+				outboundSpec{realm: tgt.realm, configName: tgt.model, maxOn: maxOn}, sessKey)
+			hopPeek.Model = tgt.model
+			if tr := traceFrom(r); tr != nil {
+				tr.Model = tgt.realm + ":" + shownModel
+			}
+			log.Printf("[fallback] 换区 %s:%s → %s:%s（第 %d 跳，目录v%d 图v%d）",
+				realm, configName, tgt.realm, tgt.model, hi, pending.Catalog.Version(), pending.Graph.Version())
 		}
-		// defer 而不是顺序调用：attempt 内任何 panic（上游客户端、续写器）都会跳过顺序
-		// 调用，把这一号的在途名额永久漏掉；闭包让每个号各 defer 一次。
-		var done bool
-		var err error
-		func() {
-			defer release()
-			done, err = h.attempt(w, acct, body, peek, sessKey, traceFrom(r), shownModel)
-		}()
-		if done {
-			return
-		}
-		if err != nil {
-			// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
-			// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
-			var ue *upstream.Error
-			if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
-				// 参数类错误只回原话，出站报文形状要留一行：上游说「param is invalid」
-				// 时，没有形状就只能猜是哪个字段（2026-11-04 astrbot 4001 实测）。
-				t := traceFrom(r)
-				tid := ""
-				if t != nil {
-					tid = t.ID
+		capacityErr = nil
+		noHealthy := false
+		var hopErr error
+		for i := 0; i < h.cfg.MaxRotate; i++ {
+			// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
+			// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
+			acct, release, acqErr := h.acquireAccount(r.Context(), tried, hopSess, tgt.realm, tgt.model)
+			if acqErr != nil {
+				// 客户端已经走了：不写响应（写了也没人收），直接收口。
+				// 排队中取消是最常见的一条，绝不能把它记成「容量不足」去 429。
+				if errors.Is(acqErr, context.Canceled) || errors.Is(acqErr, context.DeadlineExceeded) {
+					return
 				}
-				log.Printf("WARN: 上游请求级错误 rid=%s model=%s status=%d err=%s body=%s",
-					tid, shownModel, ue.Status, ue.Msg, bodyShape(body))
-				writeOpenAIError(w, ue.Status, "upstream_rejected", ue.Msg)
+				if errors.Is(acqErr, pool.ErrNoHealthy) {
+					noHealthy = true
+					break // 本区没有可用号 → 可以换区；没有下一跳就结尾回 503
+				}
+				// 容量满（429）：号都在忙，不是「本区没有」。没试到任何号，
+				// 换号轮转也没意义，且换区只会把另一个地区的并发额度一起打满。
+				capacityErr = acqErr
+				break
+			}
+			if acct == nil {
+				break
+			}
+			tried[acct.UID] = true
+			if tr := traceFrom(r); tr != nil && tr.Account == "" {
+				tr.Account = accountLabel(acct.UID, acct.Nickname)
+			}
+			// defer 而不是顺序调用：attempt 内任何 panic（上游客户端、续写器）都会跳过顺序
+			// 调用，把这一号的在途名额永久漏掉；闭包让每个号各 defer 一次。
+			var done bool
+			var err error
+			func() {
+				defer release()
+				done, err = h.attempt(w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl)
+			}()
+			if done {
+				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
+				// 无论成败都不能再换区——客户端已经看到一部分回答了。
 				return
 			}
-			lastErr = err
+			if err != nil {
+				// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
+				// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
+				var ue *upstream.Error
+				if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
+					// 参数类错误只回原话，出站报文形状要留一行：上游说「param is invalid」
+					// 时，没有形状就只能猜是哪个字段（2026-11-04 astrbot 4001 实测）。
+					t := traceFrom(r)
+					tid := ""
+					if t != nil {
+						tid = t.ID
+					}
+					log.Printf("WARN: 上游请求级错误 rid=%s model=%s status=%d err=%s body=%s",
+						tid, shownModel, ue.Status, ue.Msg, bodyShape(hopBody))
+					writeOpenAIError(w, ue.Status, "upstream_rejected", ue.Msg)
+					return
+				}
+				hopErr = err
+				lastErr = err
+			}
+		}
+		if hi+1 >= len(targets) {
+			break
+		}
+		// 换区只看「本区是否真的耗尽」：一个号都没拿到（ErrNoHealthy），或拿到号但全失败。
+		// 容量满不算耗尽；请求级错误（参数/模型不存在）换区也会被同一份请求再拒一次，
+		// 更不能跨区——这两种情况都停在原地区。
+		if capacityErr != nil || isRequestLevelError(hopErr) {
+			break
+		}
+		if !noHealthy && hopErr == nil {
+			break
 		}
 	}
 	// 上游明确说是「这个模型/通道不行」（4001 参数、4011 通道限流…，Kind()==ErrNone）时，
@@ -996,6 +1198,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusTooManyRequests, "upstream_rejected", se.Error())
 			return
 		}
+	}
+	// 请求已取消（客户端断开/超时）：没人收响应，不再写错误体，也不再排队。
+	if r.Context().Err() != nil {
+		return
+	}
+	if capacityErr != nil && lastErr == nil {
+		// 健康号都在忙 / 排队满 / 排队超时：429 + Retry-After，让客户端按退避重试
+		// （而不是以为号都挂了）。错误码分开，便于客户端与面板区分「该等」与「该退避」。
+		code := "capacity_exceeded"
+		switch {
+		case errors.Is(capacityErr, pool.ErrQueueFull):
+			code = "queue_full"
+		case errors.Is(capacityErr, pool.ErrQueueTimeout):
+			code = "queue_timeout"
+		}
+		w.Header().Set("Retry-After", "1")
+		writeOpenAIError(w, http.StatusTooManyRequests, code,
+			"upstream capacity saturated (all healthy accounts busy): "+capacityErr.Error())
+		return
 	}
 	msg := "all accounts unavailable (cooling/disabled)"
 	if lastErr != nil {
@@ -1051,30 +1272,42 @@ func bodyShape(body []byte) string {
 		len(body), keys, len(msgs), roles, odd, parts, names)
 }
 
-// acquireAccount 挑一个账号并占用在途名额：会话粘性命中优先，否则按权重挑。
+// acquireAccount 挑一个账号并占用在途名额（租约版）：会话粘性命中优先，否则按权重挑。
 //
-// 返回的 release 必须在这次尝试结束（无论成败）后调用一次——在途名额泄漏会把账号
-// 慢慢挤出池（达到 max_in_flight 后不再可选）。
-func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm string) (*auth.Auth, func()) {
+// 返回的 release 必须在这次尝试结束（无论成败、含 panic）后调用一次——在途名额泄漏
+// 会把账号慢慢挤出池（达到 max_in_flight 后不再可选）。release 走 ReleaseLease，
+// 幂等且引用原 entry：账号在请求结束前被删掉时，全池计数不会漏。
+//
+// 错误语义（见 pool.AcquireLease）：
+//   - pool.ErrNoHealthy → 没有可用账号，调用方回 503（旧语义）；
+//   - pool.ErrCapacity   → 健康号都在忙（全池闸/账号×模型闸满），调用方回 429；
+//   - 其它（排队相关）同样按 429 处理。
+func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, sessKey, realm, model string) (*auth.Auth, func(), error) {
+	sticky := ""
 	if sessKey != "" && h.cfg.Session != nil {
 		if uid, ok := h.cfg.Session.Resolve(sessKey); ok && !tried[uid] {
-			if a, ok := h.cfg.Pool.AcquireIfHealthy(uid); ok {
-				if realm == "" || a.Realm() == realm {
-					return a, func() { h.cfg.Pool.Release(uid) }
-				}
-				// 粘住的号地区不符（换模型/换地区了）→ 还回在途名额再解绑，别白占着。
-				h.cfg.Pool.Release(uid)
-			}
+			sticky = uid
+		}
+	}
+	res, err := h.cfg.Pool.AcquireLease(ctx, pool.AcquireRequest{
+		Tried:  tried,
+		Realm:  realm,
+		Model:  model,
+		Sticky: sticky,
+	})
+	if err != nil {
+		if res.StickyDropped && sessKey != "" && h.cfg.Session != nil {
 			// 粘住的号不可用（冷却/禁用/在途满/地区不符）→ 解绑，本轮重新分配。
 			h.cfg.Session.Unbind(sessKey)
 		}
+		return nil, func() {}, err
 	}
-	a := h.cfg.Pool.PickRealmExcluding(realm, tried)
-	if a == nil {
-		return nil, func() {}
+	if res.StickyDropped && sessKey != "" && h.cfg.Session != nil {
+		// 粘住的号没选中（容量满等）→ 解绑，否则下一轮还会拿着它重试。
+		h.cfg.Session.Unbind(sessKey)
 	}
-	uid := a.UID
-	return a, func() { h.cfg.Pool.Release(uid) }
+	lease := res.Lease
+	return res.Auth, func() { h.cfg.Pool.ReleaseLease(lease) }, nil
 }
 
 // attempt 对一个账号跑一次完整尝试：预刷新 token → 出站 → 分类记账 → 写响应。
@@ -1083,7 +1316,7 @@ func (h *Handler) acquireAccount(tried map[string]bool, sessKey, realm string) (
 // 可以换下一个号（错误只用于最终 503 的说明文案）。
 // shown 是回给客户端的模型名（剥掉地域前缀的客户端名字，可能带 -max）；peek.Model
 // 到这一步已是内部 config_name，只能进台账，不能拿去回显。
-func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string) (bool, error) {
+func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
 		var ue *upstream.Error
@@ -1111,18 +1344,47 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
 	if terr != nil {
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-		h.cfg.Pool.NoteError(acct.UID)
+		// 传输层失败与 5xx 同族：同样先进 blame，等换号成功再定罪。
+		h.noteFailure(acct.UID, peek.Model, upstream.ErrServer, bl)
 		return false, terr
 	}
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-		h.noteFailure(acct.UID, peek.Model, kind)
+		h.noteFailure(acct.UID, peek.Model, kind, bl)
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
 
 	if peek.Stream {
-		h.cfg.Pool.NoteSuccess(acct.UID)
+		// 纯聚合模式（stream_recovery.mode=aggregate）：先把整条回复攒完，
+		// 成功后才合成 SSE 下发。断流/流内错误都发生在下发之前 → 可以无损换号。
+		// 代价是 TTFT 变成完整回答耗时，默认关闭。
+		// 纯聚合：直接攒完再下发。
+		if h.cfg.StreamMode == "aggregate" {
+			// 聚合期间整条回答还没生成完，客户端会静默十几秒。补注释帧保活，
+			// 否则 Codex/ZCode 这类客户端会以为连接僵死而主动断开
+			// （headKeepaliveInterval 当初就是为同一个原因加的）。
+			kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
+			defer kw.Stop()
+			return h.attemptAggregated(kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl)
+		}
+		// 混合：先预读到「首字出现」或「超时」为止。
+		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
+		//   「已缓冲 + 剩余」，下游 ContinueReader 照常工作）；
+		//   迟迟不来 → 此时客户端一个字节都还没收到，转聚合以保留换号能力。
+		// 关键：不重发请求，预读到的字节原样交给下游继续消费。
+		if h.cfg.StreamMode == "hybrid" {
+			pf := upstream.PrefetchFirstToken(rc, h.cfg.StreamFirstTokenTimeout, h.cfg.StreamMaxAggregateBytes)
+			if pf.Err != nil || pf.TimedOut {
+				// 超时或预读失败：转聚合（失败时聚合侧会立刻报错 → 换号）。
+				// 预取阶段同样是静默窗口，补保活。
+				kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
+				defer kw.Stop()
+				return h.attemptAggregated(kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl)
+			}
+			rc = pf.Reader // 看到首字：走真流式
+		}
+		h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 		// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
 		// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；
 		// 续写失败/显式限额/工具分片 → 自动降级为旧行为（截断终态）。
@@ -1132,7 +1394,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		stat := &upstream.StreamStat{}
 		usg, serr := upstream.StreamWithErrorModel(w, cont, func(se *upstream.SOLOStreamError) {
 			streamErr = true
-			h.handleStreamError(acct.UID, peek.Model, se)
+			h.handleStreamError(acct.UID, peek.Model, se, bl)
 		}, stat, shown)
 		cont.Close()
 		rc.Close()
@@ -1156,13 +1418,15 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 				return false, serr
 			}
 		}
-		// 传输层失败（读错误 / 首字节超时 / 上游断连）：一个字节都没写给客户端就换号——
-		// 这条流对客户端还不存在，换号是最干净的恢复（首帧心跳之后 committed 也为真，
-		// 所以换号窗口的判据必须是「客户端已经看到内容」，见 ssecommit.go）。
-		// 已经开过口就只能就地收尾；solosse 在上抛前已补了截断终态，客户端拿到的是
+		// 传输层失败（读错误 / 首字节超时 / 上游断连）：一个数据帧都没写给客户端就换号——
+		// 这条流对客户端还不存在，换号是最干净的恢复。
+		// 判据必须是 dataCommitted（写过真正的数据帧），不是 committed（写过任意字节）：
+		// 首帧心跳会先写 `: keepalive` 注释帧，那时客户端一个字都还没收到，完全来得及换号。
+		// 2026-12-06 修正：此前用 committed，等于让一个纯保活帧把重试能力吃掉。
+		// 已经下发过数据帧就只能就地收尾；solosse 在上抛前已补了截断终态，客户端拿到的是
 		// 一个说得清的结果（finish_reason=length），不会停在半截。
 		if serr != nil {
-			if c, ok := w.(interface{ committed() bool }); ok && !c.committed() {
+			if c, ok := w.(interface{ dataCommitted() bool }); ok && !c.dataCommitted() {
 				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 				return false, serr
 			}
@@ -1173,6 +1437,8 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		ok := serr == nil && !streamErr
 		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
+			// 完整成功（流走完且没有流内错误）才结算延迟归因：半截流不算反例。
+			h.settleBlame(bl, acct.UID, peek.Model, tr)
 			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
 			// 账单口径的 session_id 优先取上游 metadata，其次取客户端自报（复审 P1#4：
 			// 不能用粘性路由键 sessKey——那里塞的是 conversation_id，账单查不到）。
@@ -1198,7 +1464,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		if errors.As(err, &se) {
 			// 流内错误与 HTTP 级错误走同一张分类表（noteFailure），避免两处口径漂移。
 			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-			h.noteFailure(acct.UID, peek.Model, se.Kind())
+			h.noteFailure(acct.UID, peek.Model, se.Kind(), bl)
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) {
@@ -1210,7 +1476,8 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
-	h.cfg.Pool.NoteSuccess(acct.UID)
+	h.settleBlame(bl, acct.UID, peek.Model, tr)
+	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
@@ -1225,6 +1492,57 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	return true, nil
 }
 
+// attemptAggregated aggregate / hybrid 两种模式的统一实现：
+// 先把整条回复聚合完，成功后才合成 SSE 下发。
+//
+// 两种模式的区别只在**入口**：hybrid 会先做一次首字预取（PrefetchFirstToken），
+// 首字来得快就直接退回真流式（TTFT 不受影响），迟迟不来才进到这里。
+// 到了这里，语义完全一致——断流/流内错误都还没下发任何数据帧，可以无损换号。
+//
+// 返回 (true, nil) 表示已写给客户端；返回 (false, err) 表示这次尝试失败，调用方可换号。
+func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body []byte,
+	peek chatRequest, src io.ReadCloser, attemptStart time.Time, tr *reqTrace,
+	shown, sessKey string, bl *blameLedger) (bool, error) {
+
+	if src == nil {
+		return false, errors.New("aggregate: nil upstream body")
+	}
+	// 必须包 ContinueReader：SOLO 有 32000 硬截断（done 仍报 stop），
+	// 那种情况是「该续写」而不是「该换号」。不包的话聚合模式会把半截
+	// 回答当完整答复下发——比 off 模式还差（off 模式会续写）。
+	// ContinueReader 在 SOLO SSE 层之下，两种模式共用同一份。
+	cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, src)
+	resp, stat, aerr := upstream.AggregateStatCapped(cont, h.cfg.StreamMaxAggregateBytes)
+	src.Close()
+	if aerr != nil {
+		// 一个数据帧都没写，换号对客户端完全透明。
+		// 空流不算账号故障（同真流式那条：罚号会把好号白白熔断）。
+		if !errors.Is(aerr, upstream.ErrEmptyStream) {
+			var se *upstream.SOLOStreamError
+			if errors.As(aerr, &se) {
+				h.handleStreamError(acct.UID, peek.Model, se, bl)
+			}
+		}
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		return false, aerr
+	}
+	if tr != nil {
+		tr.ToolCalls = stat.ToolCalls
+	}
+	usg := usageOf(resp)
+	h.settleBlame(bl, acct.UID, peek.Model, tr)
+	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
+	if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
+		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+		return true, nil // 已下发，不能再换号
+	}
+	scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+	h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
+	h.bindSession(sessKey, acct.UID)
+	return true, nil
+}
+
 // noteFailure 按错误类型记账（HTTP 级与流内错误共用这一张表）：
 //   - 1005 权益不足 → 计划硬冷却（plan_credit）；
 //   - 429/4008 限流 → 软冷却（指数退避到 soft_rate_max）；
@@ -1232,7 +1550,10 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 //   - 5xx → 熔断计数；
 //   - 其余 4xx（参数/404 等）→ 降权计数，不罚号；
 //   - ErrNone（模型/参数问题，如 4001）→ 不记账：与账号无关，写进去只会污染状态。
-func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
+//
+// 延迟归因（bl != nil）只覆盖「5xx / 其余 4xx」两族：先记进请求账本，等换号后
+// 完整成功再一次性结算。429/401/1005 语义独立，仍在各自分支即时生效。
+func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind, bl *blameLedger) {
 	switch kind {
 	case upstream.ErrNone:
 		// no-op
@@ -1254,14 +1575,34 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind) {
 		}
 		h.markPaidOnly(realm, model, uid)
 	case upstream.ErrSoftRate:
-		h.cfg.Pool.CooldownSoft(uid, "429 rate limit")
+		// 429 只限**账号×模型**：实测同一账号上，被限流的模型回 429 的同时
+		// 别的模型照常出正文。记成账号级会让「换个模型继续用」失效，
+		// 一个模型的限流放大成全池瘫痪（TraeWorkAssistant #206 同款）。
+		// 4054（模型请求失败请稍后重试）也归这里：它同样是模型侧瞬态，
+		// 同账号别的模型可能照常可用，按账号×模型冷却才不会连坐。
+		h.cfg.Pool.CooldownSoftModel(uid, model, "soft rate / 4054 transient")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.NoteSessionDead(uid)
 	case upstream.ErrServer:
+		if h.deferBlame(bl, uid, model, pool.BlameBreaker, "server "+kind.String()) {
+			return
+		}
 		h.cfg.Pool.NoteError(uid)
 	default:
+		if h.deferBlame(bl, uid, model, pool.BlameDegrade, "4xx "+kind.String()) {
+			return
+		}
 		h.cfg.Pool.NoteDegrade(uid)
 	}
+}
+
+// deferBlame 把可延迟族的失败记进请求账本。返回 true 表示「这次不要即时罚号」。
+func (h *Handler) deferBlame(bl *blameLedger, uid, model string, fam pool.BlameFamily, reason string) bool {
+	if bl == nil {
+		return false
+	}
+	bl.record(uid, model, fam, reason)
+	return true
 }
 
 // bindSession 会话粘性绑定：只有真的产出回复才绑，失败继续留在池里轮换。
@@ -1285,8 +1626,8 @@ func (h *Handler) billingSessionID(body []byte, upstreamSessionID string) string
 //
 // 与 HTTP 级错误同一张分类表：Kind() 现在能区分「模型/参数问题」（ErrNone，不记账）
 // 与「限流/会话失效/服务端」，所以不再需要"一律按罚号计数"的粗口径。
-func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError) {
-	h.noteFailure(uid, model, se.Kind())
+func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError, bl *blameLedger) {
+	h.noteFailure(uid, model, se.Kind(), bl)
 }
 
 // noteUsage 把一次出站尝试记进用量台账。

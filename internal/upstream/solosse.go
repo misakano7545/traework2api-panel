@@ -62,6 +62,11 @@ var keepaliveInterval = 15 * time.Second
 // 0 = 不分档（退回只用 keepaliveInterval）。变量而非常量只为测试能调小。
 var headKeepaliveInterval = 1500 * time.Millisecond
 
+// HeadKeepaliveInterval 当前的首帧前保活节拍（0 = 不分档）。
+// 聚合/预取模式要把同一节拍用在「整条回答生成中」的静默窗口上，
+// 否则那个窗口比原来「首帧前」长得多，客户端会自己把连接关掉。
+func HeadKeepaliveInterval() time.Duration { return headKeepaliveInterval }
+
 // SetKeepaliveIntervals 调整保活节拍（head = 首帧前，idle = 首帧后）。idle<=0 关闭保活；
 // head<=0 表示不分档。供测试与热改入口使用：包级变量被每个请求读一次，对**新请求**生效。
 func SetKeepaliveIntervals(head, idle time.Duration) {
@@ -124,11 +129,27 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 轮转过的每个号都跟着躺下，几次就能把整池冻住。放在 4008/quota 之前，别被 "exceeded" 抢走。
 	case code == 4026 || strings.Contains(lower, "context length"):
 		return ErrNone, true
+	// 4054 = 模型侧瞬态失败（实测文案「模型请求失败，请稍后重试」）。
+	// 2026-12-06：此前**完全没有判据** —— 文案里既没有 quota/exceeded/rate，也没有
+	// 结构化码命中，于是掉进下面的兜底：HTTP 走 Classify → ErrClient → NoteDegrade 降权；
+	// 流内走 Kind() → 业务码 4054 不在 4xx/5xx 区间 → 默认 ErrServer。同一个码两条路
+	// 罚得还不一样，而且都罚得过头。它明确是「稍后重试」的瞬态，按软限流处理。
+	// 放在 4008/quota 之前：虽然 4054 文案不含那几个词，但顺序上保持「具体码优先」。
+	case code == 4054 || strings.Contains(lower, "模型请求失败"):
+		return ErrSoftRate, true
 	// 4008/quota 走**软冷却**（README 有实测政策），不是 12h 计划冷却：它是可自愈的限流，
 	// 不是权益不足。
 	case code == 4008 || strings.Contains(lower, "quota") ||
 		strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate"):
 		return ErrSoftRate, true
+	// 1001 / 20101 = 登录态失效（magpie 的 opencode-trae-auth 插件把 1001/20101/401 归
+	// 同一档 "lapsed"：不要当降权/熔断处理，而是标记该号需要重新登录）。
+	// 旧口径：这两个码在 HTTP 路径落进 Classify 的「4xx 一律 ErrClient」→ NoteDegrade 降权；
+	// 在流内路径落进 default → ErrServer 熔断计数。两条路都在惩罚一个「凭证过期」的号，
+	// 罚到熔断之后，即使重新登录也会带着一堆历史错误计数，需要更久才回到可用。
+	// 归 ErrSessionDead：走「连续达阈值才禁用」那套，语义正好是「这号需要重登」。
+	case code == 1001 || code == 20101:
+		return ErrSessionDead, true
 	case code == 401:
 		return ErrSessionDead, true
 	case code == 429:
@@ -385,6 +406,208 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 		resp["usage"] = usage
 	}
 	return resp, &StreamStat{SessionID: sessionID}, nil
+}
+
+// errAggregateTooLarge 聚合缓冲超限。因为此时一个数据帧都还没下发，调用方可以换号。
+var errAggregateTooLarge = errors.New("聚合缓冲超过上限")
+
+// cappedReader 读到 max 字节后返回错误而不是静默截断。
+//
+// 为什么要它：伪流式把整条回复攒在内存里才下发，一个超长输出（或上游持续吐垃圾）
+// 就能把网关撑爆。静默截断更糟——客户端会拿到一个「看起来正常」的半截回答，
+// 而 we 又因为已下发无法换号。显式失败至少还能走换号路径。
+type cappedReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, errAggregateTooLarge
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+// AggregateStatCapped 同 AggregateStat，但总读取量超过 maxBytes 时返回错误。
+// maxBytes <= 0 表示不限。
+func AggregateStatCapped(r io.Reader, maxBytes int64) (map[string]any, *StreamStat, error) {
+	if maxBytes <= 0 {
+		return AggregateStat(r)
+	}
+	return AggregateStat(&cappedReader{r: r, remaining: maxBytes})
+}
+
+// StreamAggregated 把 Aggregate 的结果「回放」成 OpenAI SSE 流。
+//
+// 为什么需要（2026-12-06，伪流式）：真流式一旦写出第一个 chat.completion.chunk，
+// 客户端就已经把它当成 assistant 输出的一部分，之后上游断流/流内报错**无法换号**
+// （换号只能得到重复、缺口或两段互相矛盾的回答，且没有通用的 SSE rewind 语义）。
+// 纯聚合模式的核心就是把「下发」推迟到整条回复成功之后：失败时一个数据帧都没写，
+// 换号对客户端完全透明。
+//
+// 代价是 TTFT 变成完整回答耗时，所以默认关闭，由 stream_recovery.mode 打开。
+//
+// 合成规则（对齐 OpenAI SSE 规范与客户端解析习惯）：
+//   - 正文 → delta.content
+//   - 思考链 → delta.reasoning_content（与 streamOpts 的写法保持一致）
+//   - tool_calls → delta.tool_calls（**流式形状**：index/id/type/function，不是 message 形状）
+//   - 最后一个 chunk 带 finish_reason，usage 挂在这一帧
+//   - 只写一次 [DONE]
+//
+// 返回 error 只在写客户端失败时非 nil（此时已下发数据，调用方不能再换号）。
+func StreamAggregated(w http.ResponseWriter, resp map[string]any, stat *StreamStat, model string) error {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	fl, _ := w.(http.Flusher)
+
+	id, _ := resp["id"].(string)
+	if id == "" {
+		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	}
+	created := time.Now().Unix()
+	if v, ok := resp["created"].(float64); ok && v > 0 {
+		created = int64(v)
+	} else if v, ok := resp["created"].(int64); ok && v > 0 {
+		created = v
+	}
+
+	// 先把 choices[0] 的 message 拆出来（Aggregate 固定产 map 形状）。
+	var message map[string]any
+	var finish string
+	if ch, ok := resp["choices"].([]any); ok && len(ch) > 0 {
+		if c0, ok := ch[0].(map[string]any); ok {
+			message, _ = c0["message"].(map[string]any)
+			finish, _ = c0["finish_reason"].(string)
+		}
+	}
+	if finish == "" {
+		finish = "stop"
+	}
+
+	writeChunk := func(delta map[string]any, finishReason string, usage map[string]any) error {
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": delta,
+			}},
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		if finishReason != "" {
+			choice["finish_reason"] = finishReason
+		}
+		if usage != nil {
+			chunk["usage"] = usage
+		}
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return nil
+	}
+
+	// role 帧：与真流式路径一致，客户端靠它初始化 assistant 消息。
+	if err := writeChunk(map[string]any{"role": "assistant", "content": ""}, "", nil); err != nil {
+		return err
+	}
+
+	var usage map[string]any
+	if u, ok := resp["usage"].(map[string]any); ok {
+		usage = u
+	}
+
+	if message != nil {
+		if rc, ok := message["reasoning_content"].(string); ok && rc != "" {
+			if err := writeChunk(map[string]any{"reasoning_content": rc}, "", nil); err != nil {
+				return err
+			}
+		}
+		if c, ok := message["content"].(string); ok && c != "" {
+			if err := writeChunk(map[string]any{"content": c}, "", nil); err != nil {
+				return err
+			}
+		}
+		if tcs, ok := message["tool_calls"].([]map[string]any); ok && len(tcs) > 0 {
+			if err := writeToolCallDeltas(w, tcs, writeChunk); err != nil {
+				return err
+			}
+		} else if tcsAny, ok := message["tool_calls"].([]any); ok && len(tcsAny) > 0 {
+			conv := make([]map[string]any, 0, len(tcsAny))
+			for _, x := range tcsAny {
+				if m, ok := x.(map[string]any); ok {
+					conv = append(conv, m)
+				}
+			}
+			if err := writeToolCallDeltas(w, conv, writeChunk); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 收尾帧：finish_reason + usage，然后唯一的 [DONE]。
+	if err := writeChunk(map[string]any{}, finish, usage); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	if stat != nil {
+		_ = w
+	}
+	return nil
+}
+
+// writeToolCallDeltas 把聚合后的 tool_calls 拍成流式形状。
+//
+// 关键差别（踩过就懂）：流式客户端要的是
+//
+//	delta.tool_calls = [{"index":0,"id":"call_x","type":"function",
+//	                     "function":{"name":"get_weather","arguments":"{\"city\":\"SH\"}"}}]
+//
+// 而不是 message 形状的 {"message":{"tool_calls":[...]}}。把 message 形状直接塞进
+// delta 会让 openai-python / Claude 客户端解析不出工具调用，表现为「模型没调工具」。
+func writeToolCallDeltas(w http.ResponseWriter, tcs []map[string]any,
+	writeChunk func(map[string]any, string, map[string]any) error) error {
+	deltas := make([]any, 0, len(tcs))
+	for i, tc := range tcs {
+		fn := map[string]any{}
+		if f, ok := tc["function"].(map[string]any); ok {
+			fn = f
+		}
+		entry := map[string]any{
+			"index": i,
+			"type":  "function",
+		}
+		if id, ok := tc["id"].(string); ok && id != "" {
+			entry["id"] = id
+		}
+		entry["function"] = map[string]any{
+			"name":      fn["name"],
+			"arguments": fn["arguments"],
+		}
+		deltas = append(deltas, entry)
+	}
+	return writeChunk(map[string]any{"tool_calls": deltas}, "", nil)
 }
 
 // mergeToolCallJSON 把 SOLO output.tool_calls（json.RawMessage，可能 null/对象/数组）

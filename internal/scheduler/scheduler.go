@@ -37,6 +37,10 @@ type Config struct {
 
 	// BalanceRefreshInterval > 0 时按它周期刷余额（0 = 不启动）。
 	BalanceRefreshInterval time.Duration
+
+	// CheckinPendingWindow 签到 pending 窗口：0 = 旧行为（到本地次日 00:00）；
+	// >0 = now + 该时长。热项：SetCheckinPendingWindow 可在运行中改，不要求重启。
+	CheckinPendingWindow time.Duration
 }
 
 // 面板签到可辨识的账号状态。
@@ -58,6 +62,98 @@ type Scheduler struct {
 	// 不设闸就是每小时 3 次上游请求/号。按本地日期记，跨天自动放行。
 	grantMu   sync.Mutex
 	lastGrant map[string]string
+
+	// 账号单飞（方案 D）：整点、补签 ticker、面板按钮、启动补跑四路并发时，
+	// 同一账号只允许一路进 CheckinUID。checkinLock 只保证「一轮」串行，
+	// 手动单号按钮与轮次之间仍会重叠；秒级二次 claim 会延长上游限流窗口。
+	uidMu    sync.Mutex
+	uidLocks map[string]*sync.Mutex
+	// claimMu/lastClaimAt 全局 claim 节流：即便不同账号，也不背靠背打 claim。
+	claimMu     sync.Mutex
+	lastClaimAt time.Time
+
+	// nowFn 可注入时钟：pending 窗口这类「到点前后行为不同」的判断要用同一个时刻，
+	// 否则测试只能靠真实等待（或把窗口设成毫秒级），验不到真实调度链路。
+	// nil = time.Now，生产默认行为逐字节不变。
+	nowFn func() time.Time
+}
+
+// now 当前时刻（测试可注入；默认 time.Now）。
+func (s *Scheduler) now() time.Time {
+	s.mu.RLock()
+	f := s.nowFn
+	s.mu.RUnlock()
+	if f != nil {
+		return f()
+	}
+	return time.Now()
+}
+
+// SetNowFunc 注入可控时钟（测试用）。传 nil 还原 time.Now。
+// 只影响调度器自己取的「现在」，pool 的冷却/闸门仍按各自记录的绝对时刻比较。
+func (s *Scheduler) SetNowFunc(f func() time.Time) {
+	s.mu.Lock()
+	s.nowFn = f
+	s.mu.Unlock()
+}
+
+// checkinClaimGap 两次 claim 之间的最小全局间隔（变量供测试置 0）。
+var checkinClaimGap = 1500 * time.Millisecond
+
+// lockUID 拿该账号的操作锁，返回解锁函数。锁只包住 CheckinUID 全流程，
+// 网络调用期间不持 p.mu（pool 的锁都是短临界区）。
+func (s *Scheduler) lockUID(uid string) func() {
+	s.uidMu.Lock()
+	if s.uidLocks == nil {
+		s.uidLocks = map[string]*sync.Mutex{}
+	}
+	m := s.uidLocks[uid]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.uidLocks[uid] = m
+	}
+	s.uidMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+// beginClaim 进入全局 claim 节流区，返回结束函数（调用方必须在 claim 返回后调用）。
+func (s *Scheduler) beginClaim() func() {
+	s.claimMu.Lock()
+	if checkinClaimGap > 0 {
+		if wait := checkinClaimGap - time.Since(s.lastClaimAt); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+	return func() {
+		s.lastClaimAt = time.Now()
+		s.claimMu.Unlock()
+	}
+}
+
+// SetCheckinPendingWindow 热改签到 pending 窗口（0 = 旧行为：本地次日 00:00）。
+// 面板 SaveConfig 调用；旧值已经写进 state 的 until 不受影响，只改之后新进的 pending。
+func (s *Scheduler) SetCheckinPendingWindow(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.mu.Lock()
+	s.cfg.CheckinPendingWindow = d
+	s.mu.Unlock()
+}
+
+// pendingUntil 本次 pending 的到期时刻。
+//
+// 0（缺省）= pool.NextLocalMidnight，逐字节保持旧行为；>0 = now + 窗口。
+// 窗口是热项，读的时候拿锁（s.cfg 其余字段仍在 New 时定下）。
+func (s *Scheduler) pendingUntil(now time.Time) time.Time {
+	s.mu.RLock()
+	d := s.cfg.CheckinPendingWindow
+	s.mu.RUnlock()
+	if d > 0 {
+		return now.Add(d)
+	}
+	return pool.NextLocalMidnight(now)
 }
 
 // New 构建。
@@ -208,13 +304,38 @@ func checkinPace() time.Duration {
 
 // bumpCheckinDevice 换一套 ug 族设备指纹（9074 限流 / 9095 设备维度已签时用）。
 // 失败只记日志：换指纹是补救动作，它失败不该把这次签到的结论改掉。
+//
+// 方案 D：轮换限频开关打开时先过闸（≤2 次/日、间隔 ≥1 小时、落盘失败当天停），
+// 通过才真正换指纹；关闭时行为与旧版完全一致（每次触发都换）。
 func (s *Scheduler) bumpCheckinDevice(uid string) {
+	if !s.cfg.Pool.CheckinDeviceRotation() {
+		// 旧行为（开关缺席）：每次 9074/9095 都立即换，不计数、不限频、不写轮换字段。
+		seed, ok, err := s.cfg.Pool.BumpDeviceSeed(uid)
+		switch {
+		case !ok:
+			log.Printf("checkin device bump %s: 账号不在池里", uid)
+		case err != nil:
+			log.Printf("checkin device bump %s: seed=%d 落盘失败: %v", uid, seed, err)
+		default:
+			log.Printf("checkin device bump %s: 已换设备指纹 seed=%d", uid, seed)
+		}
+		return
+	}
+	now := time.Now()
+	okRot, reason := s.cfg.Pool.TryBeginCheckinRotation(uid, now)
+	if !okRot {
+		log.Printf("checkin device bump %s: 跳过轮换（%s）", uid, reason)
+		return
+	}
 	seed, ok, err := s.cfg.Pool.BumpDeviceSeed(uid)
+	if ferr := s.cfg.Pool.FinishCheckinRotation(uid, now, err); ferr != nil {
+		log.Printf("checkin device bump %s: 停轮标记落盘失败: %v", uid, ferr)
+	}
 	switch {
 	case !ok:
 		log.Printf("checkin device bump %s: 账号不在池里", uid)
 	case err != nil:
-		log.Printf("checkin device bump %s: seed=%d 落盘失败: %v", uid, seed, err)
+		log.Printf("checkin device bump %s: seed=%d 落盘失败（今日停轮换）: %v", uid, seed, err)
 	default:
 		log.Printf("checkin device bump %s: 已换设备指纹 seed=%d", uid, seed)
 	}
@@ -383,7 +504,11 @@ func (s *Scheduler) byUrgency() []string {
 			continue
 		}
 		// 签到域冷却中的账号跳过本轮：上游拥塞时反复重试只会更堵。
-		if s.cfg.Pool.CheckinCooling(st.UID) {
+		// 双冷却打开时只有「status 与 claim 都被闸住」才跳过——claim 冷却中的号
+		// 仍值得查一次 status（claim 可能其实已落账）。
+		// 「现在」按账号各取一次，与旧版循环内 time.Now() 的语义逐字节一致：
+		// 一次快照会让遍历途中冷却到期的账号白白多挡一轮。
+		if s.cfg.Pool.CheckinRoundSkip(st.UID, s.now()) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -488,6 +613,29 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 		}
 		return res, nil
 	}
+	// 账号单飞（方案 D）：同一账号的手动/自动/补跑只放一路进来。checkinLock 只保证
+	// 「整轮」串行，面板单号按钮与轮次之间仍会重叠；两路并发 = 秒级二次 claim，
+	// 而上游原注释说第二次 claim 会延长限流窗口。锁内只做本账号流程，网络调用
+	// 期间**不持 p.mu**（pool 的所有状态锁都是短临界区）。
+	unlockUID := s.lockUID(uid)
+	defer unlockUID()
+	// 一次取「现在」：闸门判断与 pending 到期时刻必须基于同一时刻，否则跨过边界时
+	// 会出现「判定未到期、算出来的 until 却已过期」这种自相矛盾的状态。
+	now := s.now()
+	gate, _ := s.cfg.Pool.CheckinGate(uid, now)
+	if gate.Dual {
+		// status 闸：上一轮查状态失败/超时，到点前不再打上游。
+		if !gate.StatusAllowed(now) {
+			res.Status = "deferred"
+			res.Reason = "签到状态查询冷却中，下一轮再查"
+			log.Printf("checkin %s: status gated until %s", uid, gate.StatusUntil.Format(time.RFC3339))
+			return res, nil
+		}
+		// pending：领取已提交但上游还没确认，只查状态、绝不重复 claim。
+		if gate.Pending(now) {
+			return s.checkinPendingOnly(uid, a, res)
+		}
+	}
 	// 签到前把 access token 换新的：9 点签到离上一次保活（凌晨 3 点）有段距离，拿一张
 	// 已过期的票只会白跑一轮（照 wild-work：2h 内到期就先刷）。刷失败不在这里报错——真有
 	// 问题会让下面的 status 调用如实暴露，那条错误信息比「刷新失败」更贴题。
@@ -517,9 +665,14 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 		}
 	}
 	var checkinErr error
+	statusErr := false // 失败是否落在 status 域（决定收尾记哪个闸）
 	switch {
 	case serr != nil:
 		checkinErr = serr
+		statusErr = true
+		if gate.Dual {
+			s.cfg.Pool.CooldownCheckinStatus(uid, checkinStatusCooldownOf(serr))
+		}
 		log.Printf("checkin status %s: %v", uid, serr)
 	case checkedIn:
 		res.Status = "already"
@@ -529,8 +682,31 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 		res.Status = "skipped"
 		log.Printf("checkin %s: upstream disabled (enable=false)", uid)
 	default:
-		claimErr := s.claimWithRetry(a)
+		// claim 闸放在 status 之后：9074 只冷 claim，下一轮仍要先查 status——
+		// claim 可能其实已落账，status 才是唯一权威。
+		claimDeferred := false
+		if gate.Dual && !gate.ClaimAllowed(now) {
+			res.Status = "deferred"
+			res.Reason = "领取冷却中，下一轮再试：" + gate.ClaimWaitReason(now)
+			log.Printf("checkin %s: claim gated (%s)", uid, res.Reason)
+			claimDeferred = true
+		}
+		var claimErr error
+		if !claimDeferred {
+			if gate.Dual {
+				// 双冷却下：claim 全局节流 + 不做传输层秒级重试（超时/断流先冷 claim，
+				// 下一轮查 status 定论）。
+				release := s.beginClaim()
+				claimErr = s.cfg.Upstream.CheckinClaim(a)
+				release()
+			} else {
+				// 开关关闭：严格沿用旧路径（无全局节流、网络错误重试一次）。
+				claimErr = s.claimWithRetry(a)
+			}
+		}
 		switch {
+		case claimDeferred:
+			// claim 被闸住：本次只回报 status 结论，不进复核、不重 claim。
 		case claimErr == nil:
 			// 交给下面的复核判定
 		case errors.Is(claimErr, upstream.ErrCheckinAlready):
@@ -551,14 +727,34 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 		}
 		// 复核（claim 成功与 9095 两条路径都要走）：只有 status 说 checked_in 才算签上。
 		// claim 回 code 0 不等于真签上（上游偶发只回执不落账）；9095 更是设备维度信息。
-		if checkinErr == nil {
-			if verified, _, _, verr := s.cfg.Upstream.CheckinStatus(a); verr != nil {
+		// claim 被闸住时没有新的 claim 可复核，直接用上面 status 的结论收口。
+		if checkinErr == nil && !claimDeferred {
+			verified, _, _, verr := s.cfg.Upstream.CheckinStatus(a)
+			switch {
+			case verr != nil:
+				statusErr = true
+				if gate.Dual {
+					s.cfg.Pool.CooldownCheckinStatus(uid, checkinStatusCooldownOf(verr))
+					// 复核没结论时 claim 可能已落账：先冷 claim，别马上重领。
+					s.cfg.Pool.CooldownCheckinClaim(uid, 5*time.Minute, "复核未完成，暂缓重领")
+				}
 				checkinErr = fmt.Errorf("签到复核失败：%w", verr)
 				log.Printf("checkin verify %s: %v", uid, verr)
-			} else if !verified {
-				checkinErr = &upstream.BusinessError{Message: "签到复核未通过：上游仍报未签到"}
-				log.Printf("checkin verify %s: status still checked_in=false", uid)
-			} else {
+			case !verified:
+				if gate.Dual {
+					// 复核未翻转：进入 pending，到期前只查状态、不重复 claim。
+					until := s.pendingUntil(now)
+					s.cfg.Pool.MarkCheckinPending(uid, until,
+						"复核未通过：上游仍报未签到")
+					res.Status = "pending"
+					res.Reason = "已提交领取，等待上游状态翻转（到期前只查状态，不重复领取）"
+					log.Printf("checkin verify %s: still false → pending until %s", uid,
+						until.Format(time.RFC3339))
+				} else {
+					checkinErr = &upstream.BusinessError{Message: "签到复核未通过：上游仍报未签到"}
+					log.Printf("checkin verify %s: status still checked_in=false", uid)
+				}
+			default:
 				res.Status, res.Credits = "ok", reward
 				log.Printf("checkin %s: ok +%d", uid, reward)
 			}
@@ -588,17 +784,89 @@ func (s *Scheduler) CheckinUID(uid string) (CheckinResult, error) {
 	// 这里传积分口径的 u.Remain：签到只存在于国内路径（国际版在本函数开头就 return 了），
 	// 所以拿到的必然是积分口径，美元号的 0 不会走进来。
 	if checkinErr == nil {
-		s.cfg.Pool.ReenableIfCredits(uid, u.Remain)
-		s.cfg.Pool.ClearCheckinCooldown(uid)
+		if res.Status == "ok" || res.Status == "already" {
+			s.cfg.Pool.ReenableIfCredits(uid, u.Remain)
+			s.cfg.Pool.ClearCheckinCooldown(uid)
+			s.cfg.Pool.ClearCheckinGate(uid)
+		}
 		return res, nil
 	}
-	// 签到失败：记一次签到域冷却，避免下一轮对拥塞的上游反复重试
-	// （9074「当前参与用户太多」是上游拥塞，重试只会更堵）。
-	// 只挡签到轮次，不进网关选号——对话额度跟签到接口拥塞无关。
-	if d, ok := checkinCooldown(checkinErr); ok {
+	// 签到失败：双冷却打开时按失败域落闸（status 域已在上面记过；其余记 claim），
+	// 关闭时维持旧的整轮签到域冷却。只挡签到轮次，不进网关选号。
+	if gate.Dual {
+		if !statusErr {
+			if d := checkinCooldownOf(checkinErr); d > 0 {
+				s.cfg.Pool.CooldownCheckinClaim(uid, d, checkinErr.Error())
+			}
+		}
+	} else if d, ok := checkinCooldown(checkinErr); ok {
 		s.cfg.Pool.CooldownCheckin(uid, d, checkinErr.Error())
 	}
 	return res, checkinErr
+}
+
+// checkinPendingOnly pending 阶段只查状态：领取已提交（或收到 9095）但复核未翻转，
+// 到期前绝不重复 claim；status 翻成 checked_in=true 就收口并清闸。
+func (s *Scheduler) checkinPendingOnly(uid string, a *auth.Auth, res CheckinResult) (CheckinResult, error) {
+	verified, reward, _, verr := s.cfg.Upstream.CheckinStatus(a)
+	// pending 路径不走主流程前面的 token 预刷新，这里补一次 session 失效重试：
+	// 票被别处轮换/提前吊销时，别让「票过期」把 pending 卡到下一个保活时点。
+	if isSessionDead(verr) {
+		if rerr := s.cfg.Upstream.RefreshToken(a); rerr != nil {
+			log.Printf("checkin pending token refresh %s: %v", uid, rerr)
+		} else {
+			if serr := a.SaveAtomic(); serr != nil {
+				log.Printf("checkin pending token refresh %s: 新票落盘失败: %v", uid, serr)
+			}
+			verified, reward, _, verr = s.cfg.Upstream.CheckinStatus(a)
+		}
+	}
+	switch {
+	case verr != nil:
+		s.cfg.Pool.CooldownCheckinStatus(uid, checkinStatusCooldownOf(verr))
+		res.Status, res.Reason = "failed", verr.Error()
+		log.Printf("checkin pending %s: status %v", uid, verr)
+		return res, verr
+	case verified:
+		res.Status, res.Credits = "ok", reward
+		res.Grants = s.grantOnce(uid, a)
+		s.cfg.Pool.ClearCheckinGate(uid)
+		s.cfg.Pool.ClearCheckinCooldown(uid)
+		log.Printf("checkin pending %s: status flipped checked_in=true", uid)
+	default:
+		res.Status = "pending"
+		res.Reason = "等待上游状态翻转（不重复领取）"
+		log.Printf("checkin pending %s: status still checked_in=false", uid)
+	}
+	u, err := s.entUsageOf(uid, a)
+	if err != nil {
+		log.Printf("ent-usage %s: %v", uid, err)
+		return res, err
+	}
+	if res.Status == "ok" {
+		s.cfg.Pool.ReenableIfCredits(uid, u.Remain)
+	}
+	return res, nil
+}
+
+// checkinCooldownOf 任意签到错误 → claim 闸时长。旧 checkinCooldown 只认
+// BusinessError；网络超时/断流同样不该立刻重 claim（上游可能已经受理）。
+func checkinCooldownOf(err error) time.Duration {
+	if d, ok := checkinCooldown(err); ok {
+		return d
+	}
+	if isNetworkError(err) {
+		return 5 * time.Minute
+	}
+	return 0
+}
+
+// checkinStatusCooldownOf status 域失败 → status 闸时长，最短 1 分钟。
+func checkinStatusCooldownOf(err error) time.Duration {
+	if d := checkinCooldownOf(err); d > 0 {
+		return d
+	}
+	return time.Minute
 }
 
 // checkinCooldown 按签到失败类型决定冷却时长。

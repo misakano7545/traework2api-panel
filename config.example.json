@@ -45,16 +45,40 @@
     "degrade_cooldown_max": "2h",
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5,
-    "expiring_soon": "168h"
+    "expiring_soon": "168h",
+    "global_max_in_flight": 0,
+    "model_max_in_flight": 0,
+    "queue_cap": 0,
+    "queue_lane_cap": 0,
+    "queue_wait": "0s",
+    "queue_per_model": false,
+    "async_state_save": false,
+    "checkin_dual_cooldown": false,
+    "checkin_pending_window": "",
+    "checkin_device_rotation": false
   },
   "session_sticky": {
     "enabled": true,
     "ttl": "30m",
     "gc_interval": "5m"
   },
+  "egress": {
+    "enabled": false,
+    "catalog_ttl": "1h",
+    "max_hops": 2,
+    "max_steps": 2,
+    "total_budget": "8s",
+    "edges": [],
+    "mappings": []
+  },
   "prompt": {
     "mode": "passthrough",
     "file": ""
+  },
+  "stream_recovery": {
+    "mode": "off",
+    "first_token_timeout_ms": 10000,
+    "max_aggregate_bytes": 67108864
   },
   "billing": {
     "enabled": false,

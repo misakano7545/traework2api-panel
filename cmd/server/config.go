@@ -25,32 +25,47 @@ import (
 	"strings"
 	"time"
 
+	"traework2api/internal/keyquota"
 	"traework2api/internal/prompt"
+	"traework2api/internal/server"
 )
 
 // Config 顶层配置。
 type Config struct {
 	Listen string `json:"listen"`  // ":7864"
 	APIKey string `json:"api_key"` // 空 = 不鉴权（仅本机用）；单一来源就是这一项
-	// Billing 缓存命中回查。
+	// Keys 多密钥（2026-12-04）：非空时**优先于** APIKey。每项带名字与每日请求上限，
+	// 用于给不同下游（magpie / dsh / 人自己）分开发 key 并各自限额。
+	// 名字是配额记账的键，改名字等于换一个额度桶。
+	// 热改由面板 SaveConfig 走 ApplyRuntime（与 api_key 同一条路）。
+	Keys []keyquota.Key `json:"keys"`
+	// KeyQuotaFile 多密钥日用量的落盘文件（相对 config.json 所在目录）。
+	// 空 = "data/keyquota.json"。只在启动时读路径，改它需重启。
+	KeyQuotaFile string `json:"key_quota_file"`
+	// Billing 缓存命中回查（2026-12-04）。
 	//
-	// Trae 的 SSE token_usage 里 cache_read_input_tokens 恒为 0，真实命中只在
+	// Trae 的 SSE token_usage 里 cache_read_input_tokens **恒为 0**，真实命中只在
 	// /api/v1/commercial/get_session_usage 的 extra_info 里（实测多轮会话 97~99%）。
-	// 开启后每条成功请求会异步多问一次账单，把命中数补进用量台账；
+	// 开启后每条成功请求会**异步**多问一次账单，把命中数补进用量台账；
 	// 响应早已发给客户端，不受影响。
 	//
 	// 零值 = 关闭。要开就写 {"enabled": true}（timeout 缺省 5 秒）。
 	Billing struct {
 		Enabled bool `json:"enabled"`
-		// TimeoutSeconds 单次回查的超时（秒）。0 = 缺省 5s。只用这一个值：
-		// http.Client.Timeout 与调用方 context 必须同源，否则短的那个先截断。
+		// TimeoutSeconds 单次回查的超时（秒）。实测账单立即可查，5 秒绰绰有余。
 		TimeoutSeconds int `json:"timeout_seconds"`
-		// MaxConcurrency 同时在跑的回查数上限（0 = 缺省 16）。满则跳过本次回查，
-		// 不排队、不影响响应（复审 P1#5：无上限 goroutine 会被慢上游拖爆）。
+		// MaxConcurrency 同时在跑的回查数上限。0 = 用缺省 16。
+		// 名额满时这次回查直接跳过（少报一次命中优于拖垮主链路），不排队。
 		MaxConcurrency int `json:"max_concurrency"`
 	} `json:"billing"`
-	AuthDir   string `json:"auth_dir"`   // "./auths"
-	StateFile string `json:"state_file"` // "./data/state.json"
+	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
+	//
+	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，
+	// 则两把的日上限分别是 3000 / 5000 次。
+	// 0 = 未配置：百分比无法解析，按「不限」处理并在启动日志告警。
+	KeyQuotaTotalDaily int64  `json:"key_quota_total_daily"`
+	AuthDir            string `json:"auth_dir"`   // "./auths"
+	StateFile          string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
 	DefaultModel string `json:"default_model"` // "glm-5.2"
 
@@ -132,12 +147,150 @@ type Config struct {
 		IdleWeightMax     float64 `json:"idle_weight_max"`      // 5
 		// ExpiringSoon 快过期窗口（如 "168h"）：窗口内到期的积分优先消耗；空 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// DailyReqCap 单账号每日请求上限（0 或空 = 不限）。到顶的号当天不再参与选号，
+		// 跨日（本地日历日）自动恢复。热生效。
+		//
+		// 计数是**选中即预占**：并发涌入时若等结果回来再记，会一起越过上限。
+		// 失败也计入——限制的是打上游的次数，不是成功回复数。
+		DailyReqCap int64 `json:"daily_req_cap"`
+		// ── 并发闸（2026-12-07）────────────────────────────────────
+		// 三档闸逐层收紧：全池 → 单账号（max_in_flight）→ 单账号×模型。
+		// 所有新字段 0 = 关闭（默认，行为与旧版完全一致）；热生效，改完即用，
+		// 降限不撤销在途请求。负数在 normalize 里直接报错（不静默夹成 0）。
+		GlobalMaxInFlight int `json:"global_max_in_flight"`
+		// ModelMaxInFlight 单账号×单模型在途上限。0 = 关闭（默认）。
+		// 上游 429 是按模型给的：同号并行打三个不同模型没事，并行打同一个模型三次
+		// 容易吃限流。这一档只拦「同号同模型并发」，不会因为一个模型忙就把该号
+		// 在别的模型上也锁死（那是 max_in_flight 的事）。
+		ModelMaxInFlight int `json:"model_max_in_flight"`
+		// QueueCap 有界排队人数上限。0 = 不排队（默认，行为同旧版：满了直接 429）。
+		// > 0 时容量满先进队列等号；队列也满 → 429；等超过 QueueWait → 429。
+		QueueCap int `json:"queue_cap"`
+		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
+		QueueWait string `json:"queue_wait"`
+		// QueueLaneCap 单条模型车道的排队人数上限（**缺省 0 = 不限**，行为同旧版）。
+		//
+		// queue_cap 是总人数口径；不设这一档时，一个热门模型可以把全部排队位吃光，
+		// 冷模型即使有空闲名额也排不进来。> 0 时每条模型车道最多容纳这么多等待者：
+		// 该模型的新请求一旦遇到本车道已满就立刻 429（不占位），别的模型仍有空位。
+		//
+		// 与 queue_cap 是「与」关系（两个条件都满足才能进队）。热生效（走
+		// ApplyLimits）；调小不驱逐已排队的等待者，只是不再接纳这条车道的新等待者。
+		// 两种排队模式都生效（分道时是该模型车道；不分道时按队列里同模型人数计数）。
+		QueueLaneCap int `json:"queue_lane_cap,omitempty"`
+		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
+		//
+		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
+		// 把别的模型一起堵住（head-of-line blocking）。
+		// true  = 每个模型一条自己的 FIFO 车道；某模型满额只堵自己，别的模型
+		// 有空闲名额就立刻放行。全池闸（global_max_in_flight）满时所有车道
+		// 一起等；queue_cap 仍是**所有车道合计**的人数上限。
+		//
+		// 发布门槛同其它 bool 开关：键缺席 = 旧行为，显式 true 才启用；热项，
+		// 走 SetQueuePerModel 两态设置（不进 ApplyLimits，零值≠不改）。
+		QueuePerModel bool `json:"queue_per_model"`
+		// DeferredBlame 延迟归因（方案 B，**缺省 false**）：5xx/其余 4xx 先记进请求
+		// 账本，只有「同一出口同一模型换号后完整成功」才一次性罚号；换号耗尽/取消/
+		// 单号池只丢弃归因（留日志明细）。
+		//
+		// 发布门槛：新策略默认关闭——键缺席（老配置文件）完全沿用旧行为，必须显式写
+		// true 才启用，避免升级即改变现网罚号节奏。
+		// 429/401/1005 不受影响（模型窗口/账号失效/权益各有独立语义）。
+		DeferredBlame bool `json:"deferred_blame"`
+		// FailLadder 三族退避阶梯（**缺省 false**）：breaker/degrade/soft 各自
+		// count/streak/last_fail，饱和倍增 + 衰减窗（安静超过该族封顶冷却 → 档位归零）。
+		//
+		// 发布门槛同上：键缺席 = 旧策略（降权固定时长、档位永不衰减），显式 true 才启用。
+		FailLadder bool `json:"fail_ladder"`
+		// SelectionPipeline 多级选号管线（方案 C，**缺省 false**）：
+		// 硬过滤 → 健康粘性 → 人工权重 → 临期 → 剩余额度 → 轮转，偏好层只在
+		// 通过硬闸的候选里做子集，不改变可用性判定；三张加权表（manual/expiry/
+		// remaining）各自 60 秒份额窗 + 平滑权重。
+		//
+		// 发布门槛同上：键缺席 = 完全沿用旧加权随机抽签，显式 true 才启用。
+		SelectionPipeline bool `json:"selection_pipeline"`
+		// ── 签到双冷却 / 设备轮换（方案 D，2026-12-07）──────────────
+		// 两个开关都**缺省 false**（配置缺席 = 沿用旧行为，显式 true 才生效），
+		// 都是热项：走 Set* 两态设置（不进 ApplyLimits，零值≠不改），不在 RestartFields。
+		// CheckinPendingWindow pending 窗口的时长串（如 "12h"/"1d"）。空 = 旧行为：
+		// pending 到本地次日 00:00；非空 = now + 该时长。
+		// **前置条件**：必须同时开 checkin_dual_cooldown=true——pending 读写只在双冷却
+		// 路径上（scheduler.CheckinUID 的 `if gate.Dual`），不开 dual 时窗口会被忽略。
+		// 为免「配了等于没配」，normalize() 对「窗口有值 + dual 关」直接报错（fail-closed）。
+		// 热生效，见 SetCheckinPendingWindow。
+		CheckinPendingWindow  string `json:"checkin_pending_window"`
+		CheckinDualCooldown   bool   `json:"checkin_dual_cooldown"`
+		CheckinDeviceRotation bool   `json:"checkin_device_rotation"`
+		// AsyncStateSave 异步落盘（**缺省 false**）：开启后取号热路径只做
+		// 锁内深拷贝快照，写盘交给专职 goroutine 串行执行（state.json 的 mtime
+		// 不再随每次取号刷新，取号也不再被磁盘 20ms 串行化）。
+		//
+		// 发布门槛同其它 bool 开关：键缺席 = 旧行为（锁内同步写，逐字节不变），
+		// 显式 true 才启用；热项，走 SetAsyncStateSave 两态设置（不进 ApplyLimits）。
+		// 关键状态（人工权重/删号/禁用/暂停/清冷却）在开启后仍同步落盘。
+		AsyncStateSave bool `json:"async_state_save"`
 	} `json:"pool"`
+
+	// Egress 出口回退有向图（方案 E，2026-12-07）。
+	//
+	// **缺省关闭**：enabled 缺席/false 或 edges 为空 = 完全旧行为（单出口轮转，
+	// 失败就回 503）。开启后只在「本区真的耗尽」时按 edges 的 order 换区，
+	// 且每个目标都必须有目录证据（目标地区模型表里确实有这个模型）。
+	// 前缀/Header/query 显式指定出口的请求永不回退。
+	//
+	// 热生效（SaveConfig 里重建整份图，整份替换指针），无需重启。
+	Egress struct {
+		Enabled     bool   `json:"enabled"`
+		CatalogTTL  string `json:"catalog_ttl"`  // "1h"；目录证据有效期
+		MaxHops     int    `json:"max_hops"`     // 2；最多跨几个区
+		MaxSteps    int    `json:"max_steps"`    // 2；单请求最多几个候选出口
+		TotalBudget string `json:"total_budget"` // "8s"；只在开始新出口前判
+		// CatalogFailOpen 目录不可用（拉取失败/过期）时仍按 edges 回退。
+		// 缺省 false = fail-closed（无证据不回退，旧行为）。开启时打 WARN 并在
+		// overview 的 egress 摘要里标 catalog_state=stale。
+		CatalogFailOpen bool                     `json:"catalog_fail_open"`
+		Edges           []server.FallbackEdge    `json:"edges"`
+		Mappings        []server.FallbackMapping `json:"mappings"`
+	} `json:"egress"`
+
+	// StreamRecovery 流式失败恢复（2026-12-06）。
+	//
+	// 背景：真流式一旦写出第一个 chat.completion.chunk，客户端就已经把它当成
+	// assistant 输出的一部分，之后上游断流/流内报错**无法换号**——换号只能得到
+	// 重复、缺口或两段互相矛盾的回答，且没有通用的 SSE rewind 语义。
+	//
+	// Mode 三档（默认 off，行为与之前完全一致）：
+	//   off       现有行为：边解析边下发，首帧前失败可换号，首帧后只能收尾
+	//   aggregate 先完整聚合，成功后才合成 SSE 下发。断流/流内错误全部发生在
+	//             下发之前 → 可以无损换号。代价是 TTFT 变成完整回答耗时
+	//   hybrid    首字在 FirstTokenTimeoutMs 内到达走真流式（保留 TTFT 优势），
+	//             超时则继续消费当前上游 body 转聚合（不重发，不额外烧 token）
+	//
+	// 未知 mode 必须显式报错，不能静默回退 off —— 否则用户以为开了恢复，实际没开。
+	StreamRecovery struct {
+		Mode string `json:"mode"`
+		// FirstTokenTimeoutMs 混合模式下等待首个有效增量的阈值（毫秒）。
+		// "有效"指 response / reasoning_content / 有效 tool_calls 非空；
+		// metadata / timing_cost / 空 output / token_usage 都不算首字。
+		// <= 0 时 hybrid 直接走聚合。
+		FirstTokenTimeoutMs int `json:"first_token_timeout_ms"`
+		// MaxAggregateBytes 聚合缓冲上限（字节）。<= 0 用缺省 64 MiB。
+		// 超限时本次 attempt 显式失败；因为还没下发数据帧，仍可换号。
+		MaxAggregateBytes int64 `json:"max_aggregate_bytes"`
+	} `json:"stream_recovery"`
 
 	SessionSticky struct {
 		Enabled    bool   `json:"enabled"`     // 同一会话粘同一账号（上游 prompt 缓存命中）
 		TTL        string `json:"ttl"`         // "30m"
 		GCInterval string `json:"gc_interval"` // "5m"
+		// IdleTTL 会话空闲多久后允许「松绑换号」（0 = 不换，等于永粘）。
+		//
+		// 为什么需要：粘性越久命中缓存越多，但粘住的号一旦额度耗尽/被限流，
+		// 整个会话就卡死在那个号上（旧实现只有 TTL 到期才放手，而 TTL 命中即续期
+		// → 活跃会话永不松绑）。这个口给「粘住但该号明显更差」的场景一个出路：
+		// 会话空闲超过 IdleTTL 后的第一次请求，允许在当前候选里重新挑。
+		// 默认 0 = 保持旧行为（永粘到 TTL 到期）。
+		IdleTTL string `json:"idle_ttl"`
 	} `json:"session_sticky"`
 
 	Prompt struct {
@@ -165,13 +318,21 @@ type Config struct {
 	SoftRateDur         time.Duration `json:"-"`
 	SoftRateMaxDur      time.Duration `json:"-"`
 	BreakerCooldownDur  time.Duration `json:"-"`
+	QueueWaitDur        time.Duration `json:"-"` // pool.queue_wait 解析结果
 	BreakerCooldownMaxD time.Duration `json:"-"`
 	DegradeCooldownDur  time.Duration `json:"-"`
 	DegradeCooldownMaxD time.Duration `json:"-"`
 	SessionTTL          time.Duration `json:"-"`
 	SessionGCInterval   time.Duration `json:"-"`
-	BalanceRefreshInt   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	ExpiringSoonDur     time.Duration `json:"-"` // 0 = 禁用
+	// SessionIdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
+	SessionIdleTTL    time.Duration `json:"-"`
+	BalanceRefreshInt time.Duration `json:"-"` // 0 = 不启动（enabled=false）
+	ExpiringSoonDur   time.Duration `json:"-"` // 0 = 禁用
+	// CheckinPendingWindowDur 签到 pending 窗口的解析结果；0 = 旧行为（本地次日 00:00）。
+	CheckinPendingWindowDur time.Duration `json:"-"`
+	// EgressCatalogTTL / EgressTotalBudget egress 两个时长字段的解析结果。
+	EgressCatalogTTL  time.Duration `json:"-"`
+	EgressTotalBudget time.Duration `json:"-"`
 }
 
 // Default 返回默认配置。
@@ -190,6 +351,9 @@ func Default() *Config {
 	c.Schedule.KeepaliveHours = []int{3}
 	// 开关「缺省 true」靠这几行：Load 先取 Default() 再被 JSON 覆盖，键缺席即保留 true。
 	c.Schedule.CheckinEnabled = true
+	// 方案 B 两个开关**故意不在这里赋 true**：Load 先取 Default() 再被 JSON 覆盖，
+	// 键缺席即保留这里的零值 false → 升级后现网完全沿用旧策略，必须显式写 true 才启用
+	// （见 Config.Pool 上的发布门槛说明）。
 	c.Schedule.KeepaliveEnabled = true
 	c.Schedule.BalanceRefreshEnabled = true
 	c.Schedule.BalanceRefreshMinutes = 5
@@ -205,9 +369,17 @@ func Default() *Config {
 	c.Pool.DegradeThreshold = 5
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.DegradeCooldownMax = "2h"
+	// 延迟归因 / 退避阶梯 / 多级选号管线缺省关（发布门槛）：键缺席 = 旧行为，显式 true 才启用。
+	// 三个字段不在这里赋 true，靠 Go 零值 false 表达「未启用」。
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
 	c.Pool.ExpiringSoon = "168h"
+	// 出口回退（方案 E）缺省关：enabled 不在这里赋 true；只写策略缺省值，
+	// 免得开启后还要再补一堆时长/跳数字段。edges 为空同样是关闭。
+	c.Egress.CatalogTTL = "1h"
+	c.Egress.MaxHops = 2
+	c.Egress.MaxSteps = 2
+	c.Egress.TotalBudget = "8s"
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -426,6 +598,15 @@ func (c *Config) normalize() error {
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
 	}
+	// 空串 = 不启用松绑（0），与「填了坏值」区分：填坏值要报错，别静默关掉。
+	if s := strings.TrimSpace(c.SessionSticky.IdleTTL); s != "" {
+		if c.SessionIdleTTL, err = time.ParseDuration(s); err != nil {
+			return fmt.Errorf("session_sticky.idle_ttl: %w", err)
+		}
+		if c.SessionIdleTTL < 0 {
+			return fmt.Errorf("session_sticky.idle_ttl must be >= 0")
+		}
+	}
 	if c.Pool.ExpiringSoon != "" {
 		if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
 			return fmt.Errorf("pool.expiring_soon: %w", err)
@@ -440,11 +621,116 @@ func (c *Config) normalize() error {
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = 5
 	}
+	// 流式恢复：未知 mode 必须显式报错，不能静默回退 off
+	// ——否则用户以为开了恢复，实际没开，断流照样丢回复。
+	switch strings.ToLower(strings.TrimSpace(c.StreamRecovery.Mode)) {
+	case "":
+		c.StreamRecovery.Mode = "off"
+	case "off", "aggregate", "hybrid":
+		c.StreamRecovery.Mode = strings.ToLower(strings.TrimSpace(c.StreamRecovery.Mode))
+	default:
+		return fmt.Errorf("stream_recovery.mode: 未知取值 %q（只认 off / aggregate / hybrid）", c.StreamRecovery.Mode)
+	}
+	if c.StreamRecovery.FirstTokenTimeoutMs <= 0 {
+		c.StreamRecovery.FirstTokenTimeoutMs = 10000
+	}
+	if c.StreamRecovery.MaxAggregateBytes <= 0 {
+		c.StreamRecovery.MaxAggregateBytes = 64 << 20 // 64 MiB
+	}
 	if c.Pool.MaxInFlight < 0 {
 		// 负数不是「不限」：池以 >0 为限流判据，夹成 0 等于把非法值静默变成最宽松档。
 		log.Printf("config: pool.max_in_flight=%d 非法（负数），回退默认 3", c.Pool.MaxInFlight)
 		c.Pool.MaxInFlight = 3
 	}
+	// 并发闸（2026-12-07）：0 是「关闭」这个有意义的显式值（= 旧行为），
+	// 所以只拒负数——负数既不是「不限」也不是「关闭」，静默夹成 0 会把拼写错误
+	// 变成最宽松档，必须报错让人看见。热生效，不需要重启。
+	if c.Pool.GlobalMaxInFlight < 0 {
+		return fmt.Errorf("pool.global_max_in_flight must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.ModelMaxInFlight < 0 {
+		return fmt.Errorf("pool.model_max_in_flight must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.QueueCap < 0 {
+		return fmt.Errorf("pool.queue_cap must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.QueueLaneCap < 0 {
+		return fmt.Errorf("pool.queue_lane_cap must be >= 0 (0 = unlimited)")
+	}
+	if strings.TrimSpace(c.Pool.QueueWait) != "" {
+		d, err := time.ParseDuration(c.Pool.QueueWait)
+		if err != nil {
+			return fmt.Errorf("pool.queue_wait: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("pool.queue_wait must be >= 0")
+		}
+		c.QueueWaitDur = d
+	}
+	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
+	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成
+	// 永不重置或立即过期」，宁可回到旧行为也不能让签到卡死在 pending。
+	if v := strings.TrimSpace(c.Pool.CheckinPendingWindow); v != "" {
+		d, derr := parseWindowDuration(v)
+		if derr == nil && d <= 0 {
+			// 负值/0s 能解析成 duration，但语义上不是「窗口」：负数等于立刻过期，
+			// 0 等于走旧行为却带着「已配置」的假象。一律当非法回落并留痕。
+			derr = fmt.Errorf("窗口必须 > 0，got %v", d)
+		}
+		if derr != nil {
+			log.Printf("config: pool.checkin_pending_window=%q 非法（%v），回落缺省「本地次日 00:00」", v, derr)
+			c.CheckinPendingWindowDur = 0
+		} else if !c.Pool.CheckinDualCooldown {
+			// fail-closed（2026-12-08 端到端测试发现的真实缺陷）：调度器只在双冷却打开时
+			// 才读写 pending（scheduler.CheckinUID 的 `if gate.Dual` 是唯一写入点），
+			// 所以「配了窗口却没开 dual」= 配了完全没生效，面板还会返回保存成功。
+			// 这种静默失效比启动报错危险得多（同 egress 的立场），故直接拒绝启动/保存，
+			// 让写错的人当场看到。默认路径（窗口为空）不受影响，旧行为逐字节不变。
+			return fmt.Errorf("pool.checkin_pending_window=%q 需要同时开启 pool.checkin_dual_cooldown=true："+
+				"pending 窗口只在双冷却下生效（不开 dual 时窗口会被忽略，签到仍按旧行为每轮重新 claim）", v)
+		} else {
+			c.CheckinPendingWindowDur = d
+		}
+	} else {
+		// 清空配置必须复位解析结果。CheckinPendingWindowDur 是 `json:"-"` 的派生字段，
+		// Clone/ParseBody 会原样从上一份配置带过来：只清原始串而不复位，面板保存后
+		// 显示的是空（旧行为），调度器却仍按旧窗口跑——热更新静默失效。
+		c.CheckinPendingWindowDur = 0
+	}
+
+	// 出口回退（方案 E）：缺省关闭；空图 = 关闭。非法边/映射 fail fast——写错地区名的
+	// 边如果被悄悄丢掉，运维会以为回退开着，其实永远不生效，比启动报错危险得多。
+	if c.Egress.CatalogTTL == "" {
+		c.Egress.CatalogTTL = "1h"
+	}
+	if c.EgressCatalogTTL, err = time.ParseDuration(c.Egress.CatalogTTL); err != nil {
+		return fmt.Errorf("egress.catalog_ttl: %w", err)
+	}
+	if c.EgressCatalogTTL <= 0 {
+		return fmt.Errorf("egress.catalog_ttl must be > 0")
+	}
+	if c.Egress.MaxHops < 0 || c.Egress.MaxSteps < 0 {
+		return fmt.Errorf("egress.max_hops/max_steps must be >= 0")
+	}
+	if c.Egress.MaxHops == 0 {
+		c.Egress.MaxHops = 2
+	}
+	if c.Egress.MaxSteps == 0 {
+		c.Egress.MaxSteps = 2
+	}
+	if c.Egress.TotalBudget == "" {
+		c.Egress.TotalBudget = "8s"
+	}
+	if c.EgressTotalBudget, err = time.ParseDuration(c.Egress.TotalBudget); err != nil {
+		return fmt.Errorf("egress.total_budget: %w", err)
+	}
+	if c.EgressTotalBudget < 0 {
+		return fmt.Errorf("egress.total_budget must be >= 0")
+	}
+	if _, err := server.NewFallbackGraph(c.Egress.Edges, c.Egress.Mappings); err != nil {
+		return fmt.Errorf("egress: %w", err)
+	}
+
 	// 显式 0/负数直接报错（面板填 0 就该得到"必须 > 0"，而不是被静默改成 120）；
 	// 键缺席时 Default() 已给 120，所以老配置不会因此启动失败。
 	if c.Upstream.TimeoutSeconds <= 0 {
@@ -655,6 +941,15 @@ func RestartFields(bound, next *Config) []string {
 	if next.SessionSticky.GCInterval != bound.SessionSticky.GCInterval {
 		out = append(out, "session_sticky.gc_interval")
 	}
+	if next.SessionSticky.IdleTTL != bound.SessionSticky.IdleTTL {
+		out = append(out, "session_sticky.idle_ttl")
+	}
+	if next.Pool.DailyReqCap != bound.Pool.DailyReqCap {
+		out = append(out, "pool.daily_req_cap")
+	}
+	if next.KeyQuotaFile != bound.KeyQuotaFile {
+		out = append(out, "key_quota_file")
+	}
 	// 请求归档整段是启动时建的（reqlog.New 之后不再重配）；request_client_info 是热项，不在此列。
 	if next.Logging.RequestArchiveEnabled != bound.Logging.RequestArchiveEnabled ||
 		next.Logging.RequestArchiveDir != bound.Logging.RequestArchiveDir ||
@@ -671,6 +966,25 @@ func RestartFields(bound, next *Config) []string {
 		out = append(out, "upstream.host_discovery_hours")
 	}
 	return out
+}
+
+// parseWindowDuration 解析「窗口时长」串：支持 Go 原生单位（"12h"/"30m"）外加
+// 日常写法 "1d"（= 24h）。为什么单独一个函数：time.ParseDuration 不认 d，而运维写
+// 「1d」是很自然的事；直接报错会把一个显然的值挡在门外。
+func parseWindowDuration(v string) (time.Duration, error) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return 0, fmt.Errorf("empty")
+	}
+	// 只把**末尾**的 d 换成 24h：中间出现 d（如 "1d12h"）不猜，交给 ParseDuration 报错。
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
+		if err != nil {
+			return 0, fmt.Errorf("bad day value %q", s)
+		}
+		return time.Duration(n * 24 * float64(time.Hour)), nil
+	}
+	return time.ParseDuration(s)
 }
 
 // SaveFile 原子写入配置。api_key 就写面板/文件当前的值——单一来源，不搞第二份。
