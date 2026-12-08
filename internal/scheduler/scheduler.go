@@ -499,9 +499,6 @@ func (s *Scheduler) byUrgency() []string {
 		expire int64
 	}
 	rows := make([]row, 0)
-	// 一轮只取一次「现在」：跳过判断与 CheckinUID 里的闸门判断用同一时刻，
-	// 否则跨过冷却边界时会出现「这一轮跳过、下一轮又立刻进来」的抖动。
-	now := s.now()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			continue
@@ -509,7 +506,9 @@ func (s *Scheduler) byUrgency() []string {
 		// 签到域冷却中的账号跳过本轮：上游拥塞时反复重试只会更堵。
 		// 双冷却打开时只有「status 与 claim 都被闸住」才跳过——claim 冷却中的号
 		// 仍值得查一次 status（claim 可能其实已落账）。
-		if s.cfg.Pool.CheckinRoundSkip(st.UID, now) {
+		// 「现在」按账号各取一次，与旧版循环内 time.Now() 的语义逐字节一致：
+		// 一次快照会让遍历途中冷却到期的账号白白多挡一轮。
+		if s.cfg.Pool.CheckinRoundSkip(st.UID, s.now()) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
