@@ -100,6 +100,11 @@ func applyUpstream(up *upstream.Client, c *Config) {
 		time.Duration(c.Upstream.HeaderTimeoutSeconds)*time.Second,
 		c.ModelHeaderTimeoutDurations(),
 	)
+	// 聚合出站速率闸：启动与热改都走这里，保证不会两处漂移。
+	// limiter 由 upstream.New() 一次建好、终身不换（只热改速率），
+	// 所以这里只 SetRate，不涉及指针替换，也没有并发创建问题。
+	// egress_rpm=0 时 SetRate 关闸（Enabled()==false，Transport 直接放行）。
+	up.SetEgressRate(c.Pool.EgressRPM, c.Pool.EgressBurst)
 	upstream.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	upstream.SetDevice(c.Upstream.DeviceBrand, c.Upstream.OsVersion)
 	// TLS 指纹：空 = 内置默认（chrome_133）。值非法只记日志不拦启动 ——
@@ -259,6 +264,12 @@ func main() {
 
 	up := upstream.New()
 	applyUpstream(up, cfg)
+	// 账单回查也走同一条出口：不注入的话，报 0 时的回查请求会绕过速率闸，
+	// 配置的 egress_rpm 就不等于真实出站量（复审 P1）。
+	// 共享同一个 Limiter，所以热改 egress_rpm 会同时作用于两者，无需重启。
+	if billc != nil {
+		billc.SetEgressLimiter(up.EgressLimiter)
+	}
 
 	// 会话粘性：同一会话的多轮请求粘同一账号（上游 prompt 缓存命中）。
 	sess := session.New(session.Config{

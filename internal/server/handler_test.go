@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/egresslimit"
 	"traework2api/internal/pool"
 	"traework2api/internal/reqlog"
 	"traework2api/internal/session"
@@ -690,5 +691,33 @@ func TestAttemptReleasesInFlight(t *testing.T) {
 	}
 	if st, _ := p.Status("u1"); st.InFlight != 0 {
 		t.Fatalf("在途名额泄漏: %+v", st)
+	}
+}
+
+// 出口速率闸挡住时：必须 429 + Retry-After，不轮转换号、不罚号（复审 P1-1）。
+func TestChatEgressLimitedReturns429(t *testing.T) {
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, egresslimit.ErrLimited
+		})},
+		AgentHost: "https://fake.example",
+		UgHost:    "https://fake.example",
+		OAuthHost: "https://fake.example",
+		ClientID:  upstream.ClientID,
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":false,"messages":[]}`)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("code=%d want 429 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Errorf("缺 Retry-After")
+	}
+	st, _ := p.Status("u1")
+	if st.ErrCount != 0 || st.Degraded != 0 || st.Cooling {
+		t.Errorf("不该罚号: %+v", st)
 	}
 }

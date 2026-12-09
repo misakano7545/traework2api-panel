@@ -35,6 +35,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"traework2api/internal/egresslimit"
 )
 
 // Path 计费结算接口（与 magpie 的 BILLING_PATH 一致）。
@@ -174,6 +176,29 @@ func New(timeout time.Duration) *Client {
 			lastLog: make(map[FailKind]time.Time, 8),
 		},
 	}
+}
+
+// SetEgressLimiter 把回查请求也纳入聚合出站速率闸。
+//
+// 为什么必须注入：账单回查（/api/v1/commercial/get_session_usage）打在**同一个**
+// agent 网关上，一次成功聊天在"报 0"时可触发一次回查。不纳进来的话，
+// 配置的 egress_rpm 就不等于真实出站量（复审 P1）。
+//
+// 口径说明：这里与聊天共用同一个桶（DirectKey），而回查当前是经环境变量代理
+// 出网的——严格说出口 IP 与直连的主流量不同。宁可**多算**（把两条出口的请求
+// 合并计数）也不漏算：多算只会让实际速率偏低，属于安全侧偏差。
+func (c *Client) SetEgressLimiter(l *egresslimit.Limiter) {
+	if c == nil || l == nil {
+		return
+	}
+	if c.http == nil {
+		c.http = &http.Client{Timeout: c.Timeout()}
+	}
+	base := c.http.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.http.Transport = &egresslimit.Transport{Base: base, Limiter: l}
 }
 
 // Timeout 回查总超时。调用方的 context 必须用同一个值，否则两处会互相截断。

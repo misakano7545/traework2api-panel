@@ -168,6 +168,24 @@ type Config struct {
 		QueueCap int `json:"queue_cap"`
 		// QueueWait 单次排队最长等待，如 "10s"。空或 <= 0 且开了排队 → 默认 10s。
 		QueueWait string `json:"queue_wait"`
+		// ── 聚合出站速率闸（2026-12-09）──────────────────────────────
+		// EgressRPM 每条**出口**每分钟最多发出多少条请求。0 = 关闭（默认，行为同旧版）。
+		//
+		// 与上面三档并发闸的区别：并发闸限「同时在飞几条」，这一档限「一分钟发几条」。
+		// 上游 CDN 的 CC 防御按来源 IP 数**频率**，不看并发：上游越快，同样的并发数
+		// 放出去的 RPM 越高（36 并发 × 3s/请求 ≈ 720 rpm）。所以并发闸挡不住它。
+		//
+		// 计数口径是「真实发出的上游请求」：一次入站请求换号重放 N 次就扣 N 个令牌，
+		// 否则重试放大（面板 MaxRotate 默认 3）会让实际出站量远超配置值。
+		//
+		// 分桶键是出口标识而非账号：同一条出口上跑多少个号共用一个桶，否则账号数
+		// 会把总 RPM 放大。当前面板无代理层（全程直连），只有 direct 一个桶；
+		// 将来接了多出口，同一个 Limiter 自动按出口分开计。
+		EgressRPM int `json:"egress_rpm"`
+		// EgressBurst 令牌桶容量，即允许的瞬时突发条数。0 = 取 1。
+		// 为什么默认 1：burst 越大，短时间集中放出的越多，滑动窗口/CC 防御看到的
+		// 瞬时峰值越高。1 意味着严格按 1/rpm 的间隔发，最平滑。
+		EgressBurst int `json:"egress_burst"`
 		// QueueLaneCap 单条模型车道的排队人数上限（**缺省 0 = 不限**，行为同旧版）。
 		//
 		// queue_cap 是总人数口径；不设这一档时，一个热门模型可以把全部排队位吃光，
@@ -656,6 +674,14 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.QueueLaneCap < 0 {
 		return fmt.Errorf("pool.queue_lane_cap must be >= 0 (0 = unlimited)")
+	}
+	// 聚合出站速率闸（2026-12-09）：0 = 关闭（旧行为），负数同样不是「不限」，
+	// 静默夹成 0 会把拼写错误变成「完全不限速」——恰恰是这一层要防的东西。
+	if c.Pool.EgressRPM < 0 {
+		return fmt.Errorf("pool.egress_rpm must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.EgressBurst < 0 {
+		return fmt.Errorf("pool.egress_burst must be >= 0 (0 = default 1)")
 	}
 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
 		d, err := time.ParseDuration(c.Pool.QueueWait)

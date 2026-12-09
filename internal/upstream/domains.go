@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"traework2api/internal/auth"
+	"traework2api/internal/egresslimit"
 )
 
 // EpDomains TNC 域名下发路径（GET，无需鉴权）。
@@ -309,11 +310,19 @@ func (c *Client) StartHostDiscovery(ctx context.Context, enabled bool, interval 
 
 // discoveryHTTP 发现用的客户端：短超时，不跟着运行时的长超时走（发现是辅助路径，
 // 不该拖住启动，也不该被热改的 120s 超时放大）。
+//
+// 但也必须过出口闸：这些请求同样从本机出口发出、同样计入上游看到的频率
+// （复审 P2）。量极小（启动一轮 + 周期一轮，每轮几条），不会挤占正常流量；
+// 挂上去换来的是「配置值 == 真实出站量」这条口径成立。
 func (c *Client) discoveryHTTP() *http.Client {
 	if c.discoveryCli != nil {
 		return c.discoveryCli
 	}
-	return &http.Client{Timeout: domainHTTPTimeout}
+	hc := &http.Client{Timeout: domainHTTPTimeout}
+	if c.EgressLimiter != nil {
+		hc.Transport = &egresslimit.Transport{Base: http.DefaultTransport, Limiter: c.EgressLimiter}
+	}
+	return hc
 }
 
 // AgentHosts 面板/运维展示用：两区**生效**的 agent 基址 + 来源 + 最近一次发现时刻。

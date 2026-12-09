@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1149,6 +1150,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err != nil {
+				// 本机出口速率闸挡住：**立刻停，不换号、不换区**。
+				// 令牌是出口级的，换哪个号都要等同一个桶，继续轮转只会
+				// 把剩下的号各等 30s（复审 P1-1：原先会一路轮转到底，最后
+				// 报成「账号都不可用」的 503，客户端既等不到也看不懂）。
+				// 直接 429 + Retry-After，客户端按标准退避重试。
+				if errors.Is(err, upstream.ErrEgressLimited) {
+					w.Header().Set("Retry-After", strconv.Itoa(h.cfg.Upstream.EgressRetryAfterSeconds()))
+					writeOpenAIError(w, http.StatusTooManyRequests,
+						"rate_limit_exceeded",
+						"本机出口速率闸：请求过于频繁，请稍后重试")
+					return
+				}
 				// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
 				// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
 				var ue *upstream.Error
@@ -1319,6 +1332,12 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
+		// 本机出口速率闸挡住（刷新请求同样要过出口令牌）：不是账号的问题。
+		// 这里若按下面 else 分支记 NoteError，等于「自己的限速把健康号罚下线」；
+		// 原样上抛，外层识别 ErrEgressLimited 后直接 429、不轮转（复审 P1）。
+		if errors.Is(err, upstream.ErrEgressLimited) {
+			return false, err
+		}
 		var ue *upstream.Error
 		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 			// 一次 401 不杀号：连续 NoteSessionDead 达阈值才禁用（阈值见 pool）。
@@ -1344,6 +1363,13 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
 	if terr != nil {
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		// 本机出口速率闸挡住：这是**我们自己的限速**，既不是账号的问题也不是上游故障。
+		// 走下面的 ErrServer 分支会把这个号记进 breaker（连败达阈就出池），
+		// 等于「自己限速把健康号罚下线」，必须单独放行。
+		// 换号也没用：令牌是出口级的，换哪个号都要等同一个桶，所以原样上抛。
+		if errors.Is(terr, upstream.ErrEgressLimited) {
+			return false, terr
+		}
 		// 传输层失败与 5xx 同族：同样先进 blame，等换号成功再定罪。
 		h.noteFailure(acct.UID, peek.Model, upstream.ErrServer, bl)
 		return false, terr
