@@ -23,7 +23,7 @@ function clearKey() {
 let theme = localStorage.getItem(LS_THEME) || 'auto';   // auto | light | dark
 let view = 'accounts';
 let cfgLoaded = null;
-let logPin = true, logCh = 'all', loginID = '', refTimer = null;
+let logPin = true, logCh = 'all', logLv = 'all', loginID = '', refTimer = null;
 let usageHours = 72;                   // 账号池用量列窗口，由 overview 的 usage_hours 同步
 let ready = false;                       // 认证探测通过后才允许拉数据，避免把 401 当加载失败刷 toast
 
@@ -257,8 +257,10 @@ function expCell(unix) {
 
 /* 用量列：与用量视图同源（近 usageHours 小时的台账汇总）。无调用记录时不显示假零——
    「0 次」会被读成「调过但失败了，这个号有问题」。 */
+// data-col 供 keyed 渲染（renderAccounts）按列定位并整体替换本单元格：
+// 内容随轮询变化，用签名节流后 outerHTML 替换，不触碰行内其它控件。
 function usageCell(u) {
-  const none = '<td class="num usage-cell" title="近 ' + usageHours + ' 小时没有调用记录">' +
+  const none = '<td class="num usage-cell" data-col="usage" title="近 ' + usageHours + ' 小时没有调用记录">' +
     '<span style="color:var(--ink-3)">—</span></td>';
   if (!u || !u.requests) return none;
   // token 一律走 fmtTok 换算单位（5.3m/84.3M）：裸千分位数字在窄列里读不出量级。
@@ -268,7 +270,7 @@ function usageCell(u) {
     ' / ' + tok + ' tok / 平均延迟 ' + fmtMs(u.avg_latency_ms) +
     ' / ' + fmtRate(u.avg_tokens_per_second);
   const t = esc(title);
-  return '<td class="num usage-cell" title="' + t + '">' +
+  return '<td class="num usage-cell" data-col="usage" title="' + t + '">' +
     '<span class="usage-line" aria-label="' + t + '">' +
     '<span class="usage-item usage-count"><b>' + fmtNum(u.requests) + '</b><em>次</em></span>' +
     '<span class="usage-item usage-total"><b>' + tok + '</b><em>tok</em></span>' +
@@ -570,117 +572,463 @@ async function openDiag(uid) {
 // 所以整块控件都不渲染，避免「配了却没生效」的误解。
 let pipelineOn = false;
 
-// 正在编辑的权重输入框（方案 C 的人工权重）。
-//
-// 为什么需要：账号表每 5s 由轮询整体重渲染 tbody，输入框会被移除——浏览器在移除
-// 聚焦元素时会派发 change，于是「想输 30、刚敲了 3」会在 5s 后被当成 weight=3
-// 静默落库，而且焦点一起丢。这里把「用户正在编辑」这件事显式记下来：
-//   - 有编辑中的输入时，本轮 overview 只更新数据、不重渲染这张表（输入框与焦点保留）；
-//   - 轮询/重建引起的 change 一律不提交（只有用户自己 blur/Enter 才算数）。
-let wgtEditing = null;   // { uid: string }；非 nil = 本轮轮询跳过 tbody 重绘
+// 正在编辑的权重输入框（方案 C 的人工权重）：{ uid }。
+// keyed 渲染后不再需要「整表冻结」——行节点与输入框都按 UID 复用，轮询只改内容。
+// 这个标记仍保留：它是「用户正在敲这个框」的显式信号，更新函数据此绝不覆盖 value
+//（document.activeElement 在极少数时序下会漏，双保险）。
+let wgtEditing = null;
 
-// wgtIsEditing 当前是否有权重输入正在被编辑（轮询据此跳过重渲染）。
-function wgtIsEditing() { return !!wgtEditing; }
+// setCellHTML 只在内容真的变化时写 innerHTML：
+//   - 内容没变 → 零 DOM 变更，选区/焦点/CSS 过渡都不受轮询打扰；
+//   - 单元格里有聚焦控件（例如「资料」按钮）→ 本轮跳过，失焦后自然对齐。
+function setCellHTML(td, html) {
+  if (!td) return;
+  if (td.contains(document.activeElement)) return;
+  if (td.__html === html) return;
+  td.__html = html;
+  td.innerHTML = html;
+}
+
+// 账号行的固定列骨架（与表头一一对应）：只建一次，之后只更新内容。
+// 主列只回答「能不能用、还剩多少、现在有没有在跑」；选号信号、流量明细、设备与
+// 额度细节收进紧跟其后的详情行（.det），按需展开——18 个号同时铺开这些字段，
+// 主表会变成一眼读不出重点的墙。
+// 操作列拆成「常用按钮组 + 权重输入槽 + 移除按钮」三段：权重输入框是常驻节点，
+// 重建按钮组时不会连带把它摘掉（旧实现整表重建，正在输入的值和焦点一起丢）。
+const ACC_COLS = [
+  ['who', 'who'], ['status', ''], ['cred', 'cred'], ['expire', ''], ['usage', 'num usage-cell'],
+  ['health', ''], ['acts', 'c-acts'],
+];
+// ACC_SPAN 详情行/空态的跨列数：所有列 + 行首健康色条格。
+const ACC_SPAN = ACC_COLS.length + 1;
+// 展开着详情的账号（按 UID 记，不靠 DOM）：keyed 渲染下轮询不会把展开状态洗掉。
+const accOpen = new Set();
+
+function createAccountRow(uid) {
+  const tr = document.createElement('tr');
+  tr.dataset.uid = String(uid);
+  const mark = document.createElement('td');
+  mark.className = 'mark';
+  mark.setAttribute('aria-hidden', 'true');
+  mark.innerHTML = '<i></i>';
+  tr.appendChild(mark);
+  for (const [col, cls] of ACC_COLS) {
+    const td = document.createElement('td');
+    if (cls) td.className = cls;
+    td.dataset.col = col;
+    if (col === 'who') {
+      td.innerHTML = '<button class="xs disc" data-a="detail" aria-expanded="false" title="展开/收起该账号的选号信号、流量与设备细节">▸</button><span class="who-body"></span>';
+    }
+    if (col === 'acts') {
+      td.innerHTML = '<div class="acts">' +
+        '<span class="grp" data-col="act-main"></span>' +
+        '<span class="wgt" hidden><input class="wgt-inp" type="number" min="0" step="0.1"></span>' +
+        '<button class="xs danger" data-a="remove">移除</button></div>';
+    }
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+// detRow 详情行：与主行成对存在（紧跟其后），默认 hidden。
+// 单独一行而不是塞进主行单元格：主表 7 列要窄，详情是 3 段并排的多行内容。
+function createDetailRow(uid) {
+  const tr = document.createElement('tr');
+  tr.className = 'det';
+  tr.dataset.det = String(uid);
+  tr.hidden = true;
+  const td = document.createElement('td');
+  td.colSpan = ACC_SPAN;
+  tr.appendChild(td);
+  return tr;
+}
+
+// detailHTML 详情三段：① 选号信号（人工权重/份额窗/EMA/欠服务度）
+// ② 流量与健康（窗口用量、退避阶梯计数、模型冷却）③ 额度与设备（到期额度、token、设备）。
+// 全部只用 overview 已带回来的字段：拿不到的写「未观测」，不拿 0 冒充观测值。
+function detailHTML(a) {
+  const cellTxt = (k, v) => '<div class="det-kv"><span>' + esc(k) + '</span><b>' + v + '</b></div>';
+  const ema = Number(a.ema || 0);
+  const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
+  // 管线关闭时整块说明「未启用」，避免把「0 次份额」读成「这个号被冷落」。
+  const sig = [];
+  if (!pipelineOn) {
+    sig.push('<div class="det-note">选号管线当前关闭（全部账号按默认轮转），人工权重与份额信号不参与选号。</div>');
+  } else {
+    sig.push(cellTxt('人工权重', a.manual_weight ? esc(String(a.manual_weight)) : '<span class="det-mute">未设置（不参与人工层）</span>'));
+    sig.push(cellTxt('60s 份额窗', (a.window_count != null ? a.window_count : 0) + ' 次'));
+    sig.push(cellTxt('平滑权重 EMA', ema > 0 ? ema.toFixed(3) : '<span class="det-mute">未观测</span>'));
+    sig.push(cellTxt('欠服务度', under != null ? under.toFixed(3) + '（越小越优先）' : '<span class="det-mute">未观测</span>'));
+  }
+  if (a.paused) sig.push('<div class="det-note">已暂停选号：不上对话流量，签到/保活照常。</div>');
+
+  const u = a.usage;
+  const flow = [];
+  flow.push(cellTxt('近 ' + usageHours + 'h 调用', u ? fmtNum(u.requests) + ' 次' + (u.errors ? '（失败 ' + fmtNum(u.errors) + '）' : '') : '<span class="det-mute">无记录</span>'));
+  flow.push(cellTxt('近 ' + usageHours + 'h Token', u && u.total_tokens ? fmtTok(u.total_tokens) : '<span class="det-mute">无记录</span>'));
+  flow.push(cellTxt('平均延迟', u ? fmtMs(u.avg_latency_ms) : '<span class="det-mute">无记录</span>'));
+  flow.push(cellTxt('吞吐', u ? fmtRate(u.avg_tokens_per_second) : '<span class="det-mute">无记录</span>'));
+  flow.push(cellTxt('熔断连败 / 降权连败', (a.err_count || 0) + ' / ' + (a.degrade_count || 0)));
+  if (a.cooling) {
+    flow.push('<div class="det-note">冷却中' + (untilText(a.until) ? '（剩余 ' + untilText(a.until) + '）' : '') +
+      (a.reason ? '：' + esc(a.reason) : '') + '</div>');
+  }
+  const mc = a.model_cool_until || {};
+  const mcKeys = Object.keys(mc);
+  if (mcKeys.length) {
+    flow.push('<div class="det-note">模型级冷却：' + mcKeys.map(k => esc(k) + ' 至 ' +
+      esc(new Date(mc[k]).toLocaleTimeString())).join('、') + '</div>');
+  }
+
+  const dev = [];
+  if (isUSD(a)) {
+    dev.push(cellTxt('额度（美元）', esc(fmtUSD(usdRemain(a))) + ' / ' + esc(fmtUSD(Number(a.limit_usd || 0)))));
+  } else {
+    dev.push(cellTxt('积分', (a.credits || 0) + (a.credits_total ? ' / ' + a.credits_total : '')));
+  }
+  dev.push(cellTxt('积分到期', a.expire ? esc(new Date(a.expire * 1000).toLocaleDateString()) +
+    (a.expire_credits ? '（作废 ' + a.expire_credits + ' 分）' : '') : '<span class="det-mute">上游未给</span>'));
+  dev.push(cellTxt('token 到期', a.token_expires_at ? esc(new Date(a.token_expires_at * 1000).toLocaleString()) : '<span class="det-mute">上游未给</span>'));
+  dev.push(cellTxt('设备 ID', a.device_id ? esc(a.device_id) + (a.device_seed ? '（已换 ' + a.device_seed + ' 次）' : '') : '<span class="det-mute">—</span>'));
+  const ck = [];
+  if (a.checkin_cooling) ck.push('签到冷却' + (untilText(a.checkin_claim_until || a.checkin_until) ? ' 剩 ' + untilText(a.checkin_claim_until || a.checkin_until) : ''));
+  if (untilText(a.checkin_pending_until) || untilText(a.pending_checkin)) ck.push('待复核 剩 ' + (untilText(a.checkin_pending_until) || untilText(a.pending_checkin)));
+  if (untilText(a.checkin_status_until)) ck.push('复核冷却 剩 ' + untilText(a.checkin_status_until));
+  if (a.checkin_last_rotate) ck.push('上次换指纹 ' + ago(a.checkin_last_rotate));
+  if (ck.length) dev.push('<div class="det-note">签到：' + esc(ck.join(' · ')) + '</div>');
+
+  return '<div class="det-wrap">' +
+    '<div class="det-sec"><div class="det-h">选号信号</div>' + sig.join('') + '</div>' +
+    '<div class="det-sec"><div class="det-h">流量与健康</div>' + flow.join('') + '</div>' +
+    '<div class="det-sec"><div class="det-h">额度与设备</div>' + dev.join('') + '</div>' +
+    '</div>';
+}
+
+// applyDetail 同步详情行：展开态与内容都按 UID 从 accOpen 恢复，
+// 轮询更新内容但不动展开状态（用户展开着看，不该每 5s 被收起）。
+// det 由 renderAccounts 负责摆位（紧跟主行），这里只管内容与展开标记。
+function applyDetail(det, mainRow, a) {
+  const uid = String(a.uid);
+  det.dataset.det = uid;
+  const open = accOpen.has(uid);
+  det.hidden = !open;
+  const btn = mainRow.querySelector('button[data-a="detail"]');
+  if (btn) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.textContent = open ? '▾' : '▸';
+  }
+  if (!open) return;   // 收起时不渲染正文：18 行详情全渲染是白算 + 白占 DOM
+  const td = det.firstElementChild;
+  if (td) {
+    const html = detailHTML(a);
+    if (td.__html !== html) { td.__html = html; td.innerHTML = html; }
+  }
+}
+
+// 正在编辑的权重输入框所属 uid（没有则返回空串）。
+// 焦点在框里是硬信号；wgtEditing 是它的备份（activeElement 在极少数时序下会漏）。
+function weightEditingUid() {
+  const el = document.activeElement;
+  if (el && el.closest) {
+    const inp = el.closest('input.wgt-inp');
+    const row = inp && inp.closest('tr[data-uid]');
+    if (row) return String(row.dataset.uid);
+  }
+  return wgtEditing ? String(wgtEditing.uid) : '';
+}
+
+// 渲染器动手搬行/摘行之前先「接管」这一行的权重输入框。
+//
+// 真实 Chrome(143) 实测（2026-12-09）：对一个「用户改过值」的聚焦输入框，
+// insertBefore 搬动其所在行、或 remove() 摘掉它，浏览器都会补发 change，而且
+// **派发时 target.isConnected 仍然是 true**（节点还没摘完/已重新插入）。所以
+// 「是否还在文档里」判别不了「用户提交」和「渲染器打断」——2026-12-07 那次
+// 半截权重落库就是这条路径。唯一可靠的信号是：谁发起的这次 DOM 变更。
+function takeOverWeightEdits(node) {
+  if (!node || !node.querySelectorAll) return;
+  for (const inp of node.querySelectorAll('input.wgt-inp')) inp.__wgtTakeover = true;
+}
+
+// 人工权重的编辑态与提交：focusin/focusout 记「谁在编辑」；change 时才落库。
+// 抽成独立函数是为了让 node 侧的最小 DOM 测试能真跑这段（旧版写在 boot() 的匿名
+// 监听器里，测试只能做字符串匹配，于是「守卫写了但无效」根本查不出来）。
+function bindWeightEditing(tb) {
+  if (!tb) return;
+  // keyed 渲染不重建行，这层标记让更新函数在焦点判定有瞬时缝隙时也不覆盖
+  // 用户敲到一半的值。
+  tb.addEventListener('focusin', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // 新一轮编辑：上一轮被渲染器打断时留下的旧标记作废，否则会吞掉这次真提交。
+    inp.__wgtTakeover = false;
+    wgtEditing = { uid: inp.dataset.u };
+  });
+  tb.addEventListener('focusout', ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // change 在 focusout 之前派发（同一轮 blur），这里只清编辑标记；
+    // 提交还是丢弃由 change 处理器里的「接管标记」决定。
+    wgtEditing = null;
+  });
+  // 回车 = 显式提交，与失焦走同一条路径（change 事件）。
+  tb.addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter') return;
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    ev.preventDefault();
+    inp.blur();
+  });
+  // 委托在 tbody 上：行被筛掉再回来时不需要重新绑。
+  tb.addEventListener('change', async ev => {
+    const inp = ev.target.closest('input.wgt-inp');
+    if (!inp) return;
+    // 渲染器接管（行被搬动/摘除）导致的 change：不是用户提交，半截值绝不落库，
+    // 并把框里的值回滚成服务端回读值。判据不能是 isConnected（实测恒为 true）。
+    if (inp.__wgtTakeover) {
+      inp.__wgtTakeover = false;
+      const acc = (accCache || []).find(x => String(x.uid) === String(inp.dataset.u));
+      inp.value = acc && acc.manual_weight ? String(acc.manual_weight) : '';
+      return;
+    }
+    const u = inp.dataset.u;
+    const raw = (inp.value || '').trim();
+    const v = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(v) || v < 0) {
+      toast('权重必须是 >= 0 的数字', 'err');
+      loadOverview(true);   // 回读服务端值，把非法输入抹掉
+      return;
+    }
+    const acc = (accCache || []).find(x => String(x.uid) === String(u));
+    if (acc && Number(acc.manual_weight || 0) === v) return;  // 没变，不打扰
+    inp.disabled = true;
+    try {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/weight',
+        { method: 'POST', body: JSON.stringify({ weight: v }) });
+      const applied = Number(r.manual_weight || 0);
+      toast(applied > 0
+        ? '人工权重已设为 ' + applied + (applied !== v ? '（已按上限夹取）' : '')
+        : '已取消人工权重', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { inp.disabled = false; loadOverview(true); }
+  });
+}
+
+// syncActionButtons 只在按钮清单（动作/文案/提示/禁用态）变化时重建按钮组：
+// 状态没变的轮询不会把用户正聚焦的按钮换掉；真变了就重建并把焦点还给同名动作。
+function syncActionButtons(box, items, uid) {
+  if (!box) return;
+  const sig = items.map(it => it.a + '|' + it.label + '|' + (it.title || '') + '|' + (it.disabled ? '1' : '0')).join('\u0001');
+  if (box.__sig !== sig) {
+    const activeA = box.contains(document.activeElement) ? document.activeElement.dataset.a : '';
+    box.__sig = sig;
+    box.innerHTML = items.map(it => '<button class="xs' + (it.danger ? ' danger' : '') + '" data-a="' + esc(it.a) + '"' +
+      (it.disabled ? ' disabled' : '') + (it.title ? ' title="' + esc(it.title) + '"' : '') + '>' + esc(it.label) + '</button>').join('');
+    if (activeA) {
+      const back = box.querySelector('button[data-a="' + activeA + '"]');
+      if (back) back.focus();
+    }
+  }
+  for (const b of box.querySelectorAll('button[data-a]')) b.dataset.u = uid;
+}
+
+function updateAccountRow(tr, a) {
+  const uid = String(a.uid);
+  tr.dataset.uid = uid;
+  tr.className = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
+  const cell = col => tr.querySelector('td[data-col="' + col + '"]');
+
+  // 状态标签：禁用 / 暂停 / 冷却 / 签到域冷却（与旧实现同一套判据与文案）。
+  const st = [];
+  if (a.disabled) st.push(tag('bad', '已禁用'));
+  else if (a.paused) st.push(tag('warn', '暂停选号', '不上对话流量；签到/保活照常'));
+  else if (a.cooling) st.push(tag('warn', '冷却中', a.reason));
+  else st.push(tag('ok', '可用'));
+  if (a.paused && !a.disabled) st.push(tag('mute', '签到照常'));
+  const claimLeft = untilText(a.checkin_claim_until);
+  const statusLeft = untilText(a.checkin_status_until);
+  const pendingLeft = untilText(a.checkin_pending_until) || untilText(a.pending_checkin);
+  if (!a.disabled && a.checkin_cooling) {
+    st.push(tag('warn', '签到冷却' + (claimLeft ? ' · 剩余 ' + claimLeft : ''),
+      a.checkin_reason || '签到失败，已暂停自动签到'));
+  }
+  if (!a.disabled && pendingLeft) {
+    st.push(tag('warn', '待复核 · 剩余 ' + pendingLeft, '签到已回执，等 status 复核翻转'));
+  }
+  if (!a.disabled && statusLeft) {
+    st.push(tag('mute', '复核冷却 · 剩余 ' + statusLeft, 'status 域冷却，claim 不受影响'));
+  }
+  // 今日签到状态：只读查询过一次才显示（按需拉取，不点就没标记，也没额外上游请求）。
+  const cs = checkinState[uid];
+  if (!a.disabled && cs === true) st.push(tag('mute', '今日已签'));
+  else if (!a.disabled && cs === false) st.push(tag('warn', '今日未签'));
+
+  // 账号列：备注优先；备注占了主名位置时副行仍给真昵称，否则换个叫法就认不出来。
+  // 写入目标是 .who-body（展开按钮是它的前置兄弟，重写单元格会把它摘掉）。
+  const whoBody = tr.querySelector('.who-body');
+  if (whoBody && !whoBody.contains(document.activeElement)) {
+    const whoHtml = '<div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') +
+      esc(a.remark || a.nickname || a.uid) +
+      (a.group ? ' <span class="tag" title="分组：' + esc(a.group) + '（本地面板资料，不参与选号）">' + esc(a.group) + '</span>' : '') +
+      '<button class="xs prof-btn" data-a="profile" data-u="' + esc(uid) + '" title="编辑备注名与分组">资料</button></div>' +
+      '<div class="id">' + esc(a.remark && a.nickname ? a.nickname + ' · ' + a.uid : a.nickname || a.uid) + '</div>';
+    if (whoBody.__html !== whoHtml) { whoBody.__html = whoHtml; whoBody.innerHTML = whoHtml; }
+  }
+
+  setCellHTML(cell('status'), st.join(' '));
+
+  const cred = cell('cred');
+  if (cred) cred.title = credTitle(a);
+  setCellHTML(cred, credCell(a));
+
+  setCellHTML(cell('expire'), expCell(a.expire));
+
+  // 用量列：内容随每次轮询变；签名相同就整列不动（outerHTML 会换节点，必须节流）。
+  const u = a.usage;
+  const uSig = u ? [u.requests, u.errors, u.total_tokens, u.avg_latency_ms, u.avg_tokens_per_second, usageHours].join('|') : '';
+  if (tr.dataset.usageSig !== uSig) {
+    tr.dataset.usageSig = uSig;
+    const uc = cell('usage');
+    if (uc) uc.outerHTML = usageCell(u);
+  }
+
+  // 健康列：在途 / 熔断连败 / 累计成败 + 最近成功。「这个号还在不在干活」看的就是
+  // 这一格，所以最近成功留在主列；更细的窗口用量、退避与设备信息进详情行。
+  const health = cell('health');
+  if (health) {
+    health.title = '当前在途 ' + (a.in_flight || 0) + ' 个请求 · 累计成功 ' + (a.success_count || 0) +
+      ' / 失败 ' + (a.err_total || 0) + '（自记录起） · 熔断连败 ' + (a.err_count || 0);
+  }
+  setCellHTML(health, '<span class="num">在途 ' + (a.in_flight || 0) + '</span>' +
+    ' <span style="color:var(--ink-3)">·</span> ' +
+    '<span class="num" style="color:var(--bad)">连败 ' + (a.err_count || 0) + '</span>' +
+    '<div class="num" style="font-size:11px;color:var(--ink-3);margin-top:1px">' +
+    '成功 ' + (a.success_count || 0) + ' / 失败 ' + (a.err_total || 0) + ' · ' + ago(a.last_success) + '</div>');
+
+  // 操作列：常用动作按清单同步；「移除」常驻尾部；权重输入框常驻，编辑中不覆盖 value。
+  const items = [
+    { a: 'checkin', label: '签到', disabled: a.realm === 'intl', title: a.realm === 'intl' ? '国际版无签到' : '' },
+    { a: 'balance', label: '刷新' },
+    { a: 'refresh', label: '刷 token', title: '只给这个号换一张新 token（不动其它账号）' },
+    { a: 'cred', label: '凭证', title: '看盘上这份凭证（脱敏）' },
+    { a: 'diag', label: '诊断', title: '按需查看退避阶梯、模型冷却、签到三闸（只读）' },
+    { a: 'rotate-device', label: '换指纹', title: '换一套签到/积分用的设备指纹；当前 ' + (a.device_id || '—') +
+        (a.device_seed ? '（已换过 ' + a.device_seed + ' 次）' : '') },
+  ];
+  if (a.cooling) items.push({ a: 'clear-cooldown', label: '解除冷却' });
+  if (a.disabled) items.push({ a: 'enable', label: '启用' });
+  else items.push({ a: 'disable', label: '禁用', danger: true });
+  if (!a.paused) items.push({ a: 'pause', label: '暂停选号', title: '不上对话流量；签到/保活/领权益照常' });
+  else items.push({ a: 'unpause', label: '恢复选号' });
+  syncActionButtons(tr.querySelector('[data-col="act-main"]'), items, uid);
+  const rm = tr.querySelector('button[data-a="remove"]');
+  if (rm) rm.dataset.u = uid;
+
+  // 人工权重：只在管线开启且账号可用时出现。值来自服务端回读（超上限已被夹取）；
+  // 输入中（焦点在框内或 wgtEditing 命中）绝不覆盖，失焦提交后由下一轮回读对齐。
+  const slot = tr.querySelector('.wgt');
+  if (slot) {
+    const inp = slot.querySelector('input.wgt-inp');
+    const editing = !!inp && (document.activeElement === inp || (wgtEditing && String(wgtEditing.uid) === uid));
+    const show = pipelineOn && !a.disabled;
+    if (!editing) {
+      slot.hidden = !show;
+      if (show) {
+        const ema = Number(a.ema || 0);
+        const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
+        inp.dataset.u = uid;
+        inp.title = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
+          + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
+          + ' · 平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—')
+          + ' · 欠服务度 ' + (under != null ? under.toFixed(3) + '（越小越优先）' : '—（未观测）');
+        const want = a.manual_weight ? String(a.manual_weight) : '';
+        if (inp.value !== want) inp.value = want;
+      }
+    }
+  }
+}
+
+// createEmptyRow 空态行：用 DOM API 建而不是整表 innerHTML。
+// 这样「空列表时显式摘掉残留行」就是唯一机制——删掉那两行会真的在屏幕上留下
+// 已不存在/已被筛掉的账号行，测试抓得到（原先靠 innerHTML 顺带清空，那两行是死代码）。
+function createEmptyRow() {
+  const tr = document.createElement('tr');
+  tr.dataset.empty = '';
+  const td = document.createElement('td');
+  td.colSpan = ACC_SPAN;
+  td.innerHTML = '<div class="empty"><div class="big">没有可显示的账号</div>账号池为空时点右上角「添加账号」；也可清掉筛选/搜索条件</div>';
+  tr.appendChild(td);
+  return tr;
+}
 
 function renderAccounts(raw) {
-  // 用户正在编辑人工权重：**本轮不重建 tbody**。重建会把输入框从 DOM 里摘掉——
-  // 浏览器对「被移除的聚焦控件」会补发 change，半截值（想输 30 时的 3）就会被当成
-  // 最终值提交，焦点也一起丢。轮询 5s 一次，所以这不是小概率。
-  // 跳过渲染只影响这一张表；顶部统计/到期卡仍按最新数据更新，下一轮（失焦后）再对齐。
-  if (wgtIsEditing()) return;
-  const list = filterAccounts(raw);
   const tb = $('accBody');
+  if (!tb) return;
+  const list = sortAccounts(filterAccounts(raw || []));
+  // 已删除的账号不能继续留在「展开态」里：accOpen 只增不减会记住不存在的 uid，
+  // 同 uid 再次出现（删号后重建/导入同名号）时会莫名带着上一轮的展开状态。
+  if (accOpen.size) {
+    const live = new Set(list.map(a => String(a.uid)));
+    for (const uid of accOpen) if (!live.has(uid)) accOpen.delete(uid);
+  }
+  // 空态单独一行；有数据时先摘掉，避免表底多一条「账号池是空的」。
+  const emptyRow = tb.querySelector('tr[data-empty]');
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="11"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 Trae 账号</div></td></tr>';
+    // keyed 渲染不会自动清旧行：账号被删光、或筛选/搜索命中 0 个时，
+    // 必须显式摘掉残留的主行与详情行，否则屏幕上留着已不存在/已被筛掉的账号。
+    for (const row of tb.querySelectorAll('tr[data-uid]')) {
+      takeOverWeightEdits(row);   // 摘掉编辑中的行：紧接着补发的 change 不得落库
+      row.remove();
+    }
+    for (const det of tb.querySelectorAll('tr.det[data-det]')) det.remove();
+    if (!emptyRow) tb.appendChild(createEmptyRow());
     return;
   }
-  tb.innerHTML = sortAccounts(list).map(a => {
-    const cls = a.disabled ? 'off' : (a.cooling ? 'cool' : '');
-    const st = [];
-    if (a.disabled) st.push(tag('bad', '已禁用'));
-    else if (a.paused) st.push(tag('warn', '暂停选号', '不上对话流量；签到/保活照常'));
-    else if (a.cooling) st.push(tag('warn', '冷却中', a.reason));
-    else st.push(tag('ok', '可用'));
-    if (a.paused && !a.disabled) st.push(tag('mute', '签到照常'));
-    // 签到域冷却与网关冷却分开显示：签到接口拥塞不影响对话选号，反之亦然。
-    // 双冷却（2026-12-07）后有三个精确到点的字段：overview 有哪个就显示哪个的
-    // 倒计时（剩余 3h12m）；没有字段的旧后端只保留原 tag，不编造时间。
-    const claimLeft = untilText(a.checkin_claim_until);
-    const statusLeft = untilText(a.checkin_status_until);
-    const pendingLeft = untilText(a.checkin_pending_until) || untilText(a.pending_checkin);
-    if (!a.disabled && a.checkin_cooling) {
-      st.push(tag('warn', '签到冷却' + (claimLeft ? ' · 剩余 ' + claimLeft : ''),
-        a.checkin_reason || '签到失败，已暂停自动签到'));
+  if (emptyRow) emptyRow.remove();
+
+  // keyed 更新：按 UID 复用行节点，只更新字段；顺序变化时才移动节点
+  //（原地不动 = 焦点、输入框、按钮都不受轮询影响）。
+  // 详情行跟着主行走：两者必须相邻，所以每次按「主行 + 详情行」成对摆放。
+  const rows = new Map();
+  for (const row of tb.querySelectorAll('tr[data-uid]')) rows.set(row.dataset.uid, row);
+  const dets = new Map();
+  for (const det of tb.querySelectorAll('tr.det[data-det]')) dets.set(det.dataset.det, det);
+  // 有输入框正在编辑时本轮冻结顺序：搬动一个包含聚焦输入框的行会让浏览器补发
+  // blur→change（实测 isConnected 仍为 true），半截值就会被当成用户提交——
+  // 2026-12-07 那次事故同型。内容照常更新，顺序留到失焦后的下一轮再归位，
+  // 顺带也避免排序在用户敲字时把这一行从脚下抽走。新行直接接到表尾。
+  const orderFrozen = !!weightEditingUid();
+  let cursor = tb.firstElementChild;
+  const place = node => {
+    if (node === cursor) { cursor = cursor.nextElementSibling; return; }
+    tb.insertBefore(node, cursor);
+  };
+  for (const a of list) {
+    const uid = String(a.uid);
+    let row = rows.get(uid);
+    if (row) rows.delete(uid);
+    else row = createAccountRow(uid);
+    updateAccountRow(row, a);
+    let det = dets.get(uid);
+    if (det) dets.delete(uid);
+    else det = createDetailRow(uid);
+    applyDetail(det, row, a);
+    if (orderFrozen) {
+      if (!row.parentNode) tb.appendChild(row);
+      if (!det.parentNode) tb.appendChild(det);
+    } else {
+      place(row);
+      place(det);
     }
-    if (!a.disabled && pendingLeft) {
-      st.push(tag('warn', '待复核 · 剩余 ' + pendingLeft, '签到已回执，等 status 复核翻转'));
-    }
-    if (!a.disabled && statusLeft) {
-      st.push(tag('mute', '复核冷却 · 剩余 ' + statusLeft, 'status 域冷却，claim 不受影响'));
-    }
-    // 今日签到状态：只读查询过一次才显示（按需拉取，不点就没标记，也没额外上游请求）。
-    const cs = checkinState[String(a.uid)];
-    if (!a.disabled && cs === true) st.push(tag('mute', '今日已签'));
-    else if (!a.disabled && cs === false) st.push(tag('warn', '今日未签'));
-    // 国际版**没有签到**（EpCheckin* 在国际域全 404）：签到按钮置灰 + 提示。
-    // 「刷新」不再置灰：积分/套餐在国际版走 v1 路径（EpEntUsageIntl），能取到到期时间；
-    // 免费号返回的 0 积分是真实状态，不是接口不可用。
-    const intlOff = a.realm === 'intl' ? ' disabled title="国际版无签到"' : '';
-    const acts = ['<button class="xs" data-a="checkin" data-u="' + esc(a.uid) + '"' + intlOff + '>签到</button>',
-      '<button class="xs" data-a="balance" data-u="' + esc(a.uid) + '">刷新</button>',
-      // 单号刷票：只动这个号，省掉整池保活。
-      '<button class="xs" data-a="refresh" data-u="' + esc(a.uid) +
-        '" title="只给这个号换一张新 token（不动其它账号）">刷 token</button>',
-      // 凭证预览：只回 token 前缀与长度，用来确认「盘上这份是谁、什么时候过期」。
-      '<button class="xs" data-a="cred" data-u="' + esc(a.uid) +
-        '" title="看盘上这份凭证（脱敏）">凭证</button>',
-      // 诊断：三族退避阶梯/模型冷却/签到三闸只在点开时拉一次（纯读 GET）。
-      // 刻意不做常驻列——档位与到期时间只有「要不要手动处理」时才有用。
-      '<button class="xs" data-a="diag" data-u="' + esc(a.uid) +
-        '" title="按需查看退避阶梯、模型冷却、签到三闸（只读）">诊断</button>',
-      // 换指纹 = 手动解 9074（设备维度风控）。设备号直接挂 tooltip：排障时要看得见当前值。
-      '<button class="xs" data-a="rotate-device" data-u="' + esc(a.uid) +
-        '" title="换一套签到/积分用的设备指纹；当前 ' + esc(a.device_id || '—') +
-        (a.device_seed ? '（已换过 ' + a.device_seed + ' 次）' : '') + '">换指纹</button>'];
-    if (a.cooling) acts.push('<button class="xs" data-a="clear-cooldown" data-u="' + esc(a.uid) + '">解除冷却</button>');
-    if (a.disabled) acts.push('<button class="xs" data-a="enable" data-u="' + esc(a.uid) + '">启用</button>');
-    if (!a.disabled) acts.push('<button class="xs danger" data-a="disable" data-u="' + esc(a.uid) + '">禁用</button>');
-    if (!a.paused) acts.push('<button class="xs" data-a="pause" data-u="' + esc(a.uid) + '" title="不上对话流量；签到/保活/领权益照常">暂停选号</button>');
-    if (a.paused) acts.push('<button class="xs" data-a="unpause" data-u="' + esc(a.uid) + '">恢复选号</button>');
-    // 人工权重（方案 C 的 manual 表）：只在管线开启时出现——关闭时写了不生效。
-    // 输入框里是「已生效」的值（服务端回读，超上限已被夹到 100），旁边顺带摊开
-    // 60s 份额窗与欠服务度，方便判断该不该动手。
-    if (pipelineOn && !a.disabled) {
-      // 欠服务度 = (窗口计数+1)/EMA，数学上恒 >0：0 只代表「还没观测到 EMA」，
-      // 不是「最该优先」。EMA<=0 时显示 —，别把无数据说成最优。
-      const ema = Number(a.ema || 0);
-      const under = (a.under_service != null && ema > 0) ? Number(a.under_service) : null;
-      const selTip = '人工权重：>0 的号在人工权重层里独占抽签，按比例分流；0 = 取消。'
-        + ' 60s 份额窗 ' + (a.window_count != null ? a.window_count : 0) + ' 次'
-        + ' · 平滑权重 ' + (ema > 0 ? ema.toFixed(3) : '—')
-        + ' · 欠服务度 ' + (under != null ? under.toFixed(3) + '（越小越优先）' : '—（未观测）');
-      acts.push('<span class="wgt"><input class="wgt-inp" type="number" min="0" step="0.1" value="'
-        + (a.manual_weight ? a.manual_weight : '') + '" data-u="' + esc(a.uid) + '" title="' + esc(selTip) + '"></span>');
-    }
-    acts.push('<button class="xs danger" data-a="remove" data-u="' + esc(a.uid) + '">移除</button>');
-    return '<tr class="' + cls + '"><td class="mark" aria-hidden="true"><i></i></td>' +
-      '<td class="who"><div class="nm">' + (a.realm === 'intl' ? '<span class="tag mute">国际</span> ' : '') + esc(a.remark || a.nickname || a.uid) +
-      (a.group ? ' <span class="tag" title="分组：' + esc(a.group) + '（本地面板资料，不参与选号）">' + esc(a.group) + '</span>' : '') +
-      '<button class="xs prof-btn" data-a="profile" data-u="' + esc(a.uid) + '" title="编辑备注名与分组">资料</button></div>' +
-      // 备注占了主名位置时，副行仍要给出真昵称，否则同一个号换个叫法就认不出来了。
-      '<div class="id">' + esc(a.remark && a.nickname ? a.nickname + ' · ' + a.uid : a.nickname || a.uid) + '</div></td>' +
-      '<td>' + st.join(' ') + '</td>' +
-      '<td class="cred" title="' + esc(credTitle(a)) + '">' + credCell(a) + '</td>' +
-      '<td>' + expCell(a.expire) + '</td>' +
-      '<td>' + expCell(a.token_expires_at) + '</td>' +
-      '<td class="num">' + (a.err_count || 0) + '</td>' +
-      '<td class="num" title="累计成功 / 失败（自记录起）">' + (a.success_count || 0) +
-        ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (a.err_total || 0) + '</span></td>' +
-      '<td class="num">' + (a.in_flight || 0) + '</td>' +
-      usageCell(a.usage) +
-      '<td class="num" style="color:var(--ink-3)">' + ago(a.last_success) + '</td>' +
-      '<td class="c-acts"><div class="acts">' + acts.join('') + '</div></td></tr>';
-  }).join('');
+  }
+  // 被筛掉/已删除的账号：整行（含详情行）移除。先打接管标记再摘——浏览器会
+  // 紧接着对编辑中的输入框补发 change（实测此时 isConnected 仍为 true）。
+  for (const stale of rows.values()) {
+    takeOverWeightEdits(stale);
+    stale.remove();
+    const d = dets.get(stale.dataset.uid);
+    if (d) { takeOverWeightEdits(d); d.remove(); dets.delete(stale.dataset.uid); }
+  }
+  for (const stale of dets.values()) { takeOverWeightEdits(stale); stale.remove(); }
 }
 
 // renderExpiry 积分到期提醒：按「最近到期日」给每号一行，回答「哪天会作废多少、
@@ -1812,6 +2160,24 @@ function bindEventPage() {
 }
 
 /* ── 日志（频道：全部/任务/对话/系统）─────────────────────────────── */
+/* logLevel 按**文本关键字**推断级别（error/warn/其余）。
+   后端日志没有级别字段，这里绝不冒充「后端等级」：UI 上写明「按关键字推断」，
+   并给每行 title 说明命中原因。宁可粗，也不假装精确。 */
+// logLvPass 「警告以上」要含错误行——只匹配 warn 会漏掉更该看的 error。
+function logLvPass(lv) {
+  if (logLv === 'all') return true;
+  if (logLv === 'warn') return lv === 'warn' || lv === 'error';
+  return lv === 'error';
+}
+
+function logLevel(e) {
+  const t = String((e && e.text) || '');
+  if (/error|失败|错误|panic|fatal/i.test(t)) return 'error';
+  if (/warn|冷却|熔断|重试|退避|超时/i.test(t)) return 'warn';
+  return 'info';
+}
+
+/* ── 日志（频道：全部/任务/对话/系统；级别：全部/警告/仅错误）───────────── */
 async function loadLogs() {
   const box = $('logBox');
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
@@ -1839,23 +2205,37 @@ async function loadLogs() {
       renderRequestError(reqRes.err);
     }
     const all = d.entries || [];
-    const entries = all.filter(e => logCh === 'all' || e.ch === logCh);
+    const lvCount = { error: 0, warn: 0 };
+    for (const e of all) {
+      const l = logLevel(e);
+      if (l === 'error') lvCount.error++;
+      else if (l === 'warn') lvCount.warn++;
+    }
+    const entries = all.filter(e => (logCh === 'all' || e.ch === logCh) && logLvPass(logLevel(e)));
     box.innerHTML = entries.length
       ? entries.map(e => {
-        const lvl = /error|失败|错误/.test(e.text) ? ' e' : /warn|冷却|熔断/.test(e.text) ? ' w' : '';
+        const lv = logLevel(e);
+        const lvl = lv === 'error' ? ' e' : lv === 'warn' ? ' w' : '';
         const ts = e.ts ? new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
         const ch = logCh === 'all'
           ? '<i class="lch c-' + esc(e.ch) + '">' + esc({ task: '任务', chat: '对话', sys: '系统' }[e.ch] || e.ch) + '</i>'
           : '';
-        return '<span class="ln' + lvl + '">' + ch + esc(ts + ' ' + e.text) + '</span>';
+        return '<span class="ln' + lvl + '" title="级别按文本关键字推断：' +
+          (lv === 'error' ? 'error/失败/错误/panic' : lv === 'warn' ? 'warn/冷却/熔断/重试/退避/超时' : '未命中错误/警告关键字') +
+          '">' + ch + esc(ts + ' ' + e.text) + '</span>';
       }).join('')
-      : '<span style="color:var(--ink-3)">暂无日志</span>';
+      : '<span style="color:var(--ink-3)">' + (all.length ? '当前筛选下没有日志' : '暂无日志') + '</span>';
     if (logPin && atEnd) box.scrollTop = box.scrollHeight;
     const counts = {};
     for (const e of all) counts[e.ch] = (counts[e.ch] || 0) + 1;
-    $('logNote').textContent = logCh === 'all'
+    // 说明「显示的是筛选后的子集」：只报总行数会让人以为筛选没生效。
+    const scope = logCh === 'all'
       ? '任务 ' + (counts.task || 0) + ' · 对话 ' + (counts.chat || 0) + ' · 系统 ' + (counts.sys || 0)
-      : ({ task: '任务', chat: '对话', sys: '系统' }[logCh] || logCh) + ' ' + entries.length + ' 行';
+      : ({ task: '任务', chat: '对话', sys: '系统' }[logCh] || logCh) + ' ' + all.filter(e => e.ch === logCh).length;
+    const lvText = logLv === 'all'
+      ? '错误 ' + lvCount.error + ' · 警告 ' + lvCount.warn
+      : (logLv === 'error' ? '错误' : '警告以上') + ' ' + entries.length;
+    $('logNote').textContent = '显示 ' + entries.length + ' / ' + all.length + ' 行 · ' + lvText + '（级别按文本推断） / ' + scope;
   } catch (e) { /* 概览已提示 */ }
 }
 
@@ -2238,6 +2618,102 @@ const CFG_MAP = {
 const ARRAY_FIELDS = ['checkin_hours', 'keepalive_hours'];
 const BOOL_FIELDS = ['checkin_enabled', 'keepalive_enabled', 'balance_refresh_enabled', 'session_sticky_enabled',
   'host_discovery'];
+
+// CFG_RESTART 字段 → 重启后端的键名（与 cmd/server 的 RestartFields 一一对应）。
+// 这里只用来「提前告知」：改这些字段一定要重启，保存后就能在表单上看见标记，
+// 不用等保存回执。真正的判定仍以 POST /api/config 返回的 restart_required 为准
+// （它是按 bound/next 逐字段比较出来的，未改动就不会出现）。
+// 键名对齐后端：schedule.balance_refresh 同时覆盖 enabled 与 minutes 两个字段。
+//
+// 2026-12-09 修：原来这里把 session_sticky_ttl 映到 session_sticky.idle_ttl，是错标。
+// 表单里这个输入框写的是 session_sticky.**ttl**（CFG_MAP 见上），后端 main.go 的保存
+// 回调已经 sess.Apply(... TTL: next.SessionTTL) 热应用了它；
+// idle_ttl 是另一套字段（面板根本没有输入框）。错标导致这一项永远显示「需重启」，
+// tooltip 还指向一个用户改不到的字段。
+// 这条映射表与后端 RestartFields 的一致性由 config_effect_badge_test.go 对照
+// config.go 源码逐条核验，别再靠人手对齐。
+const CFG_RESTART = {
+  listen: 'listen', auth_dir: 'auth_dir', state_file: 'state_file',
+  checkin_hours: 'schedule.checkin_hours', keepalive_hours: 'schedule.keepalive_hours',
+  checkin_enabled: 'schedule.checkin_enabled', keepalive_enabled: 'schedule.keepalive_enabled',
+  balance_refresh_enabled: 'schedule.balance_refresh', balance_refresh_minutes: 'schedule.balance_refresh',
+  session_sticky_gc_interval: 'session_sticky.gc_interval',
+  host_discovery: 'upstream.host_discovery', host_discovery_hours: 'upstream.host_discovery_hours',
+};
+// RESTART_LABEL 键名 → 人话，用于保存回执与待重启横幅（只列可能出现的，未知键原样显示）。
+const RESTART_LABEL = {
+  'listen': '监听地址', 'auth_dir': '凭证目录', 'state_file': '状态文件',
+  'schedule.checkin_hours': '签到时点', 'schedule.keepalive_hours': '保活时点',
+  'schedule.checkin_enabled': '启用签到', 'schedule.keepalive_enabled': '启用保活',
+  'schedule.balance_refresh': '周期刷新积分',
+  'session_sticky.gc_interval': '会话粘性 GC 周期',
+  'upstream.host_discovery': '域名自动跟进', 'upstream.host_discovery_hours': '域名跟进周期',
+  'pool.daily_req_cap': '每日请求上限', 'key_quota_file': '密钥配额文件',
+  'logging.request_archive': '请求归档',
+};
+function restartLabel(k) { return RESTART_LABEL[k] || k; }
+// 未重启前一直记着「哪些改动还悬着」：刷新页面也不该忘（存在 localStorage）。
+// 面板是单机运维工具，这个状态没有跨机意义。
+const LS_PENDING_RESTART = 'tw2a_pending_restart';
+function pendingRestart() {
+  try { return JSON.parse(localStorage.getItem(LS_PENDING_RESTART) || '[]') || []; } catch (e) { return []; }
+}
+function setPendingRestart(keys) {
+  const uniq = Array.from(new Set(keys || []));
+  try {
+    if (uniq.length) localStorage.setItem(LS_PENDING_RESTART, JSON.stringify(uniq));
+    else localStorage.removeItem(LS_PENDING_RESTART);
+  } catch (e) { /* 隐私模式写不进去：仅影响记忆，不影响本次显示 */ }
+  return uniq;
+}
+// markConfigEffects 给每个配置项的标签挂生效方式徽标。
+// 三态：pend（本次保存确认要重启）> cold（该字段必须重启）> hot（立即生效）。
+function markConfigEffects(pending) {
+  const f = $('cfgForm');
+  if (!f) return;
+  const pend = new Set(pending || []);
+  for (const [name] of Object.entries(CFG_MAP)) {
+    const el = f.elements[name];
+    if (!el) continue;
+    const host = el.closest('.fld') || el.closest('.switch');
+    const lb = host && host.querySelector('.lb');
+    if (!lb) continue;
+    let badge = lb.querySelector('.eff');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'eff';
+      lb.appendChild(badge);
+    }
+    const key = CFG_RESTART[name];
+    const isPend = key && pend.has(key);
+    badge.classList.toggle('pend', !!isPend);
+    badge.classList.toggle('cold', !isPend && !!key);
+    badge.classList.toggle('hot', !isPend && !key);
+    badge.textContent = isPend ? '待重启' : (key ? '需重启' : '立即生效');
+    badge.title = isPend
+      ? '本次保存已确认该字段要重启才生效（服务端 restart_required 报出 ' + key + '）'
+      : (key ? '该字段只在进程启动时读取（服务端 RestartFields 列在 ' + key + '）'
+        : '保存后立即生效，无需重启进程');
+  }
+}
+// renderPendingRestart 顶部横幅：把「还悬着的重启项」一直摆着，
+// 否则用户关掉页面就忘了自己改过 listen。
+function renderPendingRestart() {
+  const box = $('cfgPending');
+  if (!box) return;
+  const keys = pendingRestart();
+  if (!keys.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = '<b>有 ' + keys.length + ' 项改动要重启进程才生效：</b>' +
+    esc(keys.map(restartLabel).join('、')) +
+    '<div style="margin-top:4px;color:var(--ink-2)">配置已写入文件；重启后这些值才会被读取。' +
+    '若你已经重启过，点右侧按钮清掉这条提醒。</div>';
+  const btn = document.createElement('button');
+  btn.className = 'xs ghost';
+  btn.textContent = '已重启，清掉提醒';
+  btn.onclick = () => { setPendingRestart([]); markConfigEffects([]); renderPendingRestart(); };
+  box.appendChild(btn);
+}
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
   let o = obj;
@@ -2282,6 +2758,10 @@ async function loadConfig() {
       else el.value = v == null ? '' : v;
     }
     markDurationFields();
+    // 生效方式徽标 + 待重启横幅：/api/config 不返回「哪些字段需重启」，
+    // 但字段集合是确定的（CFG_RESTART 对齐后端 RestartFields）；保存回执再校正一次。
+    markConfigEffects(pendingRestart());
+    renderPendingRestart();
     $('cfgNote').textContent = '';
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
@@ -2987,63 +3467,25 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
     } catch (e) { toast(e.message, 'err'); }
     finally { loadOverview(true); }
   };
-  // 人工权重的编辑状态：focusin/focusout 记「谁在编辑」。轮询重建据此跳过整表重绘，
-  // 既保住输入框和焦点，也从源头避免「移除控件 → 补发 change → 半截值落库」。
-  $('accBody').addEventListener('focusin', ev => {
-    const inp = ev.target.closest('input.wgt-inp');
-    if (!inp) return;
-    wgtEditing = { uid: inp.dataset.u };
-  });
-  $('accBody').addEventListener('focusout', ev => {
-    const inp = ev.target.closest('input.wgt-inp');
-    if (!inp) return;
-    // change 在 focusout 之前派发（同一轮 blur），这里只是清标记；真正的提交/忽略
-    // 由 change 处理器里的 isConnected 判据决定。
-    wgtEditing = null;
-  });
-  // 回车 = 显式提交，与失焦走同一条路径（change 事件）。
-  $('accBody').addEventListener('keydown', ev => {
-    if (ev.key !== 'Enter') return;
-    const inp = ev.target.closest('input.wgt-inp');
-    if (!inp) return;
-    ev.preventDefault();
-    inp.blur();
-  });
-  // 人工权重的「失焦保存」：委托在 tbody 上（行是每轮 overview 重建的，绑到行上会丢）。
-  // 只有值真的变了才发请求，避免每点一次表格就刷一轮 POST。
-  $('accBody').addEventListener('change', async ev => {
-    const inp = ev.target.closest('input.wgt-inp');
-    if (!inp) return;
-    // 轮询/重建把输入框摘掉时，浏览器可能对已移除的控件补发 change——那不是用户
-    // 失焦，绝不能拿半截值落库。只接受仍在 DOM 里的输入框的 change（= 用户自己
-    // blur/Enter 造成的）。
-    if (!inp.isConnected) return;
-    const u = inp.dataset.u;
-    const raw = (inp.value || '').trim();
-    const v = raw === '' ? 0 : Number(raw);
-    if (!Number.isFinite(v) || v < 0) {
-      toast('权重必须是 >= 0 的数字', 'err');
-      loadOverview(true);   // 回读服务端值，把非法输入抹掉
-      return;
-    }
-    const acc = (accCache || []).find(x => String(x.uid) === String(u));
-    if (acc && Number(acc.manual_weight || 0) === v) return;  // 没变，不打扰
-    inp.disabled = true;
-    try {
-      const r = await api('accounts/' + encodeURIComponent(u) + '/weight',
-        { method: 'POST', body: JSON.stringify({ weight: v }) });
-      const applied = Number(r.manual_weight || 0);
-      toast(applied > 0
-        ? '人工权重已设为 ' + applied + (applied !== v ? '（已按上限夹取）' : '')
-        : '已取消人工权重', 'ok');
-    } catch (e) { toast(e.message, 'err'); }
-    finally { inp.disabled = false; loadOverview(true); }
-  });
+  // 人工权重的编辑态与提交：整块抽成 bindWeightEditing()，node 侧用最小 DOM 真跑
+  // （旧版把判据写在匿名监听器里，测试只能做字符串匹配 → 「守卫写了但无效」查不出来）。
+  bindWeightEditing($('accBody'));
 
   $('accBody').addEventListener('click', async ev => {
     const b = ev.target.closest('button[data-a]');
     if (!b) return;
     const u = b.dataset.u, a = b.dataset.a;
+    // 展开/收起详情：纯前端状态（accOpen），不发请求，也不走下面那条通用 POST。
+    if (a === 'detail') {
+      const row = b.closest('tr[data-uid]');
+      if (!row) return;
+      const uid = row.dataset.uid;
+      if (accOpen.has(uid)) accOpen.delete(uid); else accOpen.add(uid);
+      const acc = (accCache || []).find(x => String(x.uid) === uid);
+      const det = row.nextElementSibling;
+      if (acc && det && det.classList.contains('det')) applyDetail(det, row, acc);
+      return;
+    }
     if (a === 'remove' && !confirm('移除账号将删除池状态与 auths/ 下的凭证文件，且不可恢复。确认移除？')) return;
     if (a === 'disable' && !confirm('禁用后该账号不再参与选号，且不再签到/保活（全下线）。确认禁用？')) return;
     if (a === 'pause' && !confirm('暂停选号后该账号不上对话流量，但签到/保活/领权益照常。确认暂停？')) return;
@@ -3176,6 +3618,13 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
     document.querySelectorAll('#logChips .chip').forEach(c => c.classList.toggle('on', c === b));
     loadLogs();
   });
+  $('logLvChips').addEventListener('click', ev => {
+    const b = ev.target.closest('button[data-lv]');
+    if (!b) return;
+    logLv = b.dataset.lv;
+    document.querySelectorAll('#logLvChips .chip').forEach(c => c.classList.toggle('on', c === b));
+    loadLogs();
+  });
   $('btnLogPin').onclick = () => {
     logPin = !logPin;
     $('btnLogPin').textContent = '自动滚动：' + (logPin ? '开' : '关');
@@ -3199,8 +3648,15 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
       // 密钥改了：本页立刻换上新的，否则下一次轮询就 401 把钥匙门弹出来。
       const nk = cfgLoaded.api_key || '';
       if (nk !== storedKey()) saveKey(nk);
-      const f = d.restart_required || [];
-      $('cfgNote').textContent = f.length ? ('已保存。重启后生效：' + f.join('、')) : '已保存，全部字段已热生效。';
+      // 服务端 restart_required 是唯一权威：它按 bound/next 逐字段比较，
+      // 没改动过的字段不会出现。把它记成「待重启」，横幅和徽标都以它为准。
+      const f = setPendingRestart(d.restart_required || []);
+      markConfigEffects(f);
+      renderPendingRestart();
+      const names = f.map(restartLabel);
+      $('cfgNote').textContent = names.length
+        ? ('已保存。重启后生效：' + names.join('、'))
+        : '已保存，全部字段已热生效。';
       toast('配置已保存', 'ok');
     } catch (e) { toast('保存失败：' + e.message, 'err'); }
     finally { btn.disabled = false; }

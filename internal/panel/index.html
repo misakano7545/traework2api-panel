@@ -364,6 +364,28 @@ button.mini[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accen
 .rate-limit span { color: var(--ink-2); }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
 .acts button { padding: 3.5px 8px; font-size: 12.5px; white-space: nowrap; flex: none; }
+/* 常用动作组：按钮在内部排一行，外层的「权重槽 / 移除」保持固定位置。
+   行按 UID 复用后，按钮组重建不会碰到常驻的权重输入框。 */
+.acts .grp { display: inline-flex; gap: 5px; align-items: center; }
+.wgt[hidden] { display: none; }
+
+/* 账号行展开按钮（详情行的开关）。放在账号列最前，跟名字同一视觉块。 */
+.acc .disc { padding: 0 5px; margin-right: 5px; font-size: 11px; line-height: 1.5;
+  background: transparent; border: 1px solid var(--line); color: var(--ink-2); vertical-align: 1px; }
+.acc .disc:hover { color: var(--ink); border-color: var(--ink-3); }
+.acc .who { white-space: nowrap; }
+.acc .who .who-body { display: inline-block; vertical-align: top; max-width: 100%; }
+
+/* 详情行：贴着主行，浅底把「这段属于上一行」画出来；内部三段并排。 */
+.acc tr.det > td { background: var(--surface-2); padding: 12px 14px 14px; border-bottom: 1px solid var(--line); }
+.acc tr.det .det-wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 26px; }
+.acc tr.det .det-h { font-size: 11.5px; font-weight: 650; letter-spacing: .04em; color: var(--ink-2);
+  text-transform: none; padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--line-soft); }
+.acc tr.det .det-kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; line-height: 1.75; }
+.acc tr.det .det-kv > span { color: var(--ink-2); white-space: nowrap; }
+.acc tr.det .det-kv > b { font-family: var(--mono); font-weight: 550; text-align: right; }
+.acc tr.det .det-note { font-size: 12px; color: var(--ink-2); line-height: 1.7; margin-top: 4px; }
+.acc tr.det .det-mute { color: var(--ink-3); font-family: var(--sans); font-weight: 400; }
 /* 人工权重（方案 C）：行内小输入框 + 设权重按钮，只占一行不换行 */
 .wgt { display: inline-flex; gap: 4px; align-items: center; }
 .wgt-inp { width: 58px; padding: 3px 5px; font-size: 12.5px; border-radius: 6px;
@@ -452,7 +474,20 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   position: sticky; bottom: 0;
 }
 .savebar .grow { flex: 1; }
-.restart-note { color: var(--warn); font-size: 12.5px; }
+
+/* 配置项生效方式徽标：由 CFG_RESTART 表在加载时挂到 .lb 后面。
+   cold=需重启（琥珀），pend=本次保存回执里确认待重启（红），hot=立即生效（绿）。 */
+.fld .eff { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 5px;
+  font-size: 10.5px; line-height: 1.6; font-weight: 500; vertical-align: 1px;
+  border: 1px solid var(--line); color: var(--ink-3); background: var(--surface-2); }
+.fld .eff.cold { color: #b47818; border-color: #e3c48c; background: #fdf6e8; }
+.fld .eff.pend { color: var(--bad); border-color: #e5a3a3; background: #fdeeee; }
+.fld .eff.hot { color: #1f7a52; border-color: #a9d8c2; background: #eef9f3; }
+.cfg-pending { margin: 0 0 14px; padding: 10px 13px; border-radius: 9px;
+  border: 1px solid #e5a3a3; background: #fdeeee; color: #8c2f2f;
+  font-size: 12.5px; line-height: 1.65; }
+.cfg-pending b { font-weight: 600; }
+.cfg-pending button { margin-left: 8px; }.restart-note { color: var(--warn); font-size: 12.5px; }
 
 /* ── 弹层 ─────────────────────────────────────────────────────────── */
 .veil { position: fixed; inset: 0; background: rgba(6,8,13,.62); backdrop-filter: blur(2px); display: none; z-index: 60; }
@@ -842,25 +877,6 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <div class="mini-detail" id="pressureDetail" hidden></div>
       <!-- 出口目录详情：正常时隐藏；alertBar 的出口 chip 点击后展开并滚动到这里。 -->
       <div class="mini-detail" id="egressDetail" hidden></div>
-      <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
-           打开页面零上游请求。上游按失效时刻先后扣减（FEFO），所以「最近到期」
-           那一行最该先看：它的余额会在那天作废。 -->
-      <div class="box">
-        <header>
-          <h3>积分到期提醒 <span class="hint">按最早到期日聚合 · 「该日到期」= 那天真正作废的积分（不含更晚到期的包）· 日均需耗 = 该日到期 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO）</span></h3>
-          <span class="grow"></span>
-          <span class="note" id="expNote"></span>
-        </header>
-        <div class="tbl-wrap">
-        <table class="acc">
-          <thead><tr>
-            <th>账号</th><th>最近到期</th><th class="num">距到期</th>
-            <th class="num">该日到期</th><th class="num">日均需耗</th>
-          </tr></thead>
-          <tbody id="expBody"></tbody>
-        </table>
-        </div>
-      </div>
 
 
       <div class="box">
@@ -892,9 +908,28 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <table class="acc">
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
-            <th>账号</th><th>状态</th><th>额度</th><th>到期</th><th>Token</th><th>错误</th><th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
+            <th>账号</th><th>状态</th><th>额度</th><th>到期</th><th>用量</th><th>健康</th><th class="c-acts"></th>
           </tr></thead>
           <tbody id="accBody"></tbody>
+        </table>
+        </div>
+      </div>
+      <!-- 积分到期提醒：数据全来自 /overview 的账号额度快照（credits + expire），
+           打开页面零上游请求。上游按失效时刻先后扣减（FEFO），所以「最近到期」
+           那一行最该先看：它的余额会在那天作废。 -->
+      <div class="box">
+        <header>
+          <h3>积分到期提醒 <span class="hint">按最早到期日聚合 · 「该日到期」= 那天真正作废的积分（不含更晚到期的包）· 日均需耗 = 该日到期 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO）</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="expNote"></span>
+        </header>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr>
+            <th>账号</th><th>最近到期</th><th class="num">距到期</th>
+            <th class="num">该日到期</th><th class="num">日均需耗</th>
+          </tr></thead>
+          <tbody id="expBody"></tbody>
         </table>
         </div>
       </div>
@@ -944,20 +979,18 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
+      <div class="cfg-pending" id="cfgPending" hidden></div>
       <form id="cfgForm">
         <div class="box">
           <header><h3>服务</h3><span class="grow"></span><span class="note" id="cfgPath"></span></header>
           <div class="pad">
             <div class="grid3">
               <label class="fld"><span class="lb">监听地址</span>
-                <input name="listen" placeholder=":7864">
-                <span class="hint">改动需重启进程</span></label>
+                <input name="listen" placeholder=":7864"></label>
               <label class="fld"><span class="lb">凭证目录</span>
-                <input name="auth_dir" placeholder="./auths">
-                <span class="hint">改动需重启进程</span></label>
+                <input name="auth_dir" placeholder="./auths"></label>
               <label class="fld"><span class="lb">状态文件</span>
-                <input name="state_file" placeholder="./data/state.json">
-                <span class="hint">改动需重启进程</span></label>
+                <input name="state_file" placeholder="./data/state.json"></label>
             </div>
             <label class="fld"><span class="lb">API 密钥（config.json 的 api_key）</span>
               <input name="api_key" placeholder="留空 = 不鉴权（仅本机可访问）" autocomplete="off">
@@ -1058,8 +1091,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">绑定有效期</span>
                 <input name="session_sticky_ttl" placeholder="30m"></label>
               <label class="fld"><span class="lb">GC 周期</span>
-                <input name="session_sticky_gc_interval" placeholder="5m">
-                <span class="hint">改动需重启进程</span></label>
+                <input name="session_sticky_gc_interval" placeholder="5m"></label>
             </div>
           </div>
         </div>
@@ -1108,10 +1140,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <div class="grid3">
               <label class="fld"><span class="lb">域名自动跟进</span>
                 <select name="host_discovery"><option value="true">开（按 TNC 下发跟进基址）</option><option value="false">关（只用下面钉死的/内置基址）</option></select>
-                <span class="hint">改了需重启；关掉后上游换域名要手改基址</span></label>
+                <span class="hint">关掉后上游换域名要手改基址</span></label>
               <label class="fld"><span class="lb">跟进周期（小时）</span>
-                <input name="host_discovery_hours" type="number" min="1" placeholder="6">
-                <span class="hint">改了需重启</span></label>
+                <input name="host_discovery_hours" type="number" min="1" placeholder="6"></label>
               <label class="fld"><span class="lb">Max 出站给哪个面</span>
                 <input name="max_function" placeholder="chat_v3">
                 <span class="hint">开 Max 上下文时出站 function；留空按 chat_v3</span></label>
@@ -1366,6 +1397,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button class="xs chip" data-ch="task">任务</button>
             <button class="xs chip" data-ch="chat">对话</button>
             <button class="xs chip" data-ch="sys">系统</button>
+          </span>
+          <span class="chips" id="logLvChips">
+            <button class="xs chip on" data-lv="all">全部级别</button>
+            <button class="xs chip" data-lv="warn">警告以上</button>
+            <button class="xs chip" data-lv="error">仅错误</button>
           </span>
           <span class="note" id="logNote">最近 500 行</span>
           <button class="xs" id="btnLogPin">自动滚动：开</button>
