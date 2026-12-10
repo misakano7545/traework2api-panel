@@ -2217,6 +2217,14 @@ const CFG_MAP = {
   // 选号
   max_in_flight: ['pool', 'max_in_flight'], idle_weight_per_hour: ['pool', 'idle_weight_per_hour'],
   idle_weight_max: ['pool', 'idle_weight_max'], expiring_soon: ['pool', 'expiring_soon'],
+  // 限流与排队
+  egress_rpm: ['pool', 'egress_rpm'], egress_burst: ['pool', 'egress_burst'],
+  global_max_in_flight: ['pool', 'global_max_in_flight'],
+  max_active_accounts: ['pool', 'max_active_accounts'], account_rpm: ['pool', 'account_rpm'],
+  model_max_in_flight: ['pool', 'model_max_in_flight'],
+  queue_cap: ['pool', 'queue_cap'], queue_wait: ['pool', 'queue_wait'],
+  queue_per_model: ['pool', 'queue_per_model'], queue_lane_cap: ['pool', 'queue_lane_cap'],
+  daily_req_cap: ['pool', 'daily_req_cap'],
   // 日志
   request_client_info: ['logging', 'request_client_info'],
   // 会话粘性 / 提示词 / 上游
@@ -2237,7 +2245,7 @@ const CFG_MAP = {
 // "true"/"false" 提交成 JSON 布尔——直接把字符串塞进 json 会让后端 Unmarshal 失败。
 const ARRAY_FIELDS = ['checkin_hours', 'keepalive_hours'];
 const BOOL_FIELDS = ['checkin_enabled', 'keepalive_enabled', 'balance_refresh_enabled', 'session_sticky_enabled',
-  'host_discovery'];
+  'host_discovery', 'queue_per_model'];
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
   let o = obj;
@@ -2253,7 +2261,7 @@ function put(obj, path, val) {
 const DURATION_RE = /^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/;
 const DURATION_FIELDS = ['plan_credit', 'soft_rate', 'soft_rate_max', 'breaker_cooldown',
   'breaker_cooldown_max', 'degrade_cooldown', 'degrade_cooldown_max',
-  'session_sticky_ttl', 'session_sticky_gc_interval', 'expiring_soon'];
+  'session_sticky_ttl', 'session_sticky_gc_interval', 'expiring_soon', 'queue_wait'];
 const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
 function markDurationFields() {
   for (const name of DURATION_FIELDS) {

@@ -1049,6 +1049,54 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
 
         <div class="box">
+          <header><h3>限流与排队</h3></header>
+          <div class="pad">
+            <div class="grid3">
+              <label class="fld"><span class="lb">出口总速率（次 / 分钟）</span>
+                <input name="egress_rpm" type="number" min="0" placeholder="100">
+                <span class="hint">整条出口一分钟最多发几次，所有账号合计。0 = 不限</span></label>
+              <label class="fld"><span class="lb">出口突发额度</span>
+                <input name="egress_burst" type="number" min="0" placeholder="1">
+                <span class="hint">允许瞬时攒几次一起发。1 = 严格匀速</span></label>
+              <label class="fld"><span class="lb">全池在途上限</span>
+                <input name="global_max_in_flight" type="number" min="0" placeholder="36">
+                <span class="hint">所有账号同时在途的请求总数。0 = 不限</span></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">同时使用的账号数</span>
+                <input name="max_active_accounts" type="number" min="0" placeholder="0">
+                <span class="hint">同一时刻最多几个账号有未结束请求，超出的排队。0 = 不限</span></label>
+              <label class="fld"><span class="lb">单账号速率（次 / 分钟）</span>
+                <input name="account_rpm" type="number" min="0" placeholder="0">
+                <span class="hint">滚动 60 秒内单个账号最多接几次，超出的排队。0 = 不限</span></label>
+              <label class="fld"><span class="lb">单模型在途上限</span>
+                <input name="model_max_in_flight" type="number" min="0" placeholder="0">
+                <span class="hint">同一模型全池在途上限。0 = 不限</span></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">排队长度上限</span>
+                <input name="queue_cap" type="number" min="0" placeholder="64">
+                <span class="hint">满了直接 429。0 = 不排队，立即回容量满</span></label>
+              <label class="fld"><span class="lb">排队最长等待</span>
+                <input name="queue_wait" placeholder="20s">
+                <span class="hint">Go 时长格式：20s / 2m。超时回 429</span></label>
+              <label class="fld"><span class="lb">按模型分车道排队</span>
+                <select name="queue_per_model"><option value="true">开</option><option value="false">关</option></select>
+                <span class="hint">开 = 各模型独立排队，一个模型堵住不影响别的</span></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">单车道排队上限</span>
+                <input name="queue_lane_cap" type="number" min="0" placeholder="0">
+                <span class="hint">开启分车道后每条车道的队长上限。0 = 不限</span></label>
+              <label class="fld"><span class="lb">单账号每日请求上限</span>
+                <input name="daily_req_cap" type="number" min="0" placeholder="0">
+                <span class="hint">0 = 不限</span></label>
+            </div>
+            <p class="hint" style="margin:10px 2px 0">三层是串联关系，任一满就拦：出口总速率 → 同时使用的账号数 → 单账号速率。被拦下的请求会排队而不是直接失败（排队长度上限为 0 时除外）。</p>
+          </div>
+        </div>
+
+        <div class="box">
           <header><h3>会话粘性</h3></header>
           <div class="pad">
             <div class="grid3">
