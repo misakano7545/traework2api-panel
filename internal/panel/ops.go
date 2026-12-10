@@ -139,6 +139,8 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 		cb = callbackCreds{
 			Access: a.JWT(), Refresh: a.RefreshTokenValue(), Expires: a.ExpiresAtValue(),
 			UID: a.UID, Nickname: a.Nickname, Ent: a.EnterpriseID, Host: a.ApiHost,
+			MachineID: a.MachineID, DeviceID: a.DeviceID,
+			DevicePrivateKey: a.DevicePrivateKeyPEMValue(), DeviceCredSource: a.DeviceCredSource,
 		}
 	} else if cb, err = parseCallback(trim); err != nil {
 		writeErr(w, http.StatusBadRequest, "回调链接解析失败："+err.Error())
@@ -154,11 +156,23 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 一次性登录会话：completeLogin 从会话里取 machine/device（新导入的号用全新设备号）。
-	machine, e1 := randHex(16)
-	device, e2 := randHex(16)
+	// 完整凭证 JSON 里带了官方客户端的 machine/device 时必须原样保留；
+	// 只有回调链接或纯 refreshToken 导入才回落到本机客户端身份/随机身份。
+	machine, device, privateKey, credSource := cb.MachineID, cb.DeviceID, cb.DevicePrivateKey, cb.DeviceCredSource
+	if machine == "" || device == "" {
+		realm := auth.RealmCN
+		if _, apiHost := intlHost(cb.Host); apiHost != "" {
+			realm = auth.RealmIntl
+		}
+		var idErr error
+		machine, device, privateKey, credSource, idErr = loginIdentity(realm)
+		if idErr != nil {
+			writeErr(w, http.StatusInternalServerError, "random failed")
+			return
+		}
+	}
 	id, e3 := randHex(16)
-	if e1 != nil || e2 != nil || e3 != nil {
+	if e3 != nil {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
 	}
@@ -166,7 +180,10 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 	if p.logins == nil {
 		p.logins = map[string]loginSession{}
 	}
-	p.logins[id] = loginSession{Machine: machine, Device: device, At: time.Now()}
+	p.logins[id] = loginSession{
+		Machine: machine, Device: device,
+		DevicePrivateKey: privateKey, DeviceCredSource: credSource, At: time.Now(),
+	}
 	p.loginMu.Unlock()
 
 	uid, nick, code, err := p.completeLogin(id, cb)
