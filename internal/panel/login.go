@@ -53,19 +53,25 @@ const traeCallback = "http://127.0.0.1:18080/authorize"
 var errLoginSession = errors.New("登录链接已失效，请回面板重新点「登录账号」")
 
 type loginSession struct {
-	Machine string
-	Device  string
-	At      time.Time
+	Machine          string
+	Device           string
+	DevicePrivateKey string
+	DeviceCredSource string
+	At               time.Time
 }
 
 type callbackCreds struct {
-	Refresh  string
-	Access   string
-	UID      string
-	Nickname string
-	Ent      string
-	Expires  int64
-	Host     string // 回调里的 host 参数：OAuth host，国际版靠它认（api-sg-central.trae.ai）
+	Refresh          string
+	Access           string
+	UID              string
+	Nickname         string
+	Ent              string
+	Expires          int64
+	Host             string // 回调里的 host 参数：OAuth host，国际版靠它认（api-sg-central.trae.ai）
+	MachineID        string
+	DeviceID         string
+	DevicePrivateKey string
+	DeviceCredSource string
 }
 
 // intlHost 回调里的 host 参数是不是国际 OAuth host；是就返回 (domain, apiHost)，
@@ -85,6 +91,35 @@ func randHex(n int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// randDecimal 生成官方客户端同形态的纯数字设备号。
+func randDecimal(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	for i := range b {
+		digit := b[i] % 10
+		if i == 0 {
+			b[i] = '1' + digit%9
+		} else {
+			b[i] = '0' + digit
+		}
+	}
+	return string(b), nil
+}
+
+// loginIdentity 生成与官方 Trae CN 客户端同形态、但不依赖本机客户端的设备身份。
+// 官方形态：machineId = 32 字节十六进制；deviceId = 16 位纯数字。
+func loginIdentity(_ string) (machine, device, privateKey, source string, err error) {
+	if machine, err = randHex(32); err != nil {
+		return "", "", "", "", err
+	}
+	if device, err = randDecimal(16); err != nil {
+		return "", "", "", "", err
+	}
+	return machine, device, "", "", nil
 }
 
 // loginURL 按地区生成登录链接：国际版同参数换域（www.trae.ai）+ 国际版客户端版本号。
@@ -121,21 +156,6 @@ func loginURL(machine, device, realm string) (string, error) {
 }
 
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
-	machine, err := randHex(16)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "random failed")
-		return
-	}
-	device, err := randHex(16)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "random failed")
-		return
-	}
-	id, err := randHex(16)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "random failed")
-		return
-	}
 	// 面板可以带 {"realm":"intl"} 要一条国际版链接（缺省国内版）。
 	realm := auth.RealmCN
 	if raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<12)); len(raw) > 0 {
@@ -145,6 +165,16 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(raw, &reqBody) == nil && reqBody.Realm == auth.RealmIntl {
 			realm = auth.RealmIntl
 		}
+	}
+	machine, device, privateKey, credSource, err := loginIdentity(realm)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "random failed")
+		return
+	}
+	id, err := randHex(16)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "random failed")
+		return
 	}
 	link, err := loginURL(machine, device, realm)
 	if err != nil {
@@ -161,7 +191,10 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, k)
 		}
 	}
-	p.logins[id] = loginSession{Machine: machine, Device: device, At: now}
+	p.logins[id] = loginSession{
+		Machine: machine, Device: device,
+		DevicePrivateKey: privateKey, DeviceCredSource: credSource, At: now,
+	}
 	p.loginMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "url": link})
 }
@@ -216,11 +249,13 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	// RefreshToken（ExchangeToken）就是拿它当 base 的。国内回调留空，让客户端回落到
 	// 自己的 OAuthHost（测试注入的假上游也是靠这个回落接上的）。
 	a := &auth.Auth{
-		RefreshToken: cb.Refresh,
-		AccessToken:  cb.Access,
-		ExpiresAt:    cb.Expires,
-		MachineID:    sess.Machine,
-		DeviceID:     sess.Device,
+		RefreshToken:        cb.Refresh,
+		AccessToken:         cb.Access,
+		ExpiresAt:           cb.Expires,
+		MachineID:           sess.Machine,
+		DeviceID:            sess.Device,
+		DevicePrivateKeyPEM: sess.DevicePrivateKey,
+		DeviceCredSource:    sess.DeviceCredSource,
 	}
 	if domain, apiHost := intlHost(cb.Host); domain != "" {
 		a.Domain, a.ApiHost = domain, apiHost
@@ -311,10 +346,13 @@ func (p *Panel) loginRefresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "refresh_token 为空或过长")
 		return
 	}
-	machine, err1 := randHex(16)
-	device, err2 := randHex(16)
-	id, err3 := randHex(16)
-	if err1 != nil || err2 != nil || err3 != nil {
+	machine, device, privateKey, credSource, err := loginIdentity(req.Realm)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "random failed")
+		return
+	}
+	id, err := randHex(16)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
 	}
@@ -322,7 +360,10 @@ func (p *Panel) loginRefresh(w http.ResponseWriter, r *http.Request) {
 	if p.logins == nil {
 		p.logins = map[string]loginSession{}
 	}
-	p.logins[id] = loginSession{Machine: machine, Device: device, At: time.Now()}
+	p.logins[id] = loginSession{
+		Machine: machine, Device: device,
+		DevicePrivateKey: privateKey, DeviceCredSource: credSource, At: time.Now(),
+	}
 	p.loginMu.Unlock()
 	cb := callbackCreds{Refresh: rt}
 	if req.Realm == auth.RealmIntl {
