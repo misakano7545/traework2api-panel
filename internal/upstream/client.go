@@ -20,6 +20,7 @@ import (
 
 	"traework2api/internal/auth"
 	"traework2api/internal/deviceproof"
+	"traework2api/internal/egresslimit"
 )
 
 // ErrKind 错误分类，pool 据此决定冷却时长（SPEC §4.3）。
@@ -48,6 +49,14 @@ var ErrNoIntlUG = errors.New("国际版没有签到/积分接口")
 // 与 status 的 checked_in 同义，调用方当「已签」处理——当成失败会让面板显示
 // 「签到失败：今日已签到」这种自相矛盾的结果（照 wild-work 的 DailyCheckin）。
 var ErrCheckinAlready = errors.New("今日已签到")
+
+// ErrEgressLimited 被本机聚合出站速率闸挡住（等令牌超时）。
+//
+// ★ 必须单列：这不是账号问题、也不是上游故障。按 ErrSoftRate 处理会罚号，
+// 把「我们自己限速」错记成「上游限流」，连累健康账号进冷却；按 ErrServer
+// 处理会触发换号重试，而换号后仍然要等同一个出口令牌，只会把等待叠得更长。
+// 正确处置是直接给客户端 429（带 Retry-After），不动账号状态。
+var ErrEgressLimited = errors.New("本机出口速率闸：等待令牌超时")
 
 // checkinAlreadyCode 签到 claim 的「今日已签到」业务码。
 // ⚠️ 它**不能**当作「本账号已签」：上游的信息是**设备维度**的——同一台设备可能已经替
@@ -284,6 +293,35 @@ type Client struct {
 	// chat 期间曾被堵到 30s+ 超时，4 个号全失败）。
 	// 公开字段：测试要往这塞自定义 Transport（同 HTTP/StreamHTTP 的惯例）。
 	BalanceCli *http.Client
+
+	// EgressLimiter 聚合出站速率闸（按出口分桶）。nil = 不限，行为与旧版一致。
+	//
+	// 这一层测的是「每分钟真正发出去多少条」，与上面的并发闸是三回事：
+	// 并发高不代表速率高（上游慢），并发低也不代表速率低（上游快）。
+	// 挂点在 ChatStream 真正 Do 之前，**每次尝试各取一次令牌**——重试也是
+	// 一次真实的上游请求，不能共享入站请求那一个令牌。
+	//
+	// 为什么放在 Client 而不是 pool：pool 只管选号（AcquireLease），不知道
+	// 这一条请求最终走哪条出口、发几次；只有真正发 HTTP 的地方才数得准。
+	EgressLimiter *egresslimit.Limiter
+}
+
+// SetEgressRate 热改聚合出站速率。rpm <= 0 = 关闭（默认）。
+// 只影响后续取令牌，不撤销已在途的请求。
+func (c *Client) SetEgressRate(rpm, burst int) {
+	if c == nil || c.EgressLimiter == nil {
+		return
+	}
+	c.EgressLimiter.SetRate(rpm, burst)
+}
+
+// EgressRetryAfterSeconds 供 handler 生成 429 的 Retry-After。
+// 按当前 rpm 算真实令牌间隔，不写死 1 秒（复审 P2）。
+func (c *Client) EgressRetryAfterSeconds() int {
+	if c == nil || c.EgressLimiter == nil {
+		return 1
+	}
+	return c.EgressLimiter.RetryAfterSeconds()
 }
 
 // New 生产默认值。配置连接池减少 TLS 握手。
@@ -303,10 +341,17 @@ func New() *Client {
 	// 只包一次：HTTP / StreamHTTP 必须共用同一个 Transport（连接池复用），
 	// 各自 new 一个就是两个池，SSE 长流会把短请求饿死。
 	wire := newWireTransport(tr)
+	// 聚合出站速率闸：默认关闭（rpm=0），由 applyUpstream 按配置打开。
+	// 对象在这里一次性建好、终身不换——热改只调 SetRate，指针不变，
+	// 因此 Transport 里持有它不需要任何同步，也不存在「改到一半」的状态。
+	lim := egresslimit.New(0, 1)
+	egressWire := &egresslimit.Transport{Base: wire, Limiter: lim}
+	egressBalance := &egresslimit.Transport{Base: newWireTransport(balanceTr), Limiter: lim}
 	return &Client{
-		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: wire},
-		StreamHTTP:    &http.Client{Transport: wire}, // 无总超时
-		BalanceCli:    &http.Client{Timeout: 15 * time.Second, Transport: newWireTransport(balanceTr)},
+		EgressLimiter: lim,
+		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: egressWire},
+		StreamHTTP:    &http.Client{Transport: egressWire}, // 无总超时
+		BalanceCli:    &http.Client{Timeout: 15 * time.Second, Transport: egressBalance},
 		AgentHost:     AgentHost,
 		AgentHostIntl: AgentHostIntl,
 		UgHost:        UgHost,
@@ -372,6 +417,13 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	resp, err := c.HTTP.Do(req)
 	c.timeoutMu.RUnlock()
 	if err != nil {
+		// 出口闸的 ErrLimited 必须在**唯一的短请求出口**这里统一翻译成哨兵。
+		// 只在 ChatStream 翻译是不够的：refresh/模型目录/签到/积分全走 doJSON，
+		// 它们的调用方（handler 的 token 刷新分支、调度器）分不出「自己限速」
+		// 与「账号坏了」，会把健康号记进 NoteError（三轮复审指出的正是这条）。
+		if errors.Is(err, egresslimit.ErrLimited) {
+			return nil, ErrEgressLimited
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -466,8 +518,21 @@ func (c *Client) refreshLocked(a *auth.Auth) error {
 		if v3err = c.exchangeV3Locked(a, host); v3err == nil {
 			return nil
 		}
+		// v3 被本机出口闸挡住：**不要再打 legacy**。
+		// 令牌是出口级的，换端点也要等同一个桶；继续打只会把这次刷新
+		// 拖成两次排队，而且下面的「legacy 失败优先返回 v3err」逻辑一旦
+		// 被别的错误遮住，限流哨兵就丢了 —— handler 会把这次刷新当账号故障
+		// 记 NoteError（四轮复审指出的最后一条 P1）。
+		if errors.Is(v3err, ErrEgressLimited) {
+			return v3err
+		}
 	}
 	if err := c.exchangeLegacyLocked(a, host); err != nil {
+		// 反过来也一样：legacy 被限流挡住时，不能因为 v3 有别的错误就把
+		// 限流哨兵丢掉；限流优先上抛，才能让上层走 429、不罚号。
+		if errors.Is(err, ErrEgressLimited) {
+			return err
+		}
 		if v3err != nil {
 			return v3err
 		}
@@ -642,6 +707,11 @@ func (c *Client) chatStream(a *auth.Auth, body []byte, header time.Duration) (rc
 			cancel()
 		})
 	}
+	// 聚合出站速率闸不在这里取令牌：它挂在 Transport.RoundTrip 上，
+	// 覆盖 chat / doJSON / token 刷新 / 余额回查等**所有**真实出站请求
+	// （复审 P1：只拦 ChatStream 会漏计账单回查与元数据请求，配置值就不等于
+	// 真实出站量）。这里只把「等令牌超时」翻译成本包的哨兵错误，
+	// 让 handler 能区分「我们自己的闸」和「上游故障」。
 	// 用专用流客户端（无总超时），避免长 SSE 流被 HTTP.Timeout 截断。
 	// 读锁跨过 Do：SetTimeouts（面板热改）写的就是这两个 client 里的超时字段。
 	c.timeoutMu.RLock()
@@ -665,6 +735,12 @@ func (c *Client) chatStream(a *auth.Auth, body []byte, header time.Duration) (rc
 	}
 	if err != nil {
 		cancel()
+		if errors.Is(err, egresslimit.ErrLimited) {
+			// 我们自己限速，不是账号问题也不是上游故障：单列哨兵，
+			// handler 据此直接 429 且不罚号。
+			log.Printf("chat_stream uid=%s: egress rate limited (waited %v)", a.UID, egresslimit.WaitCap)
+			return nil, 0, nil, ErrEgressLimited
+		}
 		log.Printf("chat_stream uid=%s: transport error: %v", a.UID, err)
 		return nil, 0, nil, err
 	}
