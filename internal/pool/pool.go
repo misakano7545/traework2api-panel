@@ -1127,7 +1127,7 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 		return nil, false
 	}
 	// 账号池限流（2026-12-10）：同上，粘性+模型入口也要过闸。
-	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, now) {
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, p.now()) {
 		return nil, false
 	}
 	p.takeLocked(e, model)
@@ -1981,7 +1981,7 @@ func (p *Pool) Acquire(uid string) bool {
 		return false
 	}
 	// 账号池限流（2026-12-10）：显式取号也不能绕过活动账号数与账号 RPM 闸。
-	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, time.Now()) {
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, p.now()) {
 		return false
 	}
 	p.holdLocked(e, "")
@@ -2011,7 +2011,7 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 	}
 	// 账号池限流（2026-12-10）：粘性命中也受这两道闸约束——否则「粘住的号」
 	// 会变成绕开账号数上限与单号速率的无限通道。
-	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, now) {
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, p.now()) {
 		return nil, false
 	}
 	// 这个入口没有模型维度（调用方不告诉我们要打哪个模型），所以只记单号+全池。
