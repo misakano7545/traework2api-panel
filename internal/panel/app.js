@@ -2453,9 +2453,17 @@ function usageChartSVG(series) {
   }
 
   let axis = '<line class="ax" x1="' + PL + '" x2="' + (W - PR) + '" y1="' + (PT + ih) + '" y2="' + (PT + ih) + '"/>';
-  for (const m of [pts[0], pts[Math.floor(pts.length / 2)], pts[pts.length - 1]]) {
-    axis += '<text class="lbl" x="' + x(m.ms).toFixed(1) + '" y="' + (PT + ih + 16) +
-      '" text-anchor="middle">' + m.label + '</text>';
+  // 刻度只取首/中/尾三点，但锚点不能一律居中：尾刻度居中会把半个标签画到 viewBox
+  // 外面被裁掉，偶数个时间片时「中」就是「尾」还会叠成两行（issue #31）。
+  // 首 → 左对齐贴 PL，尾 → 右对齐贴 W-PR；中间那个与邻居不足 90px 就省掉。
+  const xt = p => x(p.ms);
+  const mid = pts[Math.floor(pts.length / 2)];
+  const ticks = [[pts[0], 'start']];
+  if (xt(mid) - xt(pts[0]) > 90 && xt(pts[pts.length - 1]) - xt(mid) > 90) ticks.push([mid, 'middle']);
+  if (xt(pts[pts.length - 1]) - xt(pts[0]) > 90) ticks.push([pts[pts.length - 1], 'end']);
+  for (const [m, anchor] of ticks) {
+    axis += '<text class="lbl" x="' + xt(m).toFixed(1) + '" y="' + (PT + ih + 16) +
+      '" text-anchor="' + anchor + '">' + m.label + '</text>';
   }
 
   // 命中率折线：0% 贴基线、100% 贴顶线；空档处断开成多段。单点不成线，但仍给个圆点。

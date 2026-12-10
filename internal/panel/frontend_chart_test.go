@@ -60,6 +60,17 @@ const svg = usageChartSVG([
 assert.strictEqual((svg.match(/<rect/g) || []).length, 4, '两个时间片 → 4 根柱（输入+输出各一）');
 assert.strictEqual((svg.match(/class="ax"/g) || []).length, 4, '3 条网格 + 1 条基线');
 assert.ok(svg.includes('>09-25 15:00<') && svg.includes('>09-25 16:00<'), '首尾要有时间刻度');
+// 刻度锚点（issue #31）：尾刻度必须右对齐，否则半个标签画到 viewBox 外被裁；
+// 偶数个时间片时「中」就是「尾」，不能再画一个居中的叠上去。
+assert.ok(svg.includes('text-anchor="start">09-25 15:00<'), '首刻度应左对齐');
+assert.ok(svg.includes('text-anchor="end">09-25 16:00<'), '尾刻度应右对齐');
+assert.strictEqual((svg.match(/text-anchor="middle"/g) || []).length, 0, '两个时间片时不该有居中的中刻度');
+const three = usageChartSVG([
+  { t: '2026-09-25T15', prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+  { t: '2026-09-25T16', prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+  { t: '2026-09-25T17', prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+]);
+assert.strictEqual((three.match(/text-anchor="middle"/g) || []).length, 1, '间距足够时保留中刻度');
 assert.ok(svg.includes('>280<'), 'y 轴上限取最大时间片');
 assert.ok(!svg.includes('NaN') && !svg.includes('undefined'), '图里不许出现 NaN/undefined');
 // 柱子必须夹在绘图区内（PL=46 / 右边距 PR=12）：首尾柱半个柱宽探出去会压住 y 轴刻度。
