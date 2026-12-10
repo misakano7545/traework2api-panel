@@ -81,6 +81,10 @@ func limitsOf(c *Config) pool.Limits {
 		ModelMaxInFlight:  c.Pool.ModelMaxInFlight,
 		QueueCap:          c.Pool.QueueCap,
 		QueueLaneCap:      c.Pool.QueueLaneCap,
+		// 账号池限流（2026-12-10）：两项都靠 ApplyLimits 的 >= 0 覆盖，
+		// 所以这里必须**如实传原值**（包括 0），不能像 bool 那样当哨兵。
+		MaxActiveAccounts: c.Pool.MaxActiveAccounts,
+		AccountRPM:        c.Pool.AccountRPM,
 		QueueWait:         c.QueueWaitDur,
 		// 注意：方案 B 的两个开关（DeferredBlame / FailLadder）**不**放在 Limits 里
 		// 让 ApplyLimits 消费——ApplyLimits 是「零值 = 不改」的数值语义，bool 的 false

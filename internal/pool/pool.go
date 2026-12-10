@@ -290,6 +290,25 @@ type Limits struct {
 	// 两种排队模式都生效：分道模式就是该模型那条车道；不分道模式按队列里同模型的
 	// 等待者计数（同一把总队列里给热门模型封顶，把空位留给冷模型）。
 	QueueLaneCap int
+	// ── 账号池限流（2026-12-10）──────────────────────────────────
+	// MaxActiveAccounts 同一时刻最多允许多少个**不同账号**处于「有未结束占用」
+	// 状态（0 = 关闭，默认，行为与旧版逐字节一致）。
+	//
+	// 口径是「活动账号数」而不是「固定用哪几个号」：上限内先到先得，某个账号的
+	// 最后一份占用释放后名额即归还，可被任何账号拿到。降限不撤销在途（已有占用
+	// 按旧额度跑完），只是暂停新账号进入，等自然回落。
+	//
+	// 与 MaxInFlight 的区别：那是「单号能同时跑几个」，这是「能同时用几个号」。
+	// 两者正交——N 个号各 3 并发 = 3N，受 global_max_in_flight 再收一道。
+	MaxActiveAccounts int
+	// AccountRPM 单账号滚动 60 秒内最多被授予多少次占用（0 = 关闭，默认）。
+	//
+	// 用时间戳队列实现（(now-60s, now] 内计数），不是令牌桶：令牌桶在低频时
+	// 会存额度允许突发，与「每分钟」这个口径不符。
+	//
+	// 与 egress_rpm 的区别：那是**整条出口**所有请求合计（防 IP 被 CC 标记），
+	// 这是**单账号**维度（防某个号被上游单独限流）。两者串联，任一满都拦。
+	AccountRPM int
 	// ── 延迟归因（2026-12-07，方案 B 第一段）──────────────────────
 	// DeferredBlame 打开后，5xx/传输层与其余 4xx 不再"一试即罚"：失败先记进
 	// 请求内的 blame 账本，只有「同一出口同一模型换号后完整成功」才一次性结算；
@@ -532,6 +551,14 @@ type Pool struct {
 	// 选号是每请求都推进的热路径，无节流会让每次 Pick 都写两个文件
 	// （实测 pipelineOn 22.6ms/op vs 2.6µs/op，且整段持锁）。
 	selPersistAt time.Time
+	// ── 账号池限流状态（2026-12-10，见 limit_policy.go）───────────
+	// activeRef 每个 uid 当前的「未结束占用」份数。**不能**用 byUID 的 inFlight
+	// 代替：删号时 detachLocked 会把 entry.inFlight 清零，但那次请求仍在真实
+	// 发往上游，名额不该提前释放。这张表只由 holdLocked/releaseActiveLocked 改。
+	activeRef map[string]int
+	// rpmWin 每个 uid 最近 60 秒被授予占用的时间戳（升序），用于 AccountRPM。
+	// 与 activeRef 同样是「已授予即计」，失败不退款——上游确实收到了请求。
+	rpmWin map[string][]time.Time
 
 	// ── 异步落盘（pool.async_state_save，缺省关；见 async_save.go）────────
 	// asyncSaveOn 开关。**原子量**：overview 的健康度读取要走它，不能为读一个
@@ -595,6 +622,9 @@ func New(stateFp string) *Pool {
 		lim:            DefaultLimits(),
 		sel:            newSelectionState(),
 		pendingSidecar: map[string]stateSidecarAccount{},
+		// 账号池限流（2026-12-10）：两张表都只在启用时才写入，零值 Pool 也安全。
+		activeRef: map[string]int{},
+		rpmWin:    map[string][]time.Time{},
 	}
 	if stateFp != "" {
 		p.sidecarFp = SidecarPath(stateFp)
@@ -672,6 +702,14 @@ func (p *Pool) ApplyLimits(l Limits) {
 	}
 	if l.QueueLaneCap >= 0 {
 		cur.QueueLaneCap = l.QueueLaneCap
+	}
+	// 账号池限流（2026-12-10）：两个新项都用 >= 0 覆盖，才能把正数改回 0 关掉。
+	// 这里**不重建 rpmWin**：热改不清历史窗口，0→正数从当前已有记录开始算。
+	if l.MaxActiveAccounts >= 0 {
+		cur.MaxActiveAccounts = l.MaxActiveAccounts
+	}
+	if l.AccountRPM >= 0 {
+		cur.AccountRPM = l.AccountRPM
 	}
 	p.lim = cur
 	// 上限调大/排队策略变化 → 让等待者立刻重算，不必干等到超时。
@@ -1088,6 +1126,10 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 	if p.modelFullLocked(e, model) {
 		return nil, false
 	}
+	// 账号池限流（2026-12-10）：同上，粘性+模型入口也要过闸。
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, now) {
+		return nil, false
+	}
 	p.takeLocked(e, model)
 	return e.a, true
 }
@@ -1143,6 +1185,17 @@ func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, 
 			continue
 		}
 		if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
+			blocked = true
+			continue
+		}
+		// 账号池限流（2026-12-10）：先判「能不能再开一个新账号」，再判「这个号
+		// 本分钟还有没有额度」。两道都满算 blocked——它是有健康号但被闸挡住，
+		// 该映射成 429 而不是 503。
+		if !p.activeAdmitLocked(e.a.UID) {
+			blocked = true
+			continue
+		}
+		if !p.rpmAdmitLocked(e.a.UID, now) {
 			blocked = true
 			continue
 		}
@@ -1324,6 +1377,33 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
+	// 账号 RPM 窗口满时，**没有任何释放事件会来唤醒队列**（窗口靠时间流逝恢复），
+	// 所以必须自己按「最早一条滑出 60 秒窗」的时刻设一次定时器，到点重查队首。
+	// 只在这一轮确实被 RPM 挡住时才设，避免无谓唤醒（排队者是队首却因别的闸满时
+	// 仍由 ReleaseLease 的广播负责）。
+	var rpmTimer *time.Timer
+	var rpmC <-chan time.Time
+	defer func() {
+		if rpmTimer != nil {
+			rpmTimer.Stop()
+		}
+	}()
+	// 首次入队也要设一次到期唤醒：若此刻队列为空、已有请求全部释放，那么**不会**
+	// 再有任何 ReleaseLease 广播（release 是过去的），而 RPM 窗口只能靠时间恢复。
+	// 只在下面「被 RPM 挡住」的分支里设，会让首轮永远等不到唤醒，白等到排队超时。
+	// 这里先按当前窗口探一次（拿锁读，代价是一次短锁）。
+	{
+		p.mu.Lock()
+		d := p.rpmWaitLocked(p.now())
+		p.mu.Unlock()
+		if d > 0 {
+			if d > time.Minute {
+				d = time.Minute
+			}
+			rpmTimer = time.NewTimer(d)
+			rpmC = rpmTimer.C
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1339,7 +1419,10 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 			p.mu.Unlock()
 			return res, ErrQueueTimeout
 		case <-ch:
+		case <-rpmC:
+			// 额度到期：醒来重查。下面统一走「队首 + tryAcquire」，不绕过 FIFO。
 		}
+		rpmC = nil
 		p.mu.Lock()
 		// 排队期间可能被热改成「关排队」：如实回容量满，不再无限等。
 		if p.lim.QueueCap <= 0 {
@@ -1360,6 +1443,17 @@ func (p *Pool) AcquireLease(ctx context.Context, req AcquireRequest) (AcquireRes
 			return res, err
 		}
 		ch = p.notifyLocked()
+		// 若这次是被账号 RPM 挡住的，设一次到期唤醒（最长 1 分钟兜底）。
+		if d := p.rpmWaitLocked(p.now()); d > 0 {
+			if d > time.Minute {
+				d = time.Minute
+			}
+			if rpmTimer != nil {
+				rpmTimer.Stop()
+			}
+			rpmTimer = time.NewTimer(d)
+			rpmC = rpmTimer.C
+		}
 		p.mu.Unlock()
 	}
 }
@@ -1554,7 +1648,8 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 // newGatesOnLocked 是否启用了本次新增的容量闸（全池/账号×模型/排队）。
 // 只有新闸开启时，「容量满」才映射成 429；否则沿用旧的 503 语义。
 func (p *Pool) newGatesOnLocked() bool {
-	return p.lim.GlobalMaxInFlight > 0 || p.lim.ModelMaxInFlight > 0 || p.lim.QueueCap > 0
+	return p.lim.GlobalMaxInFlight > 0 || p.lim.ModelMaxInFlight > 0 || p.lim.QueueCap > 0 ||
+		p.lim.MaxActiveAccounts > 0 || p.lim.AccountRPM > 0
 }
 
 // canTakeLocked 该账号此刻能否被占用（粘性路径的完整闸门）。
@@ -1580,6 +1675,16 @@ func (p *Pool) canTakeLocked(e *entry, realm, model string, now time.Time) bool 
 	if p.lim.MaxInFlight > 0 && e.inFlight >= p.lim.MaxInFlight {
 		return false
 	}
+	// 账号池限流（2026-12-10）：粘性命中与显式取号都不能绕过这两道闸，
+	// 否则「粘住的号」会变成无限量通道。
+	if e.a != nil {
+		if !p.activeAdmitLocked(e.a.UID) {
+			return false
+		}
+		if !p.rpmAdmitLocked(e.a.UID, now) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1601,6 +1706,15 @@ func (p *Pool) holdLocked(e *entry, model string) {
 		e.modelInFlight[model]++
 		e.modelOrder = append(e.modelOrder, model)
 	}
+	// 账号池限流（2026-12-10）：占用一旦成立就计入「活动账号」与「账号 RPM」。
+	// 两处都必须是**授予即计**——上游马上就要收到这次请求，失败退款会让实际
+	// 出站量超过配置值，闸就形同虚设。
+	uid := ""
+	if e.a != nil {
+		uid = e.a.UID
+	}
+	p.holdActiveLocked(uid)
+	p.rpmRecordLocked(uid, p.now())
 }
 
 // takeLocked 占用一个在途名额并生成租约（持锁）：单号数 + 模型数 + 全池数 + 选中记录。
@@ -1681,6 +1795,12 @@ func (p *Pool) ReleaseLease(l *Lease) {
 	l.once.Do(func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		// 先结清「活动账号」引用：它必须与 entry 的 detached 状态无关——删号时
+		// detachLocked 已把 entry.inFlight 清零，但这次请求确实还在跑，名额要等
+		// 真正释放才归还，否则删号瞬间能凭空腾出活动名额。
+		if l.e != nil && l.e.a != nil {
+			p.releaseActiveLocked(l.e.a.UID)
+		}
 		p.releaseEntryLocked(l.e, l.model)
 		// 腾出名额 → 唤醒排队者重新抢号（没人排队时 close 一次空 channel 也无害）。
 		p.wakeLocked()
@@ -1860,6 +1980,10 @@ func (p *Pool) Acquire(uid string) bool {
 	if p.globalFullLocked() {
 		return false
 	}
+	// 账号池限流（2026-12-10）：显式取号也不能绕过活动账号数与账号 RPM 闸。
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, time.Now()) {
+		return false
+	}
 	p.holdLocked(e, "")
 	return true
 }
@@ -1885,6 +2009,11 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 	if p.globalFullLocked() {
 		return nil, false
 	}
+	// 账号池限流（2026-12-10）：粘性命中也受这两道闸约束——否则「粘住的号」
+	// 会变成绕开账号数上限与单号速率的无限通道。
+	if !p.activeAdmitLocked(e.a.UID) || !p.rpmAdmitLocked(e.a.UID, now) {
+		return nil, false
+	}
 	// 这个入口没有模型维度（调用方不告诉我们要打哪个模型），所以只记单号+全池。
 	p.takeLocked(e, "")
 	return e.a, true
@@ -1898,9 +2027,16 @@ func (p *Pool) AcquireIfHealthy(uid string) (*auth.Auth, bool) {
 func (p *Pool) Release(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// 账号池限流（2026-12-10）：活动占用引用必须**无条件**结清——不能放在
+	// byUID 命中分支里。调用方先 Acquire(uid)、期间账号被删，再 Release(uid)
+	// 时 byUID 已查不到，名额就永远还不回来（narrow 复审 P1）。
+	// releaseActiveLocked 对不存在的 uid 是 no-op，重复调用也安全（减到 0 即删）。
+	p.releaseActiveLocked(uid)
 	if e, ok := p.byUID[uid]; ok {
 		p.releaseEntryLocked(e, "")
 	}
+	// 名额腾出 → 唤醒排队者（删号场景原先没有任何唤醒，等待者会白等到超时）。
+	p.wakeLocked()
 }
 
 // SetCredits 更新账号积分（不动总额：分母只由余额查询路径 SetCreditsExpire 写）。

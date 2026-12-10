@@ -196,6 +196,27 @@ type Config struct {
 		// ApplyLimits）；调小不驱逐已排队的等待者，只是不再接纳这条车道的新等待者。
 		// 两种排队模式都生效（分道时是该模型车道；不分道时按队列里同模型人数计数）。
 		QueueLaneCap int `json:"queue_lane_cap,omitempty"`
+		// ── 账号池限流（2026-12-10）────────────────────────────────
+		// MaxActiveAccounts 同一时刻最多允许多少个**不同账号**处于「有未结束占用」
+		// 状态（**缺省 0 = 关闭**，行为与旧版逐字节一致）。
+		//
+		// 这是「同时用几个号」的上限，不是「固定用哪几个号」：先到先得，某个号的
+		// 最后一份占用释放后名额即归还。降限不撤销在途请求，只暂停新账号进入。
+		// 与 max_in_flight 正交：N 个号各 3 并发 = 3N，再受 global_max_in_flight 收一道。
+		//
+		// 注意它**不保证一分钟内只碰 N 个号**：请求跑完就释放，下一批可以是另外 N 个。
+		// 想限制「一分钟内碰几个号」请配 account_rpm。
+		MaxActiveAccounts int `json:"max_active_accounts,omitempty"`
+		// AccountRPM 单个账号滚动 60 秒内最多被授予多少次占用（**缺省 0 = 关闭**）。
+		//
+		// 与 egress_rpm 的区别：egress_rpm 是**整条出口**所有请求合计（防 IP 被
+		// CDN 的 CC 防御标记）；account_rpm 是**单账号**维度（防某个号被上游单独
+		// 限流/降权）。两者串联，任一满都拦，拦下来都不罚号（回 429 + Retry-After）。
+		//
+		// 用滚动窗口（(now-60s, now] 内计数），不是令牌桶——令牌桶在低频时会存
+		// 额度允许突发，与「每分钟」这个口径不符。选中即计数，失败不退款：上游
+		// 已经收到了这次请求。
+		AccountRPM int `json:"account_rpm,omitempty"`
 		// QueuePerModel 有界排队按上游模型分道（**缺省 false**）。
 		//
 		// false = 旧行为：一条全局队列严格 FIFO。缺点是队首的模型闸满额时会
@@ -682,6 +703,14 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.EgressBurst < 0 {
 		return fmt.Errorf("pool.egress_burst must be >= 0 (0 = default 1)")
+	}
+	// 账号池限流（2026-12-10）：同 egress 的理由——负数不是「不限」，必须报错，
+	// 否则手滑写成 -1 会被静默当成 0 关掉整层保护。
+	if c.Pool.MaxActiveAccounts < 0 {
+		return fmt.Errorf("pool.max_active_accounts must be >= 0 (0 = disabled)")
+	}
+	if c.Pool.AccountRPM < 0 {
+		return fmt.Errorf("pool.account_rpm must be >= 0 (0 = disabled)")
 	}
 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
 		d, err := time.ParseDuration(c.Pool.QueueWait)
