@@ -469,9 +469,12 @@ func TestPanelServesUsageColumn(t *testing.T) {
 	p := New(Config{Pool: pool.New(""), APIKey: "k"})
 	for _, c := range []struct{ path, want string }{
 		{"/panel/", "<th>用量</th>"},
-		{"/panel/", "<th>成功 / 失败</th>"},
-		{"/panel/", "<th>在途</th>"},
-		{"/panel/", "<th>最近成功</th>"},
+		// 二期：成功/失败、在途、最近成功合并进「健康」主列，详细口径在详情行里。
+		{"/panel/", "<th>健康</th>"},
+		{"/panel/app.js", "选号信号"},
+		{"/panel/app.js", "流量与健康"},
+		{"/panel/app.js", "额度与设备"},
+		{"/panel/app.js", "欠服务度"},
 		{"/panel/app.js", "function ago("},
 		{"/panel/app.js", "a.last_success"},
 		{"/panel/app.js", "credits_total"},
