@@ -941,9 +941,10 @@ func RestartFields(bound, next *Config) []string {
 	if next.SessionSticky.GCInterval != bound.SessionSticky.GCInterval {
 		out = append(out, "session_sticky.gc_interval")
 	}
-	if next.SessionSticky.IdleTTL != bound.SessionSticky.IdleTTL {
-		out = append(out, "session_sticky.idle_ttl")
-	}
+	// session_sticky.idle_ttl 不列：它是热项。保存回调（main.go 的 sess.Apply）
+	// 已经把新的 IdleTTL 交给 Router，新时长立即生效。列进这里会让面板要求一次
+	// 并不需要的重启——用户点完重启，行为一个字都没变。
+	// gc_interval 才是真需要重启：Apply 不收它，gcLoop 的 ticker 在启动时定死。
 	if next.Pool.DailyReqCap != bound.Pool.DailyReqCap {
 		out = append(out, "pool.daily_req_cap")
 	}
