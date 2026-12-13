@@ -10,6 +10,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -86,5 +87,23 @@ func TestEgressIsHot(t *testing.T) {
 	next, _ := Load(writeCfg(t, `{"egress":{"enabled":false,"edges":[{"from":"intl","to":"cn"}]}}`))
 	if got := RestartFields(bound, next); len(got) != 0 {
 		t.Fatalf("egress 改动应热生效，却报了重启字段 %v", got)
+	}
+}
+
+// 代理 URL 的密码不能出现在配置校验错误里——它会进启动日志和面板保存响应。
+func TestEgressProxyErrorsRedactPassword(t *testing.T) {
+	cases := []string{
+		`{"egress":{"proxies":["https://alice:s3cr3t@10.0.0.1:8080"]}}`,
+		`{"egress":{"proxies":["gopher://alice:s3cr3t@10.0.0.1:8080"]}}`,
+		`{"egress":{"proxies":["http://alice:s3cr3t@10.0.0.1:8080","http://bob:s3cr3t@10.0.0.1:8080"]}}`,
+	}
+	for _, body := range cases {
+		_, err := Load(writeCfg(t, body))
+		if err == nil {
+			t.Fatalf("非法代理配置必须报错：%s", body)
+		}
+		if strings.Contains(err.Error(), "s3cr3t") {
+			t.Fatalf("错误信息泄露了代理密码：%v", err)
+		}
 	}
 }

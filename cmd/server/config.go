@@ -873,7 +873,7 @@ func (c *Config) normalize() error {
 // （协议白名单、必须带主机），但这里不引 upstream 包，避免 cmd/server 依赖反向。
 func validateEgressProxies(raw []string) error {
 	seen := make(map[string]bool, len(raw))
-	for _, s := range raw {
+	for i, s := range raw {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
@@ -883,25 +883,39 @@ func validateEgressProxies(raw []string) error {
 		}
 		u, err := url.Parse(s)
 		if err != nil {
-			return fmt.Errorf("egress.proxies: %q 解析失败: %w", s, err)
+			// 不回显原文：原始串可能是 host:port:user:pass，会进日志与面板响应。
+			return fmt.Errorf("egress.proxies 第 %d 项解析失败（值已隐藏）", i+1)
 		}
 		switch u.Scheme {
 		case "http", "socks5", "socks5h":
 		case "https":
-			return fmt.Errorf("egress.proxies: %q 的 https 代理暂未实现，请用 http:// 或 socks5://", s)
+			return fmt.Errorf("egress.proxies: %s 的 https 代理暂未实现，请用 http:// 或 socks5://", redactProxyURL(u))
 		default:
-			return fmt.Errorf("egress.proxies: %q 的协议 %q 不支持（http/socks5/socks5h）", s, u.Scheme)
+			return fmt.Errorf("egress.proxies: %s 的协议 %q 不支持（http/socks5/socks5h）", redactProxyURL(u), u.Scheme)
 		}
 		if u.Host == "" {
-			return fmt.Errorf("egress.proxies: %q 缺少主机", s)
+			return fmt.Errorf("egress.proxies: %s 缺少主机", redactProxyURL(u))
 		}
 		id := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		if seen[id] {
-			return fmt.Errorf("egress.proxies: %q 重复（同一 scheme+host 只能出现一次）", s)
+			return fmt.Errorf("egress.proxies: %s 重复（同一 scheme+host 只能出现一次）", redactProxyURL(u))
 		}
 		seen[id] = true
 	}
 	return nil
+}
+
+// redactProxyURL 去掉 userinfo 里的密码。解析失败时不要回显原文——
+// 原始串里可能就是 host:port:user:pass 这种写法，错误信息会进日志和面板响应。
+func redactProxyURL(u *url.URL) string {
+	if u == nil {
+		return "<无法解析的代理 URL>"
+	}
+	cp := *u
+	if cp.User != nil {
+		cp.User = url.User(cp.User.Username())
+	}
+	return cp.String()
 }
 
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词（custom/append 用）。
