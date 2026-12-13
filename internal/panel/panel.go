@@ -1098,6 +1098,9 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 释放出口绑定：否则该出口会被已删账号永久占住，后续账号首选这片时
+	// 只会失败关闭（池大小≈账号数时直接无号可用）。
+	upstream.ReleaseEgressKey("uid:" + uid)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		writeErr(w, http.StatusInternalServerError, "remove file failed")
 		return

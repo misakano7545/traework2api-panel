@@ -60,8 +60,11 @@ var (
 	// 避免旧一代的拨号失败污染新一代的出口健康度。
 	egressGen uint64
 
-	egressShard     map[uint64]*http.Transport // 账号绑定出口
-	egressAnonShard map[uint64]*http.Transport // 匿名请求轮转出口（不占绑定）
+	// 分片 Transport 缓存键是「出口 id + base 指纹」：不同 base（聊天 / 余额 /
+	// 发现各自有超时与连接池参数）绝不能共用同一条 Transport，否则先建的那条
+	// 会把自己的 ResponseHeaderTimeout 套到别的请求上。
+	egressShard     map[egressShardKey]*http.Transport
+	egressAnonShard map[egressShardKey]*http.Transport
 	egressBind      map[string]uint64          // 账号键 → 出口 id（粘性绑定）
 	egressOwner     map[uint64]string          // 出口 id → 账号键（反查，防一号多片/多号同片）
 	egressBad       map[uint64]time.Time       // 出口故障冷却截止
@@ -83,8 +86,8 @@ func init() {
 }
 
 func egressResetLocked() {
-	egressShard = map[uint64]*http.Transport{}
-	egressAnonShard = map[uint64]*http.Transport{}
+	egressShard = map[egressShardKey]*http.Transport{}
+	egressAnonShard = map[egressShardKey]*http.Transport{}
 	egressBind = map[string]uint64{}
 	egressOwner = map[uint64]string{}
 	egressBad = map[uint64]time.Time{}
@@ -96,7 +99,14 @@ func egressResetLocked() {
 // 空列表 = 关闭出口池，全部直连（默认行为）。
 // 解析失败是原子的：旧池原样保留，调用方必须如实报「沿用旧池」而不是「全部直连」。
 // 热生效：换配置会关掉旧分片的空闲连接；仍然存在的出口保留账号绑定。
-func SetEgress(raw []string) error {
+// ValidateEgressProxies 只做解析校验，不改任何全局状态。
+// 配置保存前调用它，避免「写进文件了、热加载才发现代理 URL 非法」。
+func ValidateEgressProxies(raw []string) error {
+	_, err := parseEgressProxies(raw)
+	return err
+}
+
+func parseEgressProxies(raw []string) ([]egressExit, error) {
 	parsed := make([]egressExit, 0, len(raw))
 	seen := make(map[uint64]bool, len(raw))
 	for _, s := range raw {
@@ -109,7 +119,7 @@ func SetEgress(raw []string) error {
 		}
 		u, err := url.Parse(s)
 		if err != nil {
-			return fmt.Errorf("出口代理 %q 解析失败: %w", redactProxyString(s), err)
+			return nil, fmt.Errorf("出口代理 %q 解析失败: %w", redactProxyString(s), err)
 		}
 		switch u.Scheme {
 		case "http", "socks5", "socks5h":
@@ -117,12 +127,12 @@ func SetEgress(raw []string) error {
 			// 不是不支持，是没实现：dialViaProxy 只做明文 CONNECT，
 			// 对 https 代理还得先跟代理端点握手一次 TLS。接受它却按明文发，
 			// 属于「配置看起来生效、协议其实是错的」，宁可在加载时报错。
-			return fmt.Errorf("出口代理 %q: https 代理需要先与代理端点建 TLS（暂未实现），请改用 http:// 或 socks5://", redactProxyString(s))
+			return nil, fmt.Errorf("出口代理 %q: https 代理需要先与代理端点建 TLS（暂未实现），请改用 http:// 或 socks5://", redactProxyString(s))
 		default:
-			return fmt.Errorf("出口代理 %q 的协议 %q 不支持（http/socks5/socks5h）", redactProxyString(s), u.Scheme)
+			return nil, fmt.Errorf("出口代理 %q 的协议 %q 不支持（http/socks5/socks5h）", redactProxyString(s), u.Scheme)
 		}
 		if u.Host == "" {
-			return fmt.Errorf("出口代理 %q 缺少主机", redactProxyString(s))
+			return nil, fmt.Errorf("出口代理 %q 缺少主机", redactProxyString(s))
 		}
 		id := egressIDOf(u)
 		if seen[id] {
@@ -131,6 +141,14 @@ func SetEgress(raw []string) error {
 		}
 		seen[id] = true
 		parsed = append(parsed, egressExit{id: id, u: u, note: redactProxy(u)})
+	}
+	return parsed, nil
+}
+
+func SetEgress(raw []string) error {
+	parsed, err := parseEgressProxies(raw)
+	if err != nil {
+		return err
 	}
 
 	egressMu.Lock()
@@ -294,6 +312,12 @@ func redactProxyString(s string) string {
 	return redactProxy(u)
 }
 
+// egressShardKey 标识一条分片 Transport：同一出口 + 同一 base 才可复用。
+type egressShardKey struct {
+	exit uint64
+	base *http.Transport
+}
+
 // egressFailTransport 是「池非空但没有可用出口」时的失败关闭实现。
 // 绝不能返回 nil —— nil 在调用方语义里等于「直连」，那正好把账号漏到本机 IP 上。
 type egressFailTransport struct{ err error }
@@ -306,7 +330,7 @@ func egressTransportFor(base *http.Transport, key string) http.RoundTripper {
 	if key != "" {
 		egressMu.RLock()
 		if id, ok := egressBind[key]; ok {
-			if tr, ok := egressShard[id]; ok && !egressCoolingLocked(id, time.Now()) {
+			if tr, ok := egressShard[egressShardKey{exit: id, base: base}]; ok && !egressCoolingLocked(id, time.Now()) {
 				egressMu.RUnlock()
 				return tr
 			}
@@ -328,11 +352,12 @@ func egressTransportFor(base *http.Transport, key string) http.RoundTripper {
 	if !ok {
 		return egressFailTransport{err: errors.New("egress: 没有只属于该账号的可用出口（池满、绑定出口冷却或全池不可用），按失败关闭处理")}
 	}
-	if tr, ok := egressShard[ex.id]; ok {
+	sk := egressShardKey{exit: ex.id, base: base}
+	if tr, ok := egressShard[sk]; ok {
 		return tr
 	}
 	tr := shardTransport(base, ex, egressGen)
-	egressShard[ex.id] = tr
+	egressShard[sk] = tr
 	return tr
 }
 
@@ -425,11 +450,12 @@ func egressAnonTransportLocked(base *http.Transport) http.RoundTripper {
 	if !ok {
 		return egressFailTransport{err: errors.New("egress: 所有出口都在冷却，匿名请求失败关闭")}
 	}
-	if tr, ok := egressAnonShard[ex.id]; ok {
+	ak := egressShardKey{exit: ex.id, base: base}
+	if tr, ok := egressAnonShard[ak]; ok {
 		return tr
 	}
 	tr := shardTransport(base, ex, egressGen)
-	egressAnonShard[ex.id] = tr
+	egressAnonShard[ak] = tr
 	return tr
 }
 

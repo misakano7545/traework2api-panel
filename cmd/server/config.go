@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -861,7 +862,46 @@ func (c *Config) normalize() error {
 	if err := c.validateScheduleHours(); err != nil {
 		return err
 	}
+	if err := validateEgressProxies(c.Egress.Proxies); err != nil {
+		return err
+	}
 	return c.normalizePrompt()
+}
+
+// validateEgressProxies 在配置加载/保存时就拦住非法出口代理，而不是等到
+// 热加载才在日志里发现。与 upstream.SetEgress 的校验规则保持一致
+// （协议白名单、必须带主机），但这里不引 upstream 包，避免 cmd/server 依赖反向。
+func validateEgressProxies(raw []string) error {
+	seen := make(map[string]bool, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "http://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			return fmt.Errorf("egress.proxies: %q 解析失败: %w", s, err)
+		}
+		switch u.Scheme {
+		case "http", "socks5", "socks5h":
+		case "https":
+			return fmt.Errorf("egress.proxies: %q 的 https 代理暂未实现，请用 http:// 或 socks5://", s)
+		default:
+			return fmt.Errorf("egress.proxies: %q 的协议 %q 不支持（http/socks5/socks5h）", s, u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("egress.proxies: %q 缺少主机", s)
+		}
+		id := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		if seen[id] {
+			return fmt.Errorf("egress.proxies: %q 重复（同一 scheme+host 只能出现一次）", s)
+		}
+		seen[id] = true
+	}
+	return nil
 }
 
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词（custom/append 用）。
