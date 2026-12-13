@@ -1110,7 +1110,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <details class="cfg-adv">
               <summary>高级（突发额度 / 全池在途 / 单模型在途 / 排队细节 / 每日上限）</summary>
               <div class="grid3">
-                <label class="fld"><span class="lb">出口突发额度</span>
+                <label class="fld" style="grid-column:1/-1"><span class="lb">出口代理池（一行一个）</span>
+              <textarea name="egress_proxies" rows="3" placeholder="http://127.0.0.1:7940&#10;socks5://user:pass@127.0.0.1:7941"></textarea>
+              <span class="hint">按账号粘性分片：同一个号永远走同一出口，不同号摊到不同 IP；空 = 全部直连。支持 http/https/socks5，凭据在日志与面板里脱敏显示</span></label>
+            <label class="fld"><span class="lb">出口突发额度</span>
                   <input name="egress_burst" type="number" min="0" placeholder="1">
                   <span class="hint">允许瞬时攒几次一起发。1 = 严格匀速</span></label>
                 <label class="fld"><span class="lb">全池在途上限</span>

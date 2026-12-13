@@ -2628,10 +2628,14 @@ const CFG_MAP = {
   host_discovery: ['upstream', 'host_discovery'], host_discovery_hours: ['upstream', 'host_discovery_hours'],
   agent_host: ['upstream', 'agent_host'], agent_host_intl: ['upstream', 'agent_host_intl'],
   max_function: ['upstream', 'max_function'],
+  // 出口代理池：一行一个代理 URL，按账号粘性分片（见 internal/upstream/egress.go）
+  egress_proxies: ['egress', 'proxies'],
 };
 // ARRAY_FIELDS 逗号分隔提交成 JSON 数组（后端是 []int）；BOOL_FIELDS 用 select 的
 // "true"/"false" 提交成 JSON 布尔——直接把字符串塞进 json 会让后端 Unmarshal 失败。
 const ARRAY_FIELDS = ['checkin_hours', 'keepalive_hours'];
+/* EGRESS_FIELDS 是 []string：按行/逗号切分，不能走 ARRAY_FIELDS 的 Number() 转换。 */
+const EGRESS_FIELDS = ['egress_proxies'];
 const BOOL_FIELDS = ['checkin_enabled', 'keepalive_enabled', 'balance_refresh_enabled', 'session_sticky_enabled',
   'host_discovery', 'queue_per_model'];
 
@@ -2770,7 +2774,7 @@ async function loadConfig() {
       if (!el) continue;
       const v = dig(cfgLoaded, path);
       if (el.type === 'checkbox') el.checked = !!v;
-      else if (Array.isArray(v)) el.value = v.join(', ');
+      else if (Array.isArray(v)) el.value = EGRESS_FIELDS.includes(name) ? v.join('\n') : v.join(', ');
       else if (BOOL_FIELDS.includes(name)) el.value = v ? 'true' : 'false';
       else el.value = v == null ? '' : v;
     }
@@ -2794,6 +2798,11 @@ function collectConfig() {
     const raw = el.value.trim();
     // api_key 例外：空也要提交（清空 = 关鉴权）；其他字段留空表示"沿用现值"。
     if (name === 'api_key') { put(cfgLoaded, path, raw); continue; }
+    // 代理池：空即清空（关掉分片，回到直连）——与 api_key 同口径，留空不表示沿用。
+    if (EGRESS_FIELDS.includes(name)) {
+      put(cfgLoaded, path, raw === '' ? [] : raw.split(/[\n,，\s]+/).map(x => x.trim()).filter(Boolean));
+      continue;
+    }
     if (raw === '') continue;                       // 空 = 沿用现值
     if (ARRAY_FIELDS.includes(name)) {
       put(cfgLoaded, path, raw.split(/[,，\s]+/).filter(Boolean).map(Number));

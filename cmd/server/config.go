@@ -288,6 +288,11 @@ type Config struct {
 		// 缺省 false = fail-closed（无证据不回退，旧行为）。开启时打 WARN 并在
 		// overview 的 egress 摘要里标 catalog_state=stale。
 		CatalogFailOpen bool                     `json:"catalog_fail_open"`
+		// Proxies 出口代理池（2026-12-04）：一行一个代理 URL。
+		// 按账号粘性分片：同一个号永远走同一出口，不同号摊到不同 IP。
+		// 空 = 全部直连。与回退图正交：回退图决定「换哪个区」，
+		// 代理池决定「从哪个 IP 出」。
+		Proxies []string `json:"proxies,omitempty"`
 		Edges           []server.FallbackEdge    `json:"edges"`
 		Mappings        []server.FallbackMapping `json:"mappings"`
 	} `json:"egress"`
@@ -908,6 +913,7 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Schedule.CheckinHours = append([]int(nil), c.Schedule.CheckinHours...)
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
+	cp.Egress.Proxies = append([]string(nil), c.Egress.Proxies...)
 	return &cp
 }
 

@@ -69,7 +69,8 @@
     "max_steps": 2,
     "total_budget": "8s",
     "edges": [],
-    "mappings": []
+    "mappings": [],
+    "proxies": []
   },
   "prompt": {
     "mode": "passthrough",
