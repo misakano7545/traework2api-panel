@@ -142,6 +142,27 @@ func (a *Auth) DeviceIDValue() string {
 	return a.DeviceID
 }
 
+// SoloDeviceSegmentLooksOK 只做**号段体检**，不参与发送逻辑。
+//
+// 2026-12-13 实测（19 个 Trae 号）：16 位数字、1~3 开头的 4 个账号全部正常；
+// 4~9 开头的 6 个、32 位 UUID 的 9 个（含当天新登录的一个）全部持续 4011。
+// dsh-trae-multi v0.13.4 记录了同一现象：UUID 回退/高位号会持续 4011，新号固定
+// 落在 1 开头的 16 位数字区间。这里只用于面板告警（fingerprint），不据此拦截请求。
+func SoloDeviceSegmentLooksOK(id string) bool {
+	if len(id) != 16 {
+		return false
+	}
+	if id[0] < '1' || id[0] > '3' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // DevicePrivateKeyPEMValue 读私钥 PEM。仅供签名链路使用，**不得**写进任何响应。
 func (a *Auth) DevicePrivateKeyPEMValue() string {
 	a.mu.RLock()

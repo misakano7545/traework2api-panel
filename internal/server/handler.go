@@ -1195,12 +1195,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	// 上游明确说是「这个模型/通道不行」（4001 参数、4011 通道限流…，Kind()==ErrNone）时，
+	// 上游明确说是「这个模型/通道不行」（4001 参数、4011 通道限流…）时，
 	// 别再报「账号都不可用」——号是好的，是请求本身被上游拒了。照实回上游的原话。
-	// 实测 2026-09-28：coder 通道 4011 期间，同一账号的 Work 通道照常出正文。
+	// 4011 现在按模型级软冷却处理（见 solosse.go）：全池都撞 4011 时仍回 429 + 上游原话，
+	// 不要退化成「账号都不可用」的 503。
 	if lastErr != nil {
 		var se *upstream.SOLOStreamError
-		if errors.As(lastErr, &se) && se.Kind() == upstream.ErrNone {
+		if errors.As(lastErr, &se) && (se.Kind() == upstream.ErrNone ||
+			(se.Kind() == upstream.ErrSoftRate && se.Code == 4011)) {
 			t := traceFrom(r)
 			tid := ""
 			if t != nil {
