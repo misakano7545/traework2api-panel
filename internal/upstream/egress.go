@@ -109,7 +109,7 @@ func ValidateEgressProxies(raw []string) error {
 func parseEgressProxies(raw []string) ([]egressExit, error) {
 	parsed := make([]egressExit, 0, len(raw))
 	seen := make(map[uint64]bool, len(raw))
-	for _, s := range raw {
+	for i, s := range raw {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
@@ -119,7 +119,10 @@ func parseEgressProxies(raw []string) ([]egressExit, error) {
 		}
 		u, err := url.Parse(s)
 		if err != nil {
-			return nil, fmt.Errorf("出口代理 %q 解析失败: %w", redactProxyString(s), err)
+			// 不能 %w 包装：*url.Error 的 Error() 里带原始 URL，
+			// 而原始串可能写成 host:port:user:pass。这里只报位置与原因类型。
+			_ = err
+			return nil, fmt.Errorf("出口代理第 %d 项解析失败（值已隐藏）", i+1)
 		}
 		switch u.Scheme {
 		case "http", "socks5", "socks5h":
