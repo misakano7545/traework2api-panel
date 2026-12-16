@@ -8,9 +8,13 @@ package main
 //   - catalog_ttl / total_budget 是时长字符串，坏值要报错，不能静默变 0。
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"traework2api/internal/upstream"
 )
 
 func writeCfg(t *testing.T, body string) string {
@@ -87,4 +91,42 @@ func TestEgressIsHot(t *testing.T) {
 	if got := RestartFields(bound, next); len(got) != 0 {
 		t.Fatalf("egress 改动应热生效，却报了重启字段 %v", got)
 	}
+}
+
+// 代理 URL 的密码不能出现在配置校验错误里——它会进启动日志和面板保存响应。
+func TestEgressProxyErrorsRedactPassword(t *testing.T) {
+	const secret = "s3cr3t-do-not-log"
+	cases := []string{
+		fmt.Sprintf(`{"egress":{"proxies":["https://alice:%s@10.0.0.1:8080"]}}`, secret),
+		fmt.Sprintf(`{"egress":{"proxies":["gopher://alice:%s@10.0.0.1:8080"]}}`, secret),
+		fmt.Sprintf(`{"egress":{"proxies":["http://alice:%s@10.0.0.1:8080","http://bob:%s@10.0.0.1:8080"]}}`, secret, secret),
+		fmt.Sprintf(`{"egress":{"proxies":["http://alice:%s@10.0.0.1:badport"]}}`, secret),
+	}
+	for _, body := range cases {
+		_, err := Load(writeCfg(t, body))
+		if err == nil {
+			t.Fatalf("非法代理配置必须报错：%s", body)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("错误信息泄露了代理密码：%v", err)
+		}
+		// 脱敏口径是「保留用户名、抹掉密码」——用户名本身不是秘密。
+		if strings.Contains(err.Error(), "alice:"+secret) || strings.Contains(err.Error(), "bob:"+secret) {
+			t.Fatalf("错误信息回显了 user:pass 原文：%v", err)
+		}
+	}
+}
+
+// url.Parse 的错误文本自带原始 URL；SetEgress 不能把它 %w 出去。
+func TestSetEgressParseErrorHidesRawURL(t *testing.T) {
+	const secret = "s3cr3t-do-not-log"
+	raw := "http://alice:" + secret + "@10.0.0.1:badport"
+	err := upstream.SetEgress([]string{raw})
+	if err == nil {
+		t.Fatal("坏 URL 必须报错")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), raw) {
+		t.Fatalf("SetEgress 错误泄露原始 URL：%v", err)
+	}
+	t.Cleanup(func() { _ = upstream.SetEgress(nil) })
 }

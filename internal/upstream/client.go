@@ -569,6 +569,7 @@ func (c *Client) exchangeV3Locked(a *auth.Auth, host string) error {
 	if err != nil {
 		return err
 	}
+	req = tagEgress(req, a)
 	OAuthHeaders(req)
 	// 这个头缺失上游判 20403；客户端就是发空串，不是省略。
 	req.Header.Set("x-cloudide-token", "")
@@ -592,6 +593,7 @@ func (c *Client) exchangeLegacyLocked(a *auth.Auth, host string) error {
 	if err != nil {
 		return err
 	}
+	req = tagEgress(req, a)
 	OAuthHeaders(req)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -694,6 +696,7 @@ func (c *Client) chatStream(a *auth.Auth, body []byte, header time.Duration) (rc
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	req = tagEgress(req, a)
 	SOLOHeaders(req, a, true)
 	// 请求级首字节定时器：按模型给不同上限（慢推理 600s、快模型 240s）。
 	// 只作用于 Do 阶段；拿到响应头后停表，流式正文仍只受 idle 看门狗约束。
@@ -1162,6 +1165,7 @@ func (c *Client) fetchBatchCatalog(a *auth.Auth) (map[string]catalogMeta, error)
 	if err != nil {
 		return nil, err
 	}
+	req = tagEgress(req, a)
 	SOLOHeaders(req, a, false)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1314,6 +1318,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			lastErr = err
 			continue
 		}
+		req = tagEgress(req, a)
 		SOLOHeaders(req, a, false)
 		data, err := c.doJSON(req)
 		if err != nil {
@@ -1366,6 +1371,7 @@ func (c *Client) CheckinStatus(a *auth.Auth) (checkedIn bool, credits int64, ena
 	if err != nil {
 		return false, 0, false, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1405,6 +1411,7 @@ func (c *Client) CheckinClaim(a *auth.Auth) error {
 	if err != nil {
 		return err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1456,6 +1463,7 @@ func (c *Client) ugPost(a *auth.Auth, path, body string) (code int, msg string, 
 	if err != nil {
 		return 0, "", we, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1567,6 +1575,7 @@ func (c *Client) activityList(a *auth.Auth) ([]activityRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1623,6 +1632,7 @@ func (c *Client) PayIdentity(a *auth.Auth) (identity int, known bool, err error)
 	if err != nil {
 		return 0, false, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -1780,6 +1790,7 @@ func (c *Client) FetchEntUsageFast(a *auth.Auth) (entUsageResponse, error) {
 	if err != nil {
 		return resp, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSONBalance(req)
 	if err != nil {
@@ -1806,6 +1817,7 @@ func (c *Client) fetchEntUsage(a *auth.Auth) (entUsageResponse, error) {
 	if err != nil {
 		return resp, err
 	}
+	req = tagEgress(req, a)
 	UgHeaders(req, a)
 	data, err := c.doJSON(req)
 	if err != nil {
@@ -2217,6 +2229,7 @@ func (c *Client) GetUserInfo(a *auth.Auth) (uid, nickname, enterpriseID string, 
 	if err != nil {
 		return "", "", "", err
 	}
+	req = tagEgress(req, a)
 	OAuthHeaders(req)
 	req.Header.Set("X-Cloudide-Token", a.JWT()) // 读锁快照
 	data, err := c.doJSON(req)

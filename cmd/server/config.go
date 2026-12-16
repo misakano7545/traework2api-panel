@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -287,9 +288,14 @@ type Config struct {
 		// CatalogFailOpen 目录不可用（拉取失败/过期）时仍按 edges 回退。
 		// 缺省 false = fail-closed（无证据不回退，旧行为）。开启时打 WARN 并在
 		// overview 的 egress 摘要里标 catalog_state=stale。
-		CatalogFailOpen bool                     `json:"catalog_fail_open"`
-		Edges           []server.FallbackEdge    `json:"edges"`
-		Mappings        []server.FallbackMapping `json:"mappings"`
+		CatalogFailOpen bool `json:"catalog_fail_open"`
+		// Proxies 出口代理池（2026-12-04）：一行一个代理 URL。
+		// 按账号粘性分片：同一个号永远走同一出口，不同号摊到不同 IP。
+		// 空 = 全部直连。与回退图正交：回退图决定「换哪个区」，
+		// 代理池决定「从哪个 IP 出」。
+		Proxies  []string                 `json:"proxies,omitempty"`
+		Edges    []server.FallbackEdge    `json:"edges"`
+		Mappings []server.FallbackMapping `json:"mappings"`
 	} `json:"egress"`
 
 	// StreamRecovery 流式失败恢复（2026-12-06）。
@@ -856,7 +862,60 @@ func (c *Config) normalize() error {
 	if err := c.validateScheduleHours(); err != nil {
 		return err
 	}
+	if err := validateEgressProxies(c.Egress.Proxies); err != nil {
+		return err
+	}
 	return c.normalizePrompt()
+}
+
+// validateEgressProxies 在配置加载/保存时就拦住非法出口代理，而不是等到
+// 热加载才在日志里发现。与 upstream.SetEgress 的校验规则保持一致
+// （协议白名单、必须带主机），但这里不引 upstream 包，避免 cmd/server 依赖反向。
+func validateEgressProxies(raw []string) error {
+	seen := make(map[string]bool, len(raw))
+	for i, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "http://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			// 不回显原文：原始串可能是 host:port:user:pass，会进日志与面板响应。
+			return fmt.Errorf("egress.proxies 第 %d 项解析失败（值已隐藏）", i+1)
+		}
+		switch u.Scheme {
+		case "http", "socks5", "socks5h":
+		case "https":
+			return fmt.Errorf("egress.proxies: %s 的 https 代理暂未实现，请用 http:// 或 socks5://", redactProxyURL(u))
+		default:
+			return fmt.Errorf("egress.proxies: %s 的协议 %q 不支持（http/socks5/socks5h）", redactProxyURL(u), u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("egress.proxies: %s 缺少主机", redactProxyURL(u))
+		}
+		id := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		if seen[id] {
+			return fmt.Errorf("egress.proxies: %s 重复（同一 scheme+host 只能出现一次）", redactProxyURL(u))
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// redactProxyURL 去掉 userinfo 里的密码。解析失败时不要回显原文——
+// 原始串里可能就是 host:port:user:pass 这种写法，错误信息会进日志和面板响应。
+func redactProxyURL(u *url.URL) string {
+	if u == nil {
+		return "<无法解析的代理 URL>"
+	}
+	cp := *u
+	if cp.User != nil {
+		cp.User = url.User(cp.User.Username())
+	}
+	return cp.String()
 }
 
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词（custom/append 用）。
@@ -908,6 +967,7 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Schedule.CheckinHours = append([]int(nil), c.Schedule.CheckinHours...)
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
+	cp.Egress.Proxies = append([]string(nil), c.Egress.Proxies...)
 	return &cp
 }
 

@@ -22,7 +22,7 @@ import (
 //   - 前端 CFG_RESTART 的每个键必须真的出现在后端 RestartFields 里；
 //   - 每个表单字段是否标「需重启」，由它 CFG_MAP 指向的配置路径是否出现在
 //     RestartFields 决定（schedule.balance_refresh 是后端聚合键，覆盖两个字段）；
-//   - 51 个字段里 13 冷 / 38 热，session_sticky_ttl 必须立即生效。
+//   - 52 个字段里 13 冷 / 39 热，session_sticky_ttl 必须立即生效。
 func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	src, err := os.ReadFile("app.js")
 	if err != nil {
@@ -34,8 +34,8 @@ func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	cfgRestart := parseCFGRestart(t)
 	coldKeys := backendRestartKeys(t)
 
-	if len(cfgMap) != 51 {
-		t.Fatalf("CFG_MAP 应有 51 个字段，实际 %d（表单/映射改动后请同步本测试）", len(cfgMap))
+	if len(cfgMap) != 52 {
+		t.Fatalf("CFG_MAP 应有 52 个字段，实际 %d（表单/映射改动后请同步本测试）", len(cfgMap))
 	}
 
 	// 1) CFG_RESTART 里的键必须是后端真实存在的冷键。
@@ -75,8 +75,8 @@ func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	if cold != 13 {
 		t.Errorf("需重启字段应为 13 个，实际 %d", cold)
 	}
-	if 51-cold != 38 {
-		t.Errorf("立即生效字段应为 38 个，实际 %d", 51-cold)
+	if 52-cold != 39 {
+		t.Errorf("立即生效字段应为 39 个，实际 %d", 52-cold)
 	}
 	if _, ok := cfgRestart["session_sticky_ttl"]; ok {
 		t.Error("session_sticky_ttl 又被标成「需重启」了：它写的是 session_sticky.ttl，" +

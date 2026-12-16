@@ -62,13 +62,23 @@ type headerCaseTransport struct {
 }
 
 func (t *headerCaseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// 分片的键必须在改头名之前取：clientHeaderCase 对未登记的头回落成小写，
+	// 而 Header.Get 只认规范写法（CanonicalMIMEHeaderKey），
+	// 改完再取 Authorization 会拿到空串 —— 所有账号一起落到第 0 片。
+	shardKey := egressKeyOf(r)
 	r2 := r.Clone(r.Context())
 	h := make(http.Header, len(r2.Header))
 	for k, v := range r2.Header {
 		h[clientHeaderCase(k)] = v
 	}
 	r2.Header = h
-	resp, err := t.base.RoundTrip(r2)
+	// 出口分片：配了 egress 就按账号走各自的代理 Transport，
+	// 没配（默认）返回 nil，仍然用这条共享的 base —— 与打补丁前一致。
+	rt := http.RoundTripper(t.base)
+	if tr := egressTransportFor(t.base, shardKey); tr != nil {
+		rt = tr
+	}
+	resp, err := rt.RoundTrip(r2)
 	if err != nil {
 		return nil, err
 	}

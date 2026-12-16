@@ -122,6 +122,15 @@ func dialTLSWithFingerprint(ctx context.Context, network, addr string, fp *tlsFi
 	if err != nil {
 		return nil, err
 	}
+	return handshakeOver(ctx, raw, addr, fp, insecure)
+}
+
+// handshakeOver 在**已经连通的裸连接**上完成 TLS 握手（按指定指纹）。
+//
+// 从 dialTLSWithFingerprint 里拆出来，是因为出口代理必须走
+// 「拨到代理 → CONNECT → 在隧道上握手」这条路（见 egress.go）：
+// 拨号与握手是两件事，中间隔着一次 CONNECT 往返。
+func handshakeOver(ctx context.Context, raw net.Conn, addr string, fp *tlsFingerprint, insecure bool) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr

@@ -116,6 +116,17 @@ func applyUpstream(up *upstream.Client, c *Config) {
 	if err := upstream.SetTLSFingerprint(c.Upstream.TLSFingerprint); err != nil {
 		log.Printf("[upstream] TLS 指纹配置无效，沿用当前档位（%s）: %v", upstream.TLSFingerprintName(), err)
 	}
+	// 出口代理池：空 = 直连。解析失败是原子的（旧池原样保留），日志必须
+	// 如实区分「沿用旧池」和「确实直连」，不能让运维按错日志排查。
+	if err := upstream.SetEgress(c.Egress.Proxies); err != nil {
+		if n := upstream.EgressCount(); n > 0 {
+			log.Printf("[upstream] 出口代理配置无效，继续沿用现有 %d 个出口: %v", n, err)
+		} else {
+			log.Printf("[upstream] 出口代理配置无效，本进程全部直连: %v", err)
+		}
+	} else if n := upstream.EgressCount(); n > 0 {
+		log.Printf("[upstream] 出口分片 %d 个，按账号粘性分配", n)
+	}
 	// agent 基址：显式配置优先，留空回落内置常量；两者都只是「兜底」——
 	// domains.go 的自动发现一旦拿到结果就覆盖它们（见 Client.effectiveAgentBase）。
 	// 这里**必须显式写回**（不能只在非空时赋值）：否则面板里清空该项后，旧值会留在
