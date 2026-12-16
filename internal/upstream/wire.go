@@ -1,12 +1,16 @@
-// wire.go 出站报文的「线上形态」：头名大小写与 HTTP 版本。
+// wire.go 出站报文的「线上形态」：HTTP 版本、头名大小写与回退。
 //
-// 为什么要在 Transport 层做，而不是在 headers.go 里直接写 http.Header 的 map：
-// net/http 的 Header.Set/Get 都走 textproto.CanonicalMIMEHeaderKey，一旦把 key
-// 改成原生客户端的小写写法，仓库里所有 Header.Get("X-App-Id") 就全部读不到了。
-// 在 RoundTrip 里对**副本**改 key，调用方手里的 req 不受影响，读语义保持标准。
+// 2026-12-16 对两版客户端的真实抓包（Trae CN 3.4.37 / Trae 3.6.24，Agent 模式）：
+// 客户端所有出站请求（llm_utils_chat / batch_get_detail_param / TNC …）都是
+// **HTTP/2.0**，没有 Connection: keep-alive（h2 禁止连接级头），头名线上恒小写。
+// 所以主通道改成 x/net/http2，ALPN 恢复成 h2 + http/1.1（见 tls.go）。
 //
-// 只改 key 的拼写，不改值的语义；头顺序仍然是 Go 的字母序（要改顺序得整条自写
-// 报文，成本远高于收益，见 README）。
+// h1 只作回退保留：对端不支持 h2（如测试里的 httptest 服务）或 http:// 明文请求时
+// 走 net/http.Transport，那条路上保留头名大小写映射与 headConn 头序重排。
+//
+// 为什么头名大小写要在 Transport 层改，而不是在 headers.go 里直接写 map：
+// net/http 的 Header.Get 只认规范写法；在 RoundTrip 里对**副本**改 key，
+// 调用方手里的 req 不受影响，读语义保持标准。
 package upstream
 
 import (
@@ -14,15 +18,18 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/net/http2"
 )
 
 // clientUpperHeaders 是 2026-10-30 抓包里**首字母大写**的那几条。
@@ -54,11 +61,144 @@ func clientHeaderCase(name string) string {
 	return lower
 }
 
-// headerCaseTransport 在真正写出前把请求头名改回客户端写法。
+// dialRawFunc 只建立到 addr 的裸连接（TCP 或经出口代理隧道），不做 TLS。
+type dialRawFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// directDial 直连用的裸拨号器。
+func directDial() dialRawFunc {
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return d.DialContext
+}
+
+// newH2Transport 建一条 HTTP/2 出站：DialTLSContext 用 utls 握手，要求协商到 h2。
+//
+// 对端不支持 h2（只谈成 http/1.1 或没 ALPN）时返回 errNoH2，由 wireLink 回退到 h1。
+func newH2Transport(dialRaw dialRawFunc, insecure bool, idle time.Duration) *http2.Transport {
+	return &http2.Transport{
+		// 我们显式写了 Accept-Encoding 并自己解压（decodeBody），不让 http2 插手。
+		DisableCompression: true,
+		IdleConnTimeout:    idle,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			raw, err := dialRaw(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			conn, err := handshakeALPN(ctx, raw, addr, currentTLSFingerprint(), insecure, alpnForWire())
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			cs, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
+			if !ok || cs.ConnectionState().NegotiatedProtocol != "h2" {
+				conn.Close()
+				return nil, errNoH2
+			}
+			return conn, nil
+		},
+	}
+}
+
+// wireLink 一对出站传输：h2 优先，h1 回退（对端只支持 h1 或 http:// 请求）。
+type wireLink struct {
+	h1 *http.Transport
+	h2 *http2.Transport
+	// noH2 记住「确认过只支持 h1」的对端（host:port），后续请求直接走 h1，
+	// 不再先试一次 h2 握手。
+	noH2 sync.Map
+}
+
+func (l *wireLink) CloseIdleConnections() {
+	l.h1.CloseIdleConnections()
+	l.h2.CloseIdleConnections()
+}
+
+// RoundTrip 让 wireLink 满足 http.RoundTripper（egressTransportFor 的返回类型）。
+// 生产路径由 headerCaseTransport 调 roundTrip 并显式传响应头超时；这里只用默认 0。
+func (l *wireLink) RoundTrip(req *http.Request) (*http.Response, error) {
+	return l.roundTrip(req, 0)
+}
+
+func (l *wireLink) isH1Only(host string) bool {
+	_, ok := l.noH2.Load(host)
+	return ok
+}
+
+// roundTrip 选通道发请求。headerTimeout > 0 时同时管「等响应头」超时：
+// net/http.Transport 有 ResponseHeaderTimeout 字段，x/net/http2.Transport 没有，
+// 统一在这里用定时器 + context 取消实现（拿到响应头即停表，不影响后面的流式正文）。
+func (l *wireLink) roundTrip(req *http.Request, headerTimeout time.Duration) (*http.Response, error) {
+	if req.URL.Scheme == "https" && !l.isH1Only(req.URL.Host) {
+		resp, err := roundTripWithHeaderTimeout(l.h2, req, headerTimeout)
+		if err == nil || !errors.Is(err, errNoH2) {
+			return resp, err
+		}
+		// 对端不支持 h2：记住它，本次改用 h1 重发。
+		l.noH2.Store(req.URL.Host, struct{}{})
+	}
+	return roundTripWithHeaderTimeout(l.h1, req, headerTimeout)
+}
+
+// cancelOnCloseBody 在响应体关闭时补调 cancel，回收为响应头超时建的 ctx。
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
+// roundTripWithHeaderTimeout 给 RoundTrip 套一个「响应头超时」定时器。
+//
+// 关键：拿到响应头后只停表，不能 cancel —— 请求 ctx 还挂着响应体（SSE 长流）。
+// 成功时把 cancel 挂到 Body.Close 上回收；失败时直接 cancel。
+func roundTripWithHeaderTimeout(rt http.RoundTripper, req *http.Request, d time.Duration) (*http.Response, error) {
+	if d <= 0 {
+		return rt.RoundTrip(req)
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	timer := time.AfterFunc(d, cancel)
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, err
+	}
+	timer.Stop()
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// headerCaseTransport 在真正写出前改请求头名、选 h2/h1 通道、选出口分片。
 //
 // 它不改调用方持有的 *http.Request：Clone 出来的是副本，Header 已深拷贝。
 type headerCaseTransport struct {
 	base *http.Transport
+
+	directOnce sync.Once
+	direct     *wireLink
+
+	hdrMu      sync.RWMutex
+	hdrTimeout time.Duration
+}
+
+func (t *headerCaseTransport) directLink() *wireLink {
+	t.directOnce.Do(func() {
+		insecure := t.base.TLSClientConfig != nil && t.base.TLSClientConfig.InsecureSkipVerify
+		t.direct = &wireLink{
+			h1: t.base,
+			h2: newH2Transport(directDial(), insecure, t.base.IdleConnTimeout),
+		}
+	})
+	return t.direct
+}
+
+func (t *headerCaseTransport) headerTimeout() time.Duration {
+	t.hdrMu.RLock()
+	defer t.hdrMu.RUnlock()
+	return t.hdrTimeout
 }
 
 func (t *headerCaseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -72,13 +212,22 @@ func (t *headerCaseTransport) RoundTrip(r *http.Request) (*http.Response, error)
 		h[clientHeaderCase(k)] = v
 	}
 	r2.Header = h
-	// 出口分片：配了 egress 就按账号走各自的代理 Transport，
-	// 没配（默认）返回 nil，仍然用这条共享的 base —— 与打补丁前一致。
-	rt := http.RoundTripper(t.base)
-	if tr := egressTransportFor(t.base, shardKey); tr != nil {
-		rt = tr
+	// 出口分片：配了 egress 就按账号走各自的分片（h1+h2 一对），
+	// 没配（默认）返回 nil，仍然用直连 link —— 与打补丁前一致。
+	var (
+		resp *http.Response
+		err  error
+	)
+	if eg := egressTransportFor(t.base, shardKey); eg != nil {
+		wl, ok := eg.(*wireLink)
+		if !ok {
+			// egressFailTransport 之类的失败关闭实现：原样把错误交出去，绝不回落到直连。
+			return eg.RoundTrip(r2)
+		}
+		resp, err = wl.roundTrip(r2, t.headerTimeout())
+	} else {
+		resp, err = t.directLink().roundTrip(r2, t.headerTimeout())
 	}
-	resp, err := rt.RoundTrip(r2)
 	if err != nil {
 		return nil, err
 	}
@@ -155,24 +304,29 @@ func (b *decodedBody) Close() error {
 //
 // setHeaderTimeout 原先靠 `hc.Transport.(*http.Transport)` 断言直接改字段；
 // 包一层之后那个断言会失败，配置热改就会静默失效。走接口，两种形态都能命中。
+// h1 写进 base 字段（net/http 自己读）；h2 没有该字段，由 headerCaseTransport 记一份
+// 在 roundTrip 里统一套定时器。
 func (t *headerCaseTransport) SetResponseHeaderTimeout(d time.Duration) {
+	t.hdrMu.Lock()
+	t.hdrTimeout = d
+	t.hdrMu.Unlock()
 	t.base.ResponseHeaderTimeout = d
 }
 
 // newWireTransport 建一个「报文形态贴近官方客户端」的 Transport。
 //
-// 两件事在这里一起定：
-//   - 关掉 HTTP/2（客户端抓包里是 HTTP/1.1 + Connection: keep-alive，而 http2
-//     明确拒绝 Connection 头）。TLSNextProto 给一个非 nil 的空 map 就禁用 h2。
-//   - TLS 握手改走 utls 的浏览器指纹（见 tls.go）。用 DialTLSContext 接管后，
-//     http.Transport 不再自己做 TLS，返回的必须是已握手的连接。
+//   - https 走 HTTP/2（x/net/http2 + utls ClientHello，ALPN h2+http/1.1）；
+//   - h1 回退通道保留 net/http.Transport，显式关掉它的自动 h2（TLSNextProto 置空），
+//     握手走 dialTLSH1WithFingerprint（ALPN 只 offer http/1.1）。
 func newWireTransport(base *http.Transport) *headerCaseTransport {
+	// 显式禁用 net/http 自带的 h2：h2 统一由 wireLink.h2（x/net/http2）走，
+	// 这样 h1 与 h2 的握手 ALPN、指纹、DialTLSContext 各自可控。
 	base.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	base.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// 接管握手后 Transport 不再看 TLSClientConfig，这里必须自己继承它的
 		// InsecureSkipVerify，否则测试里挂自签证书会直接验签失败。
 		insecure := base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify
-		return dialTLSWithFingerprint(ctx, network, addr, currentTLSFingerprint(), insecure)
+		return dialTLSH1WithFingerprint(ctx, network, addr, currentTLSFingerprint(), insecure)
 	}
-	return &headerCaseTransport{base: base}
+	return &headerCaseTransport{base: base, hdrTimeout: base.ResponseHeaderTimeout}
 }

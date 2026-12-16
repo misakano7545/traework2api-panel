@@ -21,6 +21,7 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -103,20 +104,52 @@ func currentTLSFingerprint() *tlsFingerprint {
 	return tlsFP
 }
 
-// alpnForWire 出站 ALPN。
+// alpnForWire 出站 ALPN：h2 + http/1.1（2026-12-16 抓包，两版客户端所有
+// api*.mchost.guru / trae.* / *.trae.ai 请求都是 HTTP/2.0）。
 //
-// 客户端是 HTTP/1.1（抓包里带 Connection: keep-alive），而本仓关掉了 h2
-// （见 newWireTransport）。浏览器默认 offer 的是 h2 + http/1.1，真协商到 h2
-// 就会用 h1 报文去说 h2，直接坏掉 —— 所以必须收窄成只有 http/1.1。
-//
-// 代价：JA4 的 ALPN 段与真浏览器不同（Chrome 是 h2,http/1.1）。这是「能跑」
-// 与「完全一致」之间必须选一个，功能优先。
-func alpnForWire() []string { return []string{"http/1.1"} }
+// h1 回退（对端不支持 h2 时）不能 offer h2，否则协商到 h2 却用 h1 报文发会直接坏，
+// 那条路单独走 alpnForH1。
+func alpnForWire() []string { return []string{"h2", "http/1.1"} }
 
-// dialTLSWithFingerprint 用指定指纹建一条已握手的 TLS 连接。
+// alpnForH1 只给 HTTP/1.1 回退通道用的 ALPN（h1 报文 + Connection 头）。
+func alpnForH1() []string { return []string{"http/1.1"} }
+
+// errNoH2 对端没协商到 h2（不支持 h2 或只谈成 http/1.1）。h2 通道据此回退到 h1。
+var errNoH2 = errors.New("upstream: peer did not negotiate h2")
+
+// h2Conn 给 utls 连接补一个 crypto/tls.ConnectionState 形状的方法。
 //
-// fp 为 nil 时走 Go 原生 crypto/tls（此时由 http.Transport 自己的
-// DialTLSContext 逻辑处理更合适，这条分支只给测试与回退兜底用）。
+// x/net/http2 的 Transport 用 `interface{ ConnectionState() tls.ConnectionState }`
+// 取 TLS 状态填 Response.TLS（见 http2.Transport 注释）；utls.Conn 的
+// ConnectionState 返回的是 utls.ConnectionState，类型对不上，所以单独包一层。
+type h2Conn struct {
+	net.Conn
+	state tls.ConnectionState
+}
+
+func (c *h2Conn) ConnectionState() tls.ConnectionState { return c.state }
+
+// tlsStateFromUTLS 把 utls 的握手状态转成 crypto/tls 形态（只填 http2 用得到的那几项）。
+func tlsStateFromUTLS(s utls.ConnectionState) tls.ConnectionState {
+	return tls.ConnectionState{
+		Version:                     s.Version,
+		HandshakeComplete:           s.HandshakeComplete,
+		DidResume:                   s.DidResume,
+		CipherSuite:                 s.CipherSuite,
+		NegotiatedProtocol:          s.NegotiatedProtocol,
+		NegotiatedProtocolIsMutual:  s.NegotiatedProtocolIsMutual,
+		ServerName:                  s.ServerName,
+		PeerCertificates:            s.PeerCertificates,
+		VerifiedChains:              s.VerifiedChains,
+		SignedCertificateTimestamps: s.SignedCertificateTimestamps,
+		OCSPResponse:                s.OCSPResponse,
+		TLSUnique:                   s.TLSUnique,
+	}
+}
+
+// dialTLSWithFingerprint 用指定指纹建一条已握手的 TLS 连接（ALPN = h2 + http/1.1）。
+//
+// fp 为 nil 时走 Go 原生 crypto/tls（这条分支只给测试与回退兜底用）。
 func dialTLSWithFingerprint(ctx context.Context, network, addr string, fp *tlsFingerprint, insecure bool) (net.Conn, error) {
 	raw, err := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
 	if err != nil {
@@ -125,26 +158,45 @@ func dialTLSWithFingerprint(ctx context.Context, network, addr string, fp *tlsFi
 	return handshakeOver(ctx, raw, addr, fp, insecure)
 }
 
-// handshakeOver 在**已经连通的裸连接**上完成 TLS 握手（按指定指纹）。
+// dialTLSH1WithFingerprint 同 dialTLSWithFingerprint，但 ALPN 只 offer http/1.1。
+// 给 net/http.Transport（HTTP/1.1 回退通道 / 明文测试服务）用。
+func dialTLSH1WithFingerprint(ctx context.Context, network, addr string, fp *tlsFingerprint, insecure bool) (net.Conn, error) {
+	raw, err := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return handshakeALPN(ctx, raw, addr, fp, insecure, alpnForH1())
+}
+
+// handshakeOver 在**已经连通的裸连接**上完成 TLS 握手（按指定指纹，ALPN = h2 + http/1.1）。
 //
 // 从 dialTLSWithFingerprint 里拆出来，是因为出口代理必须走
 // 「拨到代理 → CONNECT → 在隧道上握手」这条路（见 egress.go）：
 // 拨号与握手是两件事，中间隔着一次 CONNECT 往返。
 func handshakeOver(ctx context.Context, raw net.Conn, addr string, fp *tlsFingerprint, insecure bool) (net.Conn, error) {
+	return handshakeALPN(ctx, raw, addr, fp, insecure, alpnForWire())
+}
+
+// handshakeALPN 是握手的本体：握手后协商到 h2 就返回带 ConnectionState 的连接，
+// 否则按 h1 包装（headConn 负责头顺序重排，仅 h1 需要）。
+func handshakeALPN(ctx context.Context, raw net.Conn, addr string, fp *tlsFingerprint, insecure bool, alpn []string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
 	}
 	if fp == nil {
-		c := tls.Client(raw, &tls.Config{ServerName: host, InsecureSkipVerify: insecure, MinVersion: tls.VersionTLS12})
+		c := tls.Client(raw, &tls.Config{ServerName: host, InsecureSkipVerify: insecure, MinVersion: tls.VersionTLS12, NextProtos: alpn})
 		if err := c.HandshakeContext(ctx); err != nil {
 			raw.Close()
 			return nil, err
 		}
+		if st := c.ConnectionState(); st.NegotiatedProtocol == "h2" {
+			return c, nil
+		}
 		// 包一层：握手完成后第一次 Write 就是 HTTP 报文头，在那一层重排顺序。
 		return newHeadConn(c, realmForHost(host)), nil
 	}
-	spec, err := specWithALPN(fp, alpnForWire())
+	spec, err := specWithALPN(fp, alpn)
 	if err != nil {
 		raw.Close()
 		return nil, err
@@ -162,6 +214,9 @@ func handshakeOver(ctx context.Context, raw net.Conn, addr string, fp *tlsFinger
 	if err := u.HandshakeContext(ctx); err != nil {
 		raw.Close()
 		return nil, err
+	}
+	if st := u.ConnectionState(); st.NegotiatedProtocol == "h2" {
+		return &h2Conn{Conn: u, state: tlsStateFromUTLS(st)}, nil
 	}
 	return newHeadConn(u, realmForHost(host)), nil
 }

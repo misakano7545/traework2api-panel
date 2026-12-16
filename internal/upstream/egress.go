@@ -63,8 +63,8 @@ var (
 	// 分片 Transport 缓存键是「出口 id + base 指纹」：不同 base（聊天 / 余额 /
 	// 发现各自有超时与连接池参数）绝不能共用同一条 Transport，否则先建的那条
 	// 会把自己的 ResponseHeaderTimeout 套到别的请求上。
-	egressShard     map[egressShardKey]*http.Transport
-	egressAnonShard map[egressShardKey]*http.Transport
+	egressShard     map[egressShardKey]*wireLink
+	egressAnonShard map[egressShardKey]*wireLink
 	egressBind      map[string]uint64    // 账号键 → 出口 id（粘性绑定）
 	egressOwner     map[uint64]string    // 出口 id → 账号键（反查，防一号多片/多号同片）
 	egressBad       map[uint64]time.Time // 出口故障冷却截止
@@ -86,8 +86,8 @@ func init() {
 }
 
 func egressResetLocked() {
-	egressShard = map[egressShardKey]*http.Transport{}
-	egressAnonShard = map[egressShardKey]*http.Transport{}
+	egressShard = map[egressShardKey]*wireLink{}
+	egressAnonShard = map[egressShardKey]*wireLink{}
 	egressBind = map[string]uint64{}
 	egressOwner = map[uint64]string{}
 	egressBad = map[uint64]time.Time{}
@@ -492,7 +492,10 @@ func egressRanking(key string) []egressExit {
 
 // shardTransport 克隆一条 Transport，把它的拨号换成「穿隧道 + utls 握手」。
 // ex 与 gen 是创建时的不可变快照：热更新后旧连接继续走旧出口，不串代。
-func shardTransport(base *http.Transport, ex egressExit, gen uint64) *http.Transport {
+//
+// 返回一对 h1+h2（wireLink）：h2 是主通道（与直连一致，ALPN h2+http/1.1），
+// h1 回退通道只 offer http/1.1，两边都经同一个出口隧道拨号。
+func shardTransport(base *http.Transport, ex egressExit, gen uint64) *wireLink {
 	tr := base.Clone()
 	insecure := base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify
 
@@ -510,7 +513,7 @@ func shardTransport(base *http.Transport, ex egressExit, gen uint64) *http.Trans
 		// 握手阶段也要响应 context 取消：否则下游等 20s deadline，请求已经没人要了。
 		done := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() { raw.Close(); close(done) })
-		conn, err := handshakeOver(ctx, raw, addr, currentTLSFingerprint(), insecure)
+		conn, err := handshakeALPN(ctx, raw, addr, currentTLSFingerprint(), insecure, alpnForH1())
 		if err != nil {
 			stop()
 			raw.Close()
@@ -521,7 +524,10 @@ func shardTransport(base *http.Transport, ex egressExit, gen uint64) *http.Trans
 		}
 		return conn, nil
 	}
-	return tr
+	h2 := newH2Transport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialExit(ctx, addr, ex, gen)
+	}, insecure, base.IdleConnTimeout)
+	return &wireLink{h1: tr, h2: h2}
 }
 
 // dialExit 只用指定出口。失败就把它打进冷却，但只回写同代状态；

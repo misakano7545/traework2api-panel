@@ -48,9 +48,8 @@ var ahaSpec = &utls.ClientHelloSpec{
 		}},
 		&utls.GenericExtension{Id: 11, Data: []byte{0x01, 0x00}}, // ec_point_formats: uncompressed
 		&utls.GenericExtension{Id: 35, Data: []byte{}},            // session_ticket
-		// ALPN 在抓包里是 h2 + http/1.1。本仓关了 h2（见 wire.go），
-		// 所以运行时会被 specWithALPN 覆盖成只有 http/1.1 —— 这是唯一的有意偏差，
-		// 理由见 tls.go 的 alpnForWire。
+		// ALPN 在抓包里是 h2 + http/1.1。2026-12-16 起主通道走 h2（见 wire.go），
+		// 这份值原样生效；h1 回退通道由 alpnForH1 收窄成只有 http/1.1。
 		&utls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
 		&utls.GenericExtension{Id: 5, Data: []byte{0x01, 0x00, 0x00, 0x00, 0x00}}, // status_request
 		&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{

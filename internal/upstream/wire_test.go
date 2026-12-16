@@ -3,6 +3,7 @@ package upstream
 import (
 	"bufio"
 	"compress/gzip"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -247,8 +248,65 @@ func TestHeaderCaseTransportLeavesRequestIntact(t *testing.T) {
 	}
 }
 
-// h2 必须关掉：客户端是 HTTP/1.1 + Connection: keep-alive，而 http2 明确拒绝
-// Connection 头。这条测试钉住 TLSNextProto 被置空的事实。
+
+// 主通道必须是 HTTP/2：2026-12-16 抓包两版客户端所有出站请求都是 HTTP/2.0，
+// 头名线上恒小写、没有 Connection 头。这条用 httptest 开了 h2 的服务端钉住。
+func TestWireTransportUsesH2(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("服务端收到的协议=%s，期望 HTTP/2", r.Proto)
+		}
+		if r.Header.Get("Connection") != "" {
+			t.Errorf("h2 请求不该带 Connection 头")
+		}
+		_, _ = w.Write([]byte("pong"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr := newWireTransport(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
+	cl := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/agent/v3/llm_utils_chat", strings.NewReader(`{}`))
+		req.Header.Set("X-App-Id", "app")
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatalf("第 %d 次请求失败: %v", i+1, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.Proto != "HTTP/2.0" {
+			t.Fatalf("第 %d 次协议=%s，期望 HTTP/2.0", i+1, resp.Proto)
+		}
+	}
+}
+
+// 对端不支持 h2 时必须回退到 HTTP/1.1 而不是坏掉（旧的 h1 测试服务仍可用）。
+func TestWireTransportFallsBackToH1(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("回退服务端收到的协议=%s，期望 HTTP/1.1", r.Proto)
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.StartTLS() // 不开 EnableHTTP2
+	defer srv.Close()
+
+	tr := newWireTransport(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
+	cl := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+	resp, err := cl.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("h1 回退请求失败: %v", err)
+	}
+	resp.Body.Close()
+	if resp.Proto != "HTTP/1.1" {
+		t.Fatalf("协议=%s，期望 HTTP/1.1", resp.Proto)
+	}
+}
+
+// h1 回退通道上必须关掉 net/http 自带的 h2：h2 统一由 wireLink.h2（x/net/http2）走，
+// 这样两条通道的 ALPN、指纹与 DialTLSContext 各自可控（主通道见 TestWireTransportUsesH2）。
 func TestNewWireTransportDisablesH2(t *testing.T) {
 	tr := newWireTransport(&http.Transport{})
 	if tr.base.TLSNextProto == nil {

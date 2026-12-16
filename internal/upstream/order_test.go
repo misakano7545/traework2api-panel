@@ -152,27 +152,37 @@ func TestWireTransportHeaderOrderEndToEnd(t *testing.T) {
 	}
 	defer ln.Close()
 
+	// 主通道先试 h2：这个裸 TLS listener 没配 ALPN，h2 握手拿不到 h2 会被关掉、
+	// 回退到 h1 再连一次。所以 listener 要循环 accept，只收「以 HTTP 方法开头」的那条。
 	got := make(chan string, 1)
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			got <- ""
-			return
-		}
-		defer c.Close()
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		var b strings.Builder
-		buf := make([]byte, 4096)
-		for !strings.Contains(b.String(), "\r\n\r\n") {
-			n, err := c.Read(buf)
-			if n > 0 {
-				b.Write(buf[:n])
-			}
+		for {
+			c, err := ln.Accept()
 			if err != nil {
-				break
+				return
 			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				var b strings.Builder
+				buf := make([]byte, 4096)
+				for !strings.Contains(b.String(), "\r\n\r\n") {
+					n, err := c.Read(buf)
+					if n > 0 {
+						b.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				if s := b.String(); looksLikeRequestHead([]byte(s)) {
+					select {
+					case got <- s:
+					default:
+					}
+				}
+			}(c)
 		}
-		got <- b.String()
 	}()
 
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: newWireTransport(&http.Transport{

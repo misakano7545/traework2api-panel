@@ -45,8 +45,12 @@ const (
 	//   注意 product.json 里的 traeVersionCode=20250325 是**死值**，客户端实际发的是运行时
 	//   下发的 20260924 —— 在整个安装目录 grep 20260924 零命中，静态扫不出来，只有抓包有。
 	// 版本号字符串本身不换表（20260811 与 20260924 实测同表），但它是身份指纹，跟着客户端对齐。
-	IdeVersion     = "3.4.11"
-	IdeVersionCode = "20260924"
+	//
+	// 2026-12-16 复抓本机 Trae CN 3.4.37（build 2.3.118797，Agent 模式 llm_utils_chat）：
+	//   x-app-version / x-ide-version = 3.4.37，两个 version-code 都是 20261124（app-version 同值）。
+	//   国际版 Trae 3.6.24 同批抓包：x-app-version / x-ide-version = 3.6.24，版本码 20261110。
+	IdeVersion     = "3.4.37"
+	IdeVersionCode = "20261124"
 	// DeviceBrand / OSVersion 是**兜底值**：官方客户端读真机（实测这台机器上发的是
 	// "OpenStack Compute" / "Windows Server 2022 Standard"）。账号没记真机信息时用这两个，
 	// 由 upstream.device_brand / os_version 或 SetIdentity 覆盖成真实值。
@@ -143,12 +147,14 @@ const (
 	UgHostIntl = "https://api-sg-central.trae.ai"
 	// DefaultConfigNameIntl 国际版的旗舰/默认模型（别名与空 model 都落到它）。
 	DefaultConfigNameIntl = "gpt-5.2"
-	// 国际版身份版本组，2026-10-30 抓包实测（国际客户端 Agent 真请求）：
-	//   x-ide-version = 3.6.4（= product.json appVersion），x-ide-version-code =
-	//   x-app-version-code = 20260924，package-type = stable_i18n，X-SS-DP = 677332。
-	//   国际版 x-app-version 发的是字面量 "default"（国内版发版本号）。
-	IdeVersionIntl     = "3.6.4"
-	IdeVersionCodeIntl = "20260924"
+	// 国际版身份版本组。2026-12-16 抓包本机 Trae 3.6.24（Agent 模式 llm_utils_chat）：
+	//   x-app-version = x-ide-version = app-version = 3.6.24，
+	//   x-app-version-code = x-ide-version-code = 20261110，
+	//   package-type = stable_i18n，X-SS-DP = 677332。
+	// （旧版 2026-10-30 的客户端发 x-ide-version 3.6.4、版本码 20260924、
+	//   x-app-version 字面量 "default"；新版都改回真版本号了。）
+	IdeVersionIntl     = "3.6.24"
+	IdeVersionCodeIntl = "20261110"
 )
 
 // SlotRoute 走租户自定义槽位的模型：config_name 指槽位、model 指槽位里具体那个上游模型。

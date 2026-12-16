@@ -78,8 +78,8 @@ func TestAhaSpecShapeMatchesCapture(t *testing.T) {
 	if extCount < 16 || extCount > 18 {
 		t.Errorf("扩展总数=%d，应在 16~18 之间（抓包 18，我们少了 padding）", extCount)
 	}
-	if len(alpn) != 1 || alpn[0] != "http/1.1" {
-		t.Errorf("ALPN=%v want [http/1.1]", alpn)
+	if len(alpn) != 2 || alpn[0] != "h2" || alpn[1] != "http/1.1" {
+		t.Errorf("ALPN=%v want [h2 http/1.1]", alpn)
 	}
 	// aha 不该有 PQ 混合曲线（4588），那是 Chromium 的特征。
 	for _, g := range groups {

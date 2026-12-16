@@ -166,15 +166,15 @@ func TestTLSFingerprintIsBrowserShaped(t *testing.T) {
 	// 三条结构判据，任何一条不满足都说明退回脚本栈了：
 	//   - GREASE 占位必须有（crypto/tls 一个都不发）；
 	//   - 扩展数要够多（Go 只有 10 个，浏览器 15+）；
-	//   - ALPN 必须被收窄成 http/1.1（否则会协商到 h2，h1 报文直接坏）。
+	//   - ALPN 必须是 h2 + http/1.1（2026-12-16 抓包客户端走 HTTP/2）。
 	if !hasGREASE(suites) {
 		t.Error("ClientHello 里没有 GREASE —— 这是 crypto/tls 的特征，不是浏览器")
 	}
 	if extCount < 12 {
 		t.Errorf("扩展只有 %d 个，浏览器系不会这么少", extCount)
 	}
-	if len(alpn) != 1 || alpn[0] != "http/1.1" {
-		t.Errorf("ALPN 必须收窄成只有 http/1.1（否则协商到 h2 会坏），得到 %v", alpn)
+	if len(alpn) != 2 || alpn[0] != "h2" || alpn[1] != "http/1.1" {
+		t.Errorf("ALPN 应为 [h2 http/1.1]（客户端是 HTTP/2），得到 %v", alpn)
 	}
 }
 
@@ -206,16 +206,17 @@ func TestTLSFingerprintCanFallBackToGo(t *testing.T) {
 }
 
 // 换了指纹也必须能真握手、真发 HTTP/1.1 请求 —— 不能只对齐特征把功能搞坏。
+// 这里走 h1 回退握手（ALPN 只 offer http/1.1）：服务端虽支持 h2，也只谈成 h1。
 func TestTLSFingerprintHandshakeStillWorks(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "proto=%s", r.Proto)
 	}))
-	srv.EnableHTTP2 = true // 服务端支持 h2，用来证明我们只落到 h1
+	srv.EnableHTTP2 = true // 服务端支持 h2，用来证明 h1 回退只落到 h1
 	srv.StartTLS()
 	defer srv.Close()
 
 	addr := strings.TrimPrefix(srv.URL, "https://")
-	conn, err := dialTLSWithFingerprint(context.Background(), "tcp", addr, currentTLSFingerprint(), true)
+	conn, err := dialTLSH1WithFingerprint(context.Background(), "tcp", addr, currentTLSFingerprint(), true)
 	if err != nil {
 		t.Fatalf("uTLS 握手失败: %v", err)
 	}

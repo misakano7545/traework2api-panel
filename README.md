@@ -677,7 +677,7 @@ Spearman 相关系数（真按档位调档应该接近 `+1`）。14 个会思考
   `log.snssdk.com/service/2/app_alert_check/` 实测只回 `{"message":"success"}`，取不到版本。
 - **冒充最新版能请求到模型，但没有收益**：用 `0.1.52 / 20260821` 的身份发 `kimi-k3` 拿到
   `HTTP 200` 出流，可模型表与门控跟 `20260811` 逐字一致；上游也不校验版本码（`1.0.0 / 20261231`
-  照收）。`constants.go` 现在跟官方客户端实测值走（`3.4.11 / 20260924`，2026-10-30 抓包），
+  照收）。`constants.go` 现在跟官方客户端实测值走（2026-12-16 抓包：`3.4.37 / 20261124`；国际 `3.6.24 / 20261110`），
   理由只有一个：**身份指纹一致性**，不是功能需要。
 - 复跑矩阵（只读，6 个请求 + 一发 k3）：
   `TW2A_PROBE_VERCODE=1 go test ./internal/upstream -run TestProbeLiveVersionCode -v`
@@ -690,14 +690,15 @@ Spearman 相关系数（真按档位调档应该接近 `+1`）。14 个会思考
 
 | 面 | 客户端实测 | 旧实现 |
 |---|---|---|
-| User-Agent | `Mozilla/5.0 … TraeCN/1.107.1 Chrome/142.0.7444.235 Electron/39.2.7 Safari/537.36`（INTL 品牌段是 `Trae/`） | `Trae/0.1.50` |
+| User-Agent | 2026-12-16 抓包：harness（chat / batch 模型表）发 `TraeClient/TTNet`；只有 IDE 直发的单条 `get_detail_param` 仍是 `Mozilla/5.0 … TraeCN/1.107.1 Chrome/142.0.7444.235 Electron/39.2.7 Safari/537.36`（INTL 品牌段是 `Trae/`） | `Trae/0.1.50` |
 | `Accept` | `*/*`（流靠 body `stream:true`） | `text/event-stream` |
-| `x-app-version` | 国内 `3.4.11`；国际字面量 `default` | 恒 `default` |
-| `x-ide-version` | `3.4.11` / `3.6.4`（= product.json appVersion） | `0.1.50` / `1.0.2` |
+| `x-app-version` | 国内 `3.4.37`；国际 `3.6.24`（旧版 2026-10-30 国际是字面量 `default`，新版改为真版本号） | 恒 `default` |
+| `x-ide-version` | `3.4.37` / `3.6.24`（= product.json appVersion），版本码 `20261124` / `20261110` | `0.1.50` / `1.0.2` |
 | `x-cloudide-token` / `x-uid` | **不发** | 发了 |
-| aha 五件套 | `x-harness:1` / `x-agent-host-type:0` / `x-bridge-transport:aha` / `x-lgw-req-sdk-type:3` / `package-type` | 缺 |
-| ug 族 | 国内 `stable_cn` + `x-lscbd-*` + `x-user-region:CN` + `X-SS-DP:787976`；国际 `stable_i18n` + `X-SS-DP:677332`（**无** lscbd / region） | 缺 |
-| trace | `x-custom-trace-id` + `traceparent`(00-) + `x-flow-traceparent`(04-) + `x-request-id: req_<uuid>` | 缺 |
+| 传输协议 | 两区客户端都是 **HTTP/2.0**（头名恒小写、无 `Connection` 头、无头顺序概念） | HTTP/1.1 + `Connection: keep-alive` |
+| aha 五件套 | `x-harness:1` / `x-agent-host-type:0` / `x-bridge-transport:aha` / `x-lgw-req-sdk-type:3` / `package-type`（2026-12-16：`x-harness` 两区都发） | 缺 |
+| ug 族 | 国内 `stable_cn` + `x-lscbd-*` + `x-user-region:CN` + `X-SS-DP:787976`；国际 `stable_i18n` + `X-SS-DP:677332` + `x-user-region:SG` + `store-country-code:kr` + `store-country-code-src:uid`（**无** lscbd） | 缺 |
+| trace | `x-custom-trace-id` + `traceparent`(00-) + `x-flow-traceparent`(04-) + `x-request-id: req_<uuid>` + `x-requested-at-ms`（毫秒时间戳）；2026-12-16：两区都发 `traceparent` | 缺 |
 
 **坑（花了一次联调才定位）**：`x-request-pin` 与 `x-requested-at` 是客户端**加密载荷**的
 伴随头 —— 客户端发 `llm_utils_chat` 时 body 是 X-Medusa/X-Helios 包着的 base64 密文。
@@ -718,14 +719,14 @@ Spearman 相关系数（真按档位调档应该接近 `+1`）。14 个会思考
 |---|---|---|
 | `Referer` | 逻辑域名 + 同 path：CN `https://trae-api-cn.mchost.guru/…`、INTL `https://coresg-normal.trae.ai/…`。**不是**传输域名 `api5-normal(.alisg).mchost.guru` | 此前零实现 → `soloReferer` + `RefererBaseCN/Intl` |
 | `sec-fetch-*` | chat 与模型表都发 | 原先只有 `UgHeaders` 有 |
-| `app-version` | 独立头：CN `3.4.11`、INTL `3.6.4`。与 `x-app-version` 是两个头（INTL 的 `x-app-version` 反而是 `default`） | 补 |
+| `app-version` | 独立头：CN `3.4.37`、INTL `3.6.24`。与 `x-app-version` 是两个头（2026-12-16 起两区同值；旧版 INTL 的 `x-app-version` 是 `default`） | 补 |
 | `x-tt-trace-id` | `00-<32hex>-<16hex>-01`，第二段 = 第一段前 16 位，末 4 位恒 `ffff` | 补（`soloTtTraceID`） |
-| `Connection` | `keep-alive` | 补；同时**关掉 HTTP/2**（h2 拒绝 Connection 头，客户端本来就是 h1） |
-| 头名大小写 | 只有 `Host / Connection / Content-Length / Referer / X-SS-DP / X-Helios / X-Medusa / X-Neptune` 首字母大写，其余**全小写** | Go 的 `Header.Set` 会把 `x-os-version` 规范成 `X-Os-Version`、`X-SS-DP` 成 `X-Ss-Dp` → Transport 层改写副本 |
-| `request-traffic-type` | **只有国际发**，CN 的 chat 与模型表都没有 | 改成仅 INTL |
-| `traceparent` | CN 有；INTL 只有 `x-flow-traceparent` | 改成仅 CN |
-| `x-harness` | CN 有，INTL 无 | 改成仅 CN |
-| `x-trae-request-id` | INTL chat 独有（uuidv4） | 补 |
+| `Connection` | 2026-12-16 抓包：客户端是 HTTP/2.0，**不发** `Connection` | 改为 h2 主通道 + h1 回退；h2 禁止连接级头，`Connection` 已删除 |
+| 头名大小写 | h2 线上恒小写（HPACK）；h1 回退才需要大小写表：`Host / Connection / Content-Length / Referer / X-SS-DP / X-Helios / X-Medusa / X-Neptune` 首字母大写，其余全小写 | Transport 层改写副本（仅 h1） |
+| `request-traffic-type` | 2026-12-16 抓包：**两区都不发**（旧版 INTl 才有） | 删除 |
+| `traceparent` | 2026-12-16 抓包：两区都发 | 改为两区都发 |
+| `x-harness` | 2026-12-16 抓包：两区都发 `1` | 改为两区都发 |
+| `x-trae-request-id` | 2026-12-16 抓包：**两区都不发** | 删除 |
 | `Accept-Encoding` | `gzip, deflate, br, zstd` | 四值完整复刻（解压见下） |
 
 **Accept-Encoding 的坑**：`net/http` 的透明解压在 `Accept-Encoding` 非空时**会关掉**
@@ -734,7 +735,8 @@ Spearman 相关系数（真按档位调档应该接近 `+1`）。14 个会思考
 gzip/deflate 走标准库，br 走 `andybalholm/brotli`，zstd 走 `klauspost/compress/zstd`。
 后两个是 utls 的传递依赖，本来就在树里，补齐四值不再额外增重。
 
-**头顺序：已对齐**（`order.go`）。客户端是 aha 的固定顺序，而 `net/http` 的
+**头顺序：只对 h1 回退有意义**（`order.go`）。主通道是 HTTP/2（HPACK 表、头名恒小写，
+没有线上顺序概念）；h1 回退时客户端是 aha 的固定顺序，而 `net/http` 的
 `Header.writeSubset` 按 key 字母序写、不受调用方控制。做法是在 `net.Conn` 层再包一层：
 判断这次 `Write` 是不是一整段报文头，是就按客户端顺序重排后写出 —— Transport 完全
 不知情，连接池 / 超时 / chunked / SSE 流仍是标准库在管。
@@ -750,6 +752,31 @@ gzip/deflate 走标准库，br 走 `andybalholm/brotli`，zstd 走 `klauspost/co
   的是**加密 body**，本仓发明文，带了反而 400。这条差异无法用「头对齐」消除，
   只能实现那套加密 —— 属于另一件事。
 - **请求体加密**：同上，是最硬的一条差异（见本文前面的结论）。
+
+### 2026-12-16 第三轮对拍（Trae CN 3.4.37 / Trae 3.6.24，HTTP/2）
+
+同一台机上重新抓两版客户端 Agent 模式的真请求（MITM 链在本地代理后面，工具与流程见
+`windows-desktop-app-https-capture`；CN 3.4.37 / build 2.3.118797，INTL 3.6.24 / build 2.3.106769）。
+`llm_utils_chat` 的 body 仍是 X-Medusa 包着的 base64 密文（无法逐字段对 body），但头全明文：
+
+| 面 | 本轮客户端实测（CN / INTL） | 代码改动 |
+|---|---|---|
+| 协议 | **HTTP/2.0**，无 `Connection` 头，头名线上全小写 | `wire.go` 加 x/net/http2 主通道（`wireLink{ h1, h2 }`），h1 回退保留；`headers.go` 删 `Connection` |
+| ALPN | `h2, http/1.1` | `alpnForWire()` 恢复两值；h1 回退单走 `alpnForH1()` |
+| UA | chat / batch：字面量 `TraeClient/TTNet`（harness）；单条 `get_detail_param`：Chromium 家族串 | `soloUA`：除 `EpModels` 外统一 `harnessUA`（两区） |
+| 版本 | CN `3.4.37` / 版本码 `20261124`；INTL `3.6.24` / `20261110`；`x-app-version` 两区都是真版本号 | `constants.go` 常量更新；`appVersionFor` 去掉 INTL 的 `default` 特判 |
+| 新增头 | CN 独有 `x-trae-exec-review-capability: exec_review_v1`；两区都有 `x-requested-at-ms`（毫秒） | `SOLOHeaders` 补齐 |
+| 区域头 | INTL：`x-user-region: SG`、`store-country-code: kr`、`store-country-code-src: uid` | `applyRealmHeaders` 补齐（值来自本次抓包账号） |
+| 两区一致 | `traceparent`、`x-harness: 1` 两区都发 | 去掉「仅 CN」分支 |
+| 已消失 | `request-traffic-type`、`x-trae-request-id` 两区都不再发 | 删掉 INTL 独有分支 |
+| TNC | CN：`version_code=3437&app_name=Trae CN&cronet_version=5cd600d7_2026-09-15&ttnet_version=4.2.243.24-trae`；INTL 不变 | `domains.go` 按区拆参数与 UA |
+
+**明文 body 实测仍通**：用抓包里的真 JWT + 新头打 `api5-normal.mchost.guru`（CN）得
+`HTTP/2.0 200 text/event-stream`，流式正文正常；INTL 打 `api22-normal-alisg.mchost.guru`
+同样 h2 200 SSE（选中模型报 plan 限制属于账号权益，不是头/协议问题）。
+
+**仍然没对齐的一条**：`x-request-pin` / `x-requested-at` / `x-helios` / `x-medusa` /
+`x-neptune` 只随加密 body 出现；本仓发明文 body，带这些会被上游按密文解而 400，继续不发。
 
 ### TLS 指纹：从脚本栈换成浏览器栈
 
@@ -772,10 +799,10 @@ utls Chrome_133  771,43690-4865-…,10794-35-23-13-65037-5-43-27-16-…,4588,0
 抓包对齐，见上一节）。`chrome_*` 那几档只是备选与对照 —— 它们比真客户端多出整个 PQ
 key share 与 ECH，在 JA3/JA4 上是对不上的。
 
-**ALPN 是必须收窄的**：浏览器默认 offer `h2, http/1.1`，而我们已经关掉 h2
-（客户端是 h1 + `Connection: keep-alive`）。真协商到 h2 就会用 h1 报文去说 h2，
-直接坏掉 —— 所以 ALPN 只发 `http/1.1`。代价是 JA4 的 ALPN 段与真浏览器不同，
-这是「能跑」和「完全一致」之间必须选一个。
+**ALPN：2026-12-16 起恢复成 `h2, http/1.1`**。抓包确认两版客户端所有出站请求都是
+HTTP/2.0；主通道走 `golang.org/x/net/http2`（`wire.go` 的 `newH2Transport`），握手仍用
+utls 的 aha 指纹。对端不支持 h2（或 `http://` 明文）时回退到 net/http.Transport 的
+HTTP/1.1 通道，那条路 ALPN 只 offer `http/1.1`。
 
 接线上的两个坑：
 - 用 `DialTLSContext` 接管后 `http.Transport` **不再看** `TLSClientConfig`，
@@ -1013,7 +1040,7 @@ sigalgs、key_share 组、ALPN、两个 JA3/JA4），差在哪一眼能看到。
 | 面 | 国内（`api.trae.cn`，v2 路径） | 国际（`growsg-normal.trae.ai`，v1 路径） |
 |---|---|---|
 | `package-type` | `stable_cn` | `stable_i18n` |
-| `app-version` | `3.4.11` | `3.6.4` |
+| `app-version` | `3.4.37` | `3.6.24` |
 | `user-agent` | `VSCode 1.107.1 (Trae CN)` | `VSCode 1.107.1 (Trae)` |
 | `x-user-region` | `CN` | 客户端发 `SG`，但那是**账号所在区**（US/SG/…），本仓无数据源 → **不发** |
 | `x-lscbd-aid` / `-platform` | `787976` / `windows` | **不发** |

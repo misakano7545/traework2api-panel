@@ -32,7 +32,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -64,16 +63,28 @@ var tncBootHosts = map[string][]string{
 
 // domainQuery 下发请求的固定参数。aid 是**两区不同的应用号**（国服 787976 = 客户端
 // x-lscbd-aid；国际 677332 = x-ss-dp），它决定返回哪一区的表。
-// cronet/ttnet 版本是客户端构建信息，实测清空会让响应退化成 0 条规则，所以照抄实测值。
+// cronet/ttnet 版本与 app_name/version_code 是客户端构建信息（实测清空会让响应退化成
+// 0 条规则），按 2026-12-16 抓包逐区照抄：
+//
+//	CN   Trae CN 3.4.37：version_code=3437 app_name=Trae CN
+//	      cronet_version=5cd600d7_2026-09-15 ttnet_version=4.2.243.24-trae
+//	INTL Trae 3.6.24：   version_code=3624 app_name=Trae
+//	      cronet_version=a61b3479_2026-08-04 ttnet_version=4.2.243.20-trae
 var domainQuery = map[string]string{
-	auth.RealmCN:   "aid=787976&device_platform=windows&version_code=3402",
-	auth.RealmIntl: "aid=677332&device_platform=windows&version_code=362",
+	auth.RealmCN:   "aid=787976&device_platform=windows&version_code=3437&app_name=Trae+CN&cronet_version=5cd600d7_2026-09-15&ttnet_version=4.2.243.24-trae",
+	auth.RealmIntl: "aid=677332&device_platform=windows&version_code=3624&app_name=Trae&cronet_version=a61b3479_2026-08-04&ttnet_version=4.2.243.20-trae",
+}
+
+// domainUAFor TNC 下发请求的 UA（Cronet/TTNetVersion:<ver> <date> QuicVersion:... ），
+// 分地区取 2026-12-16 抓包值。
+func domainUAFor(realm string) string {
+	if realm == auth.RealmIntl {
+		return "Cronet/TTNetVersion:a61b3479 2026-08-04 QuicVersion:40cc763c 2025-07-01"
+	}
+	return "Cronet/TTNetVersion:5cd600d7 2026-09-15 QuicVersion:40cc763c 2025-07-01"
 }
 
 const (
-	domainAppName     = "Trae"
-	domainCronetVer   = "a61b3479_2026-08-04"
-	domainTTNetVer    = "4.2.243.20-trae"
 	domainProbeBudget = 12 * time.Second // 单次发现的总预算（两区并行共用，含候选探活）
 	domainHTTPTimeout = 8 * time.Second
 )
@@ -136,17 +147,21 @@ func agentHostsFrom(raw []byte, realm string) ([]string, error) {
 func (c *Client) fetchDispatch(ctx context.Context, realm string) ([]string, string, error) {
 	var lastErr error
 	for _, base := range tncBootHosts[realm] {
-		u := base + EpDomains + "?" + domainQuery[realm] +
-			"&app_name=" + url.QueryEscape(domainAppName) +
-			"&cronet_version=" + url.QueryEscape(domainCronetVer) +
-			"&ttnet_version=" + url.QueryEscape(domainTTNetVer) +
-			"&tnc_src=1&delay=0"
+		u := base + EpDomains + "?" + domainQuery[realm] + "&tnc_src=1&delay=0"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", "TraeClient/TTNet")
+		// 抓包（2026-12-16）里 TNC 请求带的是 Cronet/TTNet 的 UA 与 app-version /
+		// package-type，不是 harness 的 TraeClient/TTNet。
+		req.Header.Set("User-Agent", domainUAFor(realm))
+		req.Header.Set("App-Version", currentIdeVersionFor(realm))
+		if realm == auth.RealmIntl {
+			req.Header.Set("Package-Type", "stable_i18n")
+		} else {
+			req.Header.Set("Package-Type", "stable_cn")
+		}
 		resp, err := c.discoveryHTTP().Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", base, err)

@@ -485,7 +485,7 @@ func TestWorkChannelIdentityFrozen(t *testing.T) {
 		wantModelPath = "/api/ide/v1/get_detail_param"
 		wantAppID     = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 		wantClientID  = "en1oxy7wnw8j9n"
-		wantVerCode   = "20260924"
+		wantVerCode   = "20261124"
 	)
 	if Function != wantFunction {
 		t.Errorf("function=%q want %q（换掉就是另一条产品线）", Function, wantFunction)

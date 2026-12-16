@@ -43,6 +43,13 @@ func SetDevice(brand, osVersion string) {
 // currentUA 出站 User-Agent：显式覆盖优先，否则按地区给客户端 UA 家族。
 func currentUA() string { return currentUAFor(auth.RealmCN) }
 
+// hasUAOverride 运维是否通过面板/SOLOHeaders 身份覆盖钉死了 UA。
+func hasUAOverride() bool {
+	identityMu.RLock()
+	defer identityMu.RUnlock()
+	return uaOverride != ""
+}
+
 // currentUAFor 按地区给出站 UA（覆盖优先）。
 //
 // 2026-10-30 抓包实测，客户端 UA 是完整 Chromium 串，不是 "Trae/<ver>"：
@@ -94,14 +101,11 @@ func currentIdeVersionFor(realm string) string {
 	return IdeVersion
 }
 
-// appVersionFor 出站 X-App-Version（按地区）。两区口径不同，这是实测出来的：
+// appVersionFor 出站 X-App-Version（按地区）。
 //
-//	CN   x-app-version: 3.4.11   —— 与 x-ide-version 同值
-//	INTL x-app-version: default  —— 字面量 "default"，不是版本号
+// 2026-12-16 抓包：两区都发版本号（CN 3.4.37 / INTL 3.6.24），与 x-ide-version 同值。
+// 旧版国际客户端发的是字面量 "default"（2026-10-30 实测），新版已改回版本号。
 func appVersionFor(realm string) string {
-	if realm == auth.RealmIntl {
-		return "default"
-	}
 	return currentIdeVersionFor(realm)
 }
 
