@@ -126,7 +126,8 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
 	}
-	device, err := randHex(16)
+	// SOLO 的 X-Device-Id 必须是 <= 2^52-2 的十进制，32 位十六进制会被上游回 4011。
+	device, err := auth.NewSoloDeviceID()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
@@ -284,6 +285,8 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	delete(p.logins, id)
 	p.loginMu.Unlock()
 	log.Printf("panel: account added uid=%s", uid)
+	// 异步自检：设备号/账号被上游拒时（4011）状态页看不出来，日志至少要留一行。
+	go p.probeOnboarding(a)
 	return uid, nick, http.StatusOK, nil
 }
 
@@ -312,7 +315,7 @@ func (p *Panel) loginRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	machine, err1 := randHex(16)
-	device, err2 := randHex(16)
+	device, err2 := auth.NewSoloDeviceID()
 	id, err3 := randHex(16)
 	if err1 != nil || err2 != nil || err3 != nil {
 		writeErr(w, http.StatusInternalServerError, "random failed")
