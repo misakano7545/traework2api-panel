@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+
+	"traework2api/internal/auth"
 )
 
 // fpAccount 单号的指纹视图。
@@ -37,6 +39,9 @@ type fpAccount struct {
 	UgDeviceID string `json:"ug_device_id"`
 	// Dup 该号的 machineId 或 deviceId 在全池里不是唯一。空 = 唯一。
 	Dup []string `json:"dup,omitempty"`
+	// Warn 只读体检告警：目前覆盖 solo 设备号段（UUID/4~9 开头实测持续 4011）。
+	// 不参与选号，也不改任何发送逻辑。
+	Warn []string `json:"warn,omitempty"`
 }
 
 // fingerprintReport 摊开全池的指纹分布。
@@ -83,15 +88,22 @@ func (p *Panel) fingerprintReport(w http.ResponseWriter, r *http.Request) {
 		if a.DeviceID != "" && dc[a.DeviceID] > 1 {
 			row.Dup = append(row.Dup, "device_id")
 		}
+		if a.DeviceID != "" && !auth.SoloDeviceSegmentLooksOK(a.DeviceID) {
+			row.Warn = append(row.Warn, "solo_device_id_segment")
+		}
 		rows = append(rows, row)
 	}
 
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UID < rows[j].UID })
 
 	bad := []fpAccount{}
+	warned := []fpAccount{}
 	for _, r := range rows {
 		if len(r.Dup) > 0 {
 			bad = append(bad, r)
+		}
+		if len(r.Warn) > 0 {
+			warned = append(warned, r)
 		}
 	}
 
@@ -99,12 +111,14 @@ func (p *Panel) fingerprintReport(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"total":    len(rows),
 		"accounts": rows,
-		// 摘要：有重复就直接点出来，不用人自己扫表。
+		// 摘要：有重复/号段异常就直接点出来，不用人自己扫表。
 		"duplicates": bad,
+		"warnings":   warned,
 		"notes": []string{
 			"solo_device_id 恒等于 device_id：SOLO 主链路的 X-Device-Id 是登录时固化的，轮换 device_seed 对它无效",
 			"device_seed 只影响 ug 族（签到/积分）的派生身份",
 			"若 duplicates 非空，说明多个账号共享同一台设备的标识——服务端会按「同设备多账号」处置，此时重登无效",
+			"solo 设备号应为 16 位数字、1~3 开头；UUID 或 4~9 开头实测持续 4011（2026-12-13 池内 18 号全部吻合，dsh-trae-multi v0.13.4 同结论），需重登换号",
 			fmt.Sprintf("unique machine_id=%d unique device_id=%d / %d 个账号", len(mc), len(dc), len(rows)),
 		},
 	})

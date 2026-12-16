@@ -233,3 +233,23 @@ func TestNeedsRefreshLocked(t *testing.T) {
 		t.Error("expired token should need refresh under lock")
 	}
 }
+
+func TestSoloDeviceSegmentLooksOK(t *testing.T) {
+	cases := map[string]bool{
+		"1096699235599451":                 true,  // 1 开头 16 位
+		"1507699608565942":                 true,  // 1 开头 16 位
+		"3854981915651417":                 true,  // 3 开头，实测可用
+		"6471536650729829":                 false, // 6 开头高位
+		"9723388509655933":                 false, // 9 开头高位
+		"a888bf8e1857a7c4c1cd76c926d2dcfd": false, // UUID
+		"123456789012345":                  false, // 15 位
+		"12345678901234567":                false, // 17 位
+		"109669923559945a":                 false, // 非数字
+		"":                                 false,
+	}
+	for id, want := range cases {
+		if got := SoloDeviceSegmentLooksOK(id); got != want {
+			t.Errorf("SoloDeviceSegmentLooksOK(%q) = %v, want %v", id, got, want)
+		}
+	}
+}

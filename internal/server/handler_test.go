@@ -272,7 +272,7 @@ func TestChatStreamModelErrorDoesNotPenalize(t *testing.T) {
 }
 
 // 上游 4011（通道级限流）也是「这个模型/通道不行」：不能报成「账号都不可用」，
-// 也不能罚号——同一账号另一条通道当时是好的。
+// 也不能罚整个账号——只冷「账号×模型」，同一账号另一条通道/其它模型不受影响。
 func TestChatUpstreamChannelRejectSurfacesAs429(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, "event:error\ndata:{\"code\":4011,\"message\":\"your requests have exceeded the rate limit\"}\n\n", true
@@ -291,6 +291,49 @@ func TestChatUpstreamChannelRejectSurfacesAs429(t *testing.T) {
 	st, _ := p.Status("u1")
 	if st.ErrCount != 0 || st.Degraded != 0 || st.Cooling {
 		t.Errorf("4011 不该罚号: %+v", st)
+	}
+	if got := p.ModelCooledUntil("u1", "glm-5.2"); got.IsZero() {
+		t.Errorf("4011 应冷模型 glm-5.2（只冷模型，不罚号）")
+	}
+}
+
+// 4011 只冷模型后必须换号：第一个号撞 4011，客户端只该看到第二个号的正常流。
+func TestChatStreamRotatesOn4011(t *testing.T) {
+	calls := map[string]int{}
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		if authz == "Cloud-IDE-JWT at-bad" {
+			return 200, "event:error\ndata:{\"code\":4011,\"message\":\"your requests have exceeded the rate limit\"}\n\n", true
+		}
+		return 200, soloSSE, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("bad", 2000)
+	p.SetCredits("good", 1000)
+	p.SetRandInt64N(func(int64) int64 { return 0 }) // 权重最高的 bad 先上
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["Cloud-IDE-JWT at-bad"] != 1 || calls["Cloud-IDE-JWT at-good"] != 1 {
+		t.Errorf("calls=%v", calls)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "你好") || strings.Contains(body, "solo error") {
+		t.Errorf("客户端只该看到第二个号的正常流: %q", body)
+	}
+	if got := p.ModelCooledUntil("bad", "glm-5.2"); got.IsZero() {
+		t.Errorf("4011 应冷 bad 的 glm-5.2 模型")
+	}
+	st, _ := p.Status("bad")
+	if st.Cooling || st.ErrCount != 0 {
+		t.Errorf("4011 只能冷模型，不能罚号: %+v", st)
 	}
 }
 

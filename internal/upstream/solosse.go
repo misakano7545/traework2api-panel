@@ -118,10 +118,14 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 旧口径按罚号计数，一次客户端参数错误就把好号推向熔断。
 	case code == 4001 || strings.Contains(lower, "model config is empty"):
 		return ErrNone, true
-	// 4011 = 通道级速率/额度限制（实测 2026-09-28）：同一账号在 coder 通道被 4011 拒的同时，
-	// Work 通道立刻照常出正文。罚整个账号会让另一条通道的模型跟着躺 60 秒，所以不罚号。
+	// 4011 = 通道级速率/额度限制（实测 2026-09-28：同一账号 coder 通道被 4011 拒时，
+	// Work 通道照常出正文）。归 ErrSoftRate，但 noteFailure 只做「账号×模型」冷却，
+	// 不罚整个账号：Work 通道与同号其它模型都不受影响。旧口径归 ErrNone（完全不冷却），
+	// 被上游拒绝的号会在每次请求里被重新选中——2026-12-13 实测一池 18 号中 14 号持续
+	// 4011，当日 39 次请求 29 次先撞这些号再换号。4011 既可能是短时限流，也可能是
+	// 设备号被上游拒（UUID/高位号），冷却阶梯至少能把两类都挡在选号之外。
 	case code == 4011:
-		return ErrNone, true
+		return ErrSoftRate, true
 	// 4026 = 上下文超长（实测：dev 窗口 232768 的模型发 ~250K token 回
 	// {"code":4026,"message":"We're sorry, your context length has exceeded the maximum limit."}）。
 	// 这是**调用方**的问题，不是账号的：老口径靠下面那条 "exceeded" 子串把它归成 ErrSoftRate，
