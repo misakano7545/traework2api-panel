@@ -19,7 +19,7 @@ func TestApplyRuntimeChangesDefaultModel(t *testing.T) {
 		var m struct {
 			Model string `json:"model"`
 		}
-		_ = json.Unmarshal(b, &m)
+		_ = json.Unmarshal(decryptWireBody(r, b), &m)
 		model = m.Model
 		return &http.Response{
 			StatusCode: 200,

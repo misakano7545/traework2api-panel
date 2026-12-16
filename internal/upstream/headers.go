@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"traework2api/internal/auth"
@@ -35,13 +37,20 @@ const harnessUA = "TraeClient/TTNet"
 //   - X-App-Version 按地区版本号（两区都是 appVersion，2026-12-16 抓包：INTL 不再是 "default"）；
 //   - 补齐客户端原生网络栈的自证头：x-harness / x-agent-host-type / x-bridge-transport /
 //     x-lgw-req-sdk-type / package-type，以及 trace 三件套与 x-ahanet-timeout。
-//   - **故意不发** x-request-pin / x-requested-at：见函数尾部的实测说明。
+//   - x-request-pin / x-requested-at 由 chatStream 在加密请求体后配对写入（见 bodycrypto.go）。
 //
 // 这些头里没有一个被验证为「缺了就 400」的硬门槛（旧头打 api5-normal 也是 200），
 // 加齐的理由是身份一致性：缺的越多，越像自建代理而不是官方客户端。
 func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	realm := realmOf(a)
 	ver := currentIdeVersionFor(realm)
+
+	// 单条 get_detail_param 是 IDE 插件通道（x-plugin-channel: icube-ai），头集与
+	// harness 的 chat / batch_get_detail_param 完全不同，单独一套（2026-12-16 抓包）。
+	if req.URL.Path == EpModels {
+		pluginHeaders(req, a, realm)
+		return
+	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "*/*")
@@ -92,7 +101,7 @@ func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	req.Header.Set("X-Lgw-Req-Sdk-Type", "3")
 
 	// ── 地区差异化（国内发 lscbd/CN，国际发 stable_i18n + SS-DP） ──────
-	applyRealmHeaders(req, realm)
+	applyRealmHeaders(req, a, realm)
 
 	// ── trace / 会话元信息 ─────────────────────────────────────────────
 	traceID := ugRandHex(16) // 32 hex，与客户端 x-custom-trace-id 同形
@@ -105,10 +114,11 @@ func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	req.Header.Set("X-Request-Id", "req_"+ugUUIDv4())
 	// x-ahanet-timeout 是纯传输层超时提示，单独带不影响明文解析（实测 200），留着更像客户端。
 	req.Header.Set("X-Ahanet-Timeout", "86400")
-	// x-requested-at-ms：客户端每条 harness 请求都带（毫秒时间戳）。2026-12-16 实测：
-	// 明文 body 带这条仍 200 出流（batch_get_detail_param 抓包里也是明文 body +
-	// 这条头，且没有 x-request-pin / x-requested-at）。
-	req.Header.Set("X-Requested-At-Ms", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	// x-requested-at-ms：CN harness 每条请求都带（毫秒时间戳）；INTL 3.6.24 抓包里没有，
+	// 只发国内版（2026-12-16 抓包：CN 的 chat / batch 有，INTL 两处都没有）。
+	if realm != auth.RealmIntl {
+		req.Header.Set("X-Requested-At-Ms", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	}
 	// x-trae-exec-review-capability：CN harness 的 exec review 能力声明（3.4.37 抓包
 	// llm_utils_chat 有、intl 3.6.24 harness 静态串里没有）。
 	if realm != auth.RealmIntl {
@@ -135,10 +145,10 @@ func SOLOHeaders(req *http.Request, a *auth.Auth, stream bool) {
 	// decodeBody 负责（gzip/deflate 走标准库，br/zstd 走 utls 带进来的两个库）。
 	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 
-	// 故意不发 x-request-pin / x-requested-at：这两个是客户端**加密载荷**的伴随头
-	// （带它们的那次实测 body 是 X-Medusa/X-Helios 密文）。本仓发明文 body，带上它们上游
-	// 会按密文去解 → 400 {"error":"base64 decode failed"}（2026-10-30 逐头二分实测复现，
-	// 报错原文直接写 "x-request-pin or x-requested-at"）。
+	// x-request-pin / x-requested-at（加密载荷的伴随头，值与密文一一配对）不在
+	// 这里设：chatStream 用 EncryptChatBody 生成密文后一起写。本函数只设与密文无关的头。
+	// 注意配套约束：带上这两条头时 body 必须是密文，否则上游按密文解会回 400
+	// {"error":"base64 decode failed"} / "x-request-pin or x-requested-at..."（实测）。
 }
 
 // soloUA 按链路给出站 User-Agent（两区一致，2026-12-16 抓包）。
@@ -169,22 +179,111 @@ func verCodeFor(realm string) string {
 //
 //	CN   package-type: stable_cn / x-user-region: CN / x-lscbd-aid+platform / X-SS-DP: 787976
 //	INTL package-type: stable_i18n / X-SS-DP: 677332 /
-//	     x-user-region: SG + store-country-code: kr + store-country-code-src: uid
+//	     x-user-region: <账号区> + store-country-code: <商店国家> + store-country-code-src: uid
 //	     国际版**没有** x-lscbd-*（实测）。
 //
-// 国际版的 x-user-region / store-country-code(-src) 值来自 2026-12-16 抓包（那个号
-// 是 SG 区、韩区商店）；账号地区/商店国家上游并无独立数据源可查，先按实测值照抄。
-func applyRealmHeaders(req *http.Request, realm string) {
+// 国际版的 x-user-region / store-country-code 是账号属性（客户端读 userInfo.account.
+// storeRegion / storeCountryCode，2026-12-16 抓包：SG / kr）；账号字段为空时按
+// ApiHost 推导区、国家回落内置默认值。
+func applyRealmHeaders(req *http.Request, a *auth.Auth, realm string) {
 	if realm == auth.RealmIntl {
 		req.Header.Set("Package-Type", "stable_i18n")
 		req.Header.Set("X-SS-DP", "677332")
-		req.Header.Set("X-User-Region", "SG")
-		req.Header.Set("Store-Country-Code", "kr")
+		req.Header.Set("X-User-Region", regionFor(a))
+		req.Header.Set("Store-Country-Code", storeCountryCodeFor(a))
 		req.Header.Set("Store-Country-Code-Src", "uid")
 		return
 	}
 	req.Header.Set("Package-Type", "stable_cn")
 	req.Header.Set("X-User-Region", "CN")
+	req.Header.Set("X-Lscbd-Aid", "787976")
+	req.Header.Set("X-Lscbd-Platform", "windows")
+	req.Header.Set("X-SS-DP", "787976")
+}
+
+// regionFor 国际版账号的 x-user-region：账号字段 > ApiHost 推导 > 内置默认 SG。
+func regionFor(a *auth.Auth) string {
+	if a != nil && a.Region != "" {
+		return a.Region
+	}
+	if a != nil {
+		if r := RegionForHost(a.ApiHost); r != "" {
+			return r
+		}
+	}
+	return IntlRegionDefault
+}
+
+// RegionForHost 按 OAuth host 推导国际版区码（登录回调 host 就带区段）。
+// 例：growsg-normal.trae.ai / api-sg-central.trae.ai → SG；useast / us 段 → US。
+func RegionForHost(host string) string {
+	h := strings.ToLower(host)
+	switch {
+	case h == "":
+		return ""
+	case strings.Contains(h, "useast") || strings.Contains(h, ".us.") || strings.HasSuffix(h, "-us.trae.ai") || strings.HasPrefix(h, "us-"):
+		return "US"
+	case strings.Contains(h, "sg") || strings.Contains(h, "singapore"):
+		return "SG"
+	}
+	return ""
+}
+
+// storeCountryCodeFor 国际版账号的 store-country-code：账号字段 > 内置默认 kr。
+func storeCountryCodeFor(a *auth.Auth) string {
+	if a != nil && a.StoreCountryCode != "" {
+		return a.StoreCountryCode
+	}
+	return IntlStoreCountryDefault
+}
+
+// pluginHeaders 单条 get_detail_param 的头集（IDE 插件通道 icube-ai，2026-12-16 抓包）。
+//
+// 与 harness 那套相比：没有 x-app-version / x-ide-version / x-ide-version-type /
+// x-agent-host-type / x-bridge-transport / x-custom-trace-id / traceparent /
+// x-flow-traceparent / x-harness / x-user-region(CN) / x-ahanet-timeout / x-requested-at-ms；
+// x-ide-version-code 固定 20260212（插件硬编码常量）；x-request-id 是不带 req_ 前缀的 uuid；
+// x-os-version 是 URL 编码后的串；UA 是 Chromium 家族串；带 x-plugin-channel: icube-ai。
+func pluginHeaders(req *http.Request, a *auth.Auth, realm string) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	req.Header.Set("User-Agent", currentUAFor(realm))
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "no-cors")
+	req.Header.Set("Sec-Fetch-Site", "none")
+
+	if a != nil {
+		if at := a.JWT(); at != "" {
+			req.Header.Set("Authorization", "Cloud-IDE-JWT "+at)
+			req.Header.Set("X-Ide-Token", at)
+		}
+		if a.MachineID != "" {
+			req.Header.Set("X-Machine-Id", a.MachineID)
+		}
+		if a.DeviceID != "" {
+			req.Header.Set("X-Device-Id", a.DeviceID)
+		}
+	}
+	req.Header.Set("X-App-Id", AppID)
+	req.Header.Set("X-Device-Type", "windows")
+	req.Header.Set("X-Device-Cpu", DeviceCPU)
+	req.Header.Set("X-Device-Brand", deviceBrand())
+	req.Header.Set("X-Os-Version", url.PathEscape(osVersion()))
+	req.Header.Set("X-Lgw-Req-Sdk-Type", "3")
+	req.Header.Set("X-Plugin-Channel", PluginChannel)
+	req.Header.Set("X-Ide-Version-Code", IdeVersionCodePlugin)
+	req.Header.Set("App-Version", currentIdeVersionFor(realm))
+	req.Header.Set("X-Request-Id", ugUUIDv4())
+	req.Header.Set("X-Tt-Trace-Id", soloTtTraceID())
+	if realm == auth.RealmIntl {
+		req.Header.Set("Package-Type", "stable_i18n")
+		req.Header.Set("X-SS-DP", "677332")
+		req.Header.Set("Store-Country-Code", storeCountryCodeFor(a))
+		req.Header.Set("Store-Country-Code-Src", "uid")
+		return
+	}
+	req.Header.Set("Package-Type", "stable_cn")
 	req.Header.Set("X-Lscbd-Aid", "787976")
 	req.Header.Set("X-Lscbd-Platform", "windows")
 	req.Header.Set("X-SS-DP", "787976")

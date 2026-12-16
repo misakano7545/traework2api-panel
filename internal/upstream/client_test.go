@@ -187,13 +187,15 @@ func TestRefreshTokenUsesAuthApiHost(t *testing.T) {
 }
 
 func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
-	var gotAuth, gotUID, gotAppID, gotIdeVer string
+	var gotAuth, gotUID, gotAppID, gotIdeVer, gotPin, gotAt string
 	var gotBody []byte
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		gotAuth = r.Header.Get("Authorization")
 		gotUID = r.Header.Get("X-Uid")
 		gotAppID = r.Header.Get("X-App-Id")
 		gotIdeVer = r.Header.Get("X-Ide-Version")
+		gotPin = r.Header.Get("X-Request-Pin")
+		gotAt = r.Header.Get("X-Requested-At")
 		gotBody, _ = io.ReadAll(r.Body)
 		return &http.Response{
 			StatusCode: 200,
@@ -217,8 +219,13 @@ func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
 	if gotAppID != AppID || gotIdeVer != IdeVersion {
 		t.Errorf("app headers: appid=%q idever=%q", gotAppID, gotIdeVer)
 	}
-	if !bytes.Contains(gotBody, []byte(`"stream":true`)) || !bytes.Contains(gotBody, []byte(`"function":"solo_work_lite"`)) {
-		t.Errorf("body not rewritten: %s", gotBody)
+	// 请求体是客户端同款 masticate 密文，x-request-pin / x-requested-at 必须配对可解。
+	plain, derr := DecryptChatBody(string(gotBody), gotPin, gotAt)
+	if derr != nil {
+		t.Fatalf("密文解不开（pin=%q at=%q）: %v", gotPin, gotAt, derr)
+	}
+	if !bytes.Contains(plain, []byte(`"stream":true`)) || !bytes.Contains(plain, []byte(`"function":"solo_work_lite"`)) {
+		t.Errorf("body not rewritten: %s", plain)
 	}
 }
 
@@ -504,13 +511,15 @@ func TestWorkChannelIdentityFrozen(t *testing.T) {
 	}
 
 	// 真发一次，抓出站头与请求体。
-	var gotAppID, gotVerCode, gotVerType, gotTraffic string
+	var gotAppID, gotVerCode, gotVerType, gotTraffic, gotPin, gotAt string
 	var gotBody []byte
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		gotAppID = r.Header.Get("X-App-Id")
 		gotVerCode = r.Header.Get("X-Ide-Version-Code")
 		gotVerType = r.Header.Get("X-Ide-Version-Type")
 		gotTraffic = r.Header.Get("Request-Traffic-Type")
+		gotPin = r.Header.Get("X-Request-Pin")
+		gotAt = r.Header.Get("X-Requested-At")
 		gotBody, _ = io.ReadAll(r.Body)
 		return &http.Response{
 			StatusCode: 200,
@@ -527,12 +536,16 @@ func TestWorkChannelIdentityFrozen(t *testing.T) {
 	if gotAppID != wantAppID || gotVerCode != wantVerCode || gotVerType != "stable" {
 		t.Errorf("出站头: appid=%q verCode=%q type=%q", gotAppID, gotVerCode, gotVerType)
 	}
-	// request-traffic-type 是国际客户端独有的头，国内账号不该出现（2026-10-30 抓包）。
+	// request-traffic-type 是旧版国际客户端独有的头，新版两区都不发。
 	if gotTraffic != "" {
 		t.Errorf("国内账号发了 Request-Traffic-Type=%q（实测客户端不发）", gotTraffic)
 	}
-	if !bytes.Contains(gotBody, []byte(`"function":"solo_work_lite"`)) {
-		t.Errorf("请求体 function 不是 Work 通道: %s", gotBody)
+	plain, derr := DecryptChatBody(string(gotBody), gotPin, gotAt)
+	if derr != nil {
+		t.Fatalf("密文解不开: %v", derr)
+	}
+	if !bytes.Contains(plain, []byte(`"function":"solo_work_lite"`)) {
+		t.Errorf("请求体 function 不是 Work 通道: %s", plain)
 	}
 
 	// 运行期覆盖（面板 upstream.user_agent / client_version）只能改 UA 与版本号字符串

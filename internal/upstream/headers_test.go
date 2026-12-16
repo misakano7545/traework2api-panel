@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"testing"
@@ -235,8 +236,8 @@ func TestSOLOHeadersIntlRealm(t *testing.T) {
 			t.Errorf("INTL 不该发 %s（实测客户端没有），得到 %q", k, got)
 		}
 	}
-	// 旧版国际客户端发的两条，新版（3.6.24）抓包里已经没有了。
-	for _, k := range []string{"Request-Traffic-Type", "X-Trae-Request-Id"} {
+	// 旧版国际客户端发的两条，新版（3.6.24）抓包里已经没有了；x-requested-at-ms 也只有 CN 发。
+	for _, k := range []string{"Request-Traffic-Type", "X-Trae-Request-Id", "X-Requested-At-Ms"} {
 		if got := req.Header.Get(k); got != "" {
 			t.Errorf("INTL 不该发 %s（3.6.24 抓包没有），得到 %q", k, got)
 		}
@@ -252,18 +253,126 @@ func TestSOLOHeadersIntlRealm(t *testing.T) {
 // 国内版 UA 按链路分：harness（chat / batch）发 TraeClient/TTNet（2026-12-16 抓包），
 // IDE 插件直发的单条 get_detail_param 仍是完整 Chromium 串（TraeCN/… 家族）。
 func TestSOLOHeadersCNUserAgent(t *testing.T) {
-	req, _ := http.NewRequest(http.MethodPost, "https://api5-normal.mchost.guru" + EpChat, nil)
+	req, _ := http.NewRequest(http.MethodPost, "https://api5-normal.mchost.guru"+EpChat, nil)
 	SOLOHeaders(req, &auth.Auth{AccessToken: "at", UID: "u1"}, true)
 	if ua := req.Header.Get("User-Agent"); ua != harnessUA {
 		t.Errorf("chat UA=%q want %q", ua, harnessUA)
 	}
 
-	req2, _ := http.NewRequest(http.MethodPost, "https://api5-normal.mchost.guru" + EpModels, nil)
+	req2, _ := http.NewRequest(http.MethodPost, "https://api5-normal.mchost.guru"+EpModels, nil)
 	SOLOHeaders(req2, &auth.Auth{AccessToken: "at", UID: "u1"}, false)
 	ua := req2.Header.Get("User-Agent")
 	for _, frag := range []string{"Mozilla/5.0", "TraeCN/" + UABaseVersion, "Chrome/" + UAChromeVersion, "Electron/" + UAElectronVersion} {
 		if !strings.Contains(ua, frag) {
 			t.Errorf("get_detail_param UA=%q 缺片段 %q", ua, frag)
+		}
+	}
+}
+
+// 单条 get_detail_param 走 IDE 插件通道（icube-ai），头集与 harness 那套完全不同
+// （2026-12-16 抓包：x-plugin-channel: icube-ai、x-ide-version-code: 20260212、
+// x-os-version URL 编码、x-request-id 不带 req_ 前缀）。
+func TestSOLOHeadersPluginPath(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://api5-normal.mchost.guru"+EpModels, nil)
+	SOLOHeaders(req, &auth.Auth{AccessToken: "JWT-ABC", DeviceID: "d-1", MachineID: "m-1", UID: "u-1"}, false)
+
+	want := map[string]string{
+		"X-Plugin-Channel":   "icube-ai",
+		"X-Ide-Version-Code": IdeVersionCodePlugin,
+		"App-Version":        IdeVersion,
+		"Package-Type":       "stable_cn",
+		"X-Lscbd-Aid":        "787976",
+		"X-Lscbd-Platform":   "windows",
+		"X-Ss-Dp":            "787976",
+		"X-App-Id":           AppID,
+		"X-Lgw-Req-Sdk-Type": "3",
+		"Accept":             "*/*",
+		"Accept-Encoding":    "gzip, deflate, br, zstd",
+		"Sec-Fetch-Dest":     "empty",
+		"Sec-Fetch-Mode":     "no-cors",
+		"Sec-Fetch-Site":     "none",
+		"X-Os-Version":       url.PathEscape(OSVersion),
+		"Content-Type":       "application/json",
+		"X-Device-Type":      "windows",
+		"X-Device-Cpu":       DeviceCPU,
+		"X-Ide-Token":        "JWT-ABC",
+		"Authorization":      "Cloud-IDE-JWT JWT-ABC",
+	}
+	for k, v := range want {
+		if got := req.Header.Get(k); got != v {
+			t.Errorf("插件路径 %s=%q want %q", k, got, v)
+		}
+	}
+	if rid := req.Header.Get("X-Request-Id"); strings.HasPrefix(rid, "req_") || len(rid) != 36 {
+		t.Errorf("插件路径 X-Request-Id=%q 应为不带 req_ 前缀的 uuid", rid)
+	}
+	// 插件路径**没有** harness / 身份组头。
+	for _, k := range []string{
+		"X-App-Version", "X-Ide-Version", "X-Ide-Version-Type", "X-Agent-Host-Type",
+		"X-Bridge-Transport", "X-Custom-Trace-Id", "Traceparent", "X-Flow-Traceparent",
+		"X-Harness", "X-User-Region", "X-Ahanet-Timeout", "X-Requested-At-Ms",
+		"X-Request-Pin", "X-Requested-At", "Connection", "X-Trae-Exec-Review-Capability",
+	} {
+		if got := req.Header.Get(k); got != "" {
+			t.Errorf("插件路径不该发 %s，得到 %q", k, got)
+		}
+	}
+
+	// 国际版插件路径：stable_i18n + X-SS-DP 677332 + store-country-code，没有 lscbd/x-user-region。
+	req2, _ := http.NewRequest(http.MethodPost, "https://api22-normal-alisg.mchost.guru"+EpModels, nil)
+	SOLOHeaders(req2, &auth.Auth{AccessToken: "at", Domain: "trae.ai", ApiHost: "https://api-sg-central.trae.ai", UID: "u1"}, false)
+	for k, v := range map[string]string{
+		"Package-Type":           "stable_i18n",
+		"X-Ss-Dp":                "677332",
+		"Store-Country-Code":     IntlStoreCountryDefault,
+		"Store-Country-Code-Src": "uid",
+		"App-Version":            IdeVersionIntl,
+		"X-Plugin-Channel":       "icube-ai",
+	} {
+		if got := req2.Header.Get(k); got != v {
+			t.Errorf("INTL 插件路径 %s=%q want %q", k, got, v)
+		}
+	}
+	for _, k := range []string{"X-Lscbd-Aid", "X-Lscbd-Platform", "X-User-Region"} {
+		if got := req2.Header.Get(k); got != "" {
+			t.Errorf("INTL 插件路径不该发 %s，得到 %q", k, got)
+		}
+	}
+	if ua := req2.Header.Get("User-Agent"); !strings.Contains(ua, "Trae/"+UABaseVersion) {
+		t.Errorf("INTL 插件路径 UA=%q 应为 Chromium 家族串", ua)
+	}
+}
+
+// 国际版账号的 x-user-region / store-country-code 优先取账号字段，其次按 ApiHost 推导。
+func TestIntlRegionAndCountry(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://coresg-normal.trae.ai/x", nil)
+	a := &auth.Auth{AccessToken: "at", Domain: "trae.ai", ApiHost: "https://growsg-normal.trae.ai", UID: "u1"}
+	SOLOHeaders(req, a, true)
+	if got := req.Header.Get("X-User-Region"); got != "SG" {
+		t.Errorf("ApiHost=growsg 时 X-User-Region=%q want SG", got)
+	}
+	if got := req.Header.Get("Store-Country-Code"); got != IntlStoreCountryDefault {
+		t.Errorf("Store-Country-Code=%q want %q", got, IntlStoreCountryDefault)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, "https://coresg-normal.trae.ai/x", nil)
+	a2 := &auth.Auth{AccessToken: "at", Domain: "trae.ai", ApiHost: "https://api-us.trae.ai", Region: "US", StoreCountryCode: "us", UID: "u1"}
+	SOLOHeaders(req2, a2, true)
+	if got := req2.Header.Get("X-User-Region"); got != "US" {
+		t.Errorf("账号字段优先：X-User-Region=%q want US", got)
+	}
+	if got := req2.Header.Get("Store-Country-Code"); got != "us" {
+		t.Errorf("账号字段优先：Store-Country-Code=%q want us", got)
+	}
+
+	for host, want := range map[string]string{
+		"https://growsg-normal.trae.ai":         "SG",
+		"https://api-sg-central.trae.ai":        "SG",
+		"https://api22-normal-useast1a.trae.ai": "US",
+		"":                                      "",
+	} {
+		if got := RegionForHost(host); got != want {
+			t.Errorf("RegionForHost(%q)=%q want %q", host, got, want)
 		}
 	}
 }

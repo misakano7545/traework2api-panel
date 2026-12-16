@@ -35,6 +35,12 @@ func fakeCutUpstream(t *testing.T, script func(call int) (int, string)) (*Client
 	c := testClient(rtFunc(func(r *http.Request) (*http.Response, error) {
 		call++
 		raw, _ := io.ReadAll(r.Body)
+		// 出站对话体现在是 masticate 密文：先解密再记录（断言仍按明文 JSON 写）。
+		if pin := r.Header.Get("X-Request-Pin"); pin != "" {
+			if plain, err := DecryptChatBody(string(raw), pin, r.Header.Get("X-Requested-At")); err == nil {
+				raw = plain
+			}
+		}
 		*reqs = append(*reqs, string(raw))
 		status, body := script(call)
 		return &http.Response{

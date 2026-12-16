@@ -701,10 +701,10 @@ Spearman 相关系数（真按档位调档应该接近 `+1`）。14 个会思考
 | trace | `x-custom-trace-id` + `traceparent`(00-) + `x-flow-traceparent`(04-) + `x-request-id: req_<uuid>` + `x-requested-at-ms`（毫秒时间戳）；2026-12-16：两区都发 `traceparent` | 缺 |
 
 **坑（花了一次联调才定位）**：`x-request-pin` 与 `x-requested-at` 是客户端**加密载荷**的
-伴随头 —— 客户端发 `llm_utils_chat` 时 body 是 X-Medusa/X-Helios 包着的 base64 密文。
-本仓发明文 body，只要带上这两个里任意一个，上游立刻回
-`400 {"error":"x-request-pin or x-requested-at..."}`（逐头二分实测）。所以这两个头
-**必须不发**；`x-request-id` / `x-ahanet-timeout` 单独带没事。
+伴随头 —— 客户端发 `llm_utils_chat` 时 body 是密文。本仓当时发明文 body，只要带上这两个
+里任意一个，上游立刻回 `400 {"error":"x-request-pin or x-requested-at..."}`（逐头二分实测），
+所以那一轮**必须不发**；2026-12-16 起已实现同款 masticate 请求体加密，chatStream 改为
+发密文并配对带上这两条头（见下面第三轮小节）；`x-request-id` / `x-ahanet-timeout` 单独带没事。
 
 明文 body 本身不受影响：客户端风格头 + 明文 JSON 打 `api5-normal.mchost.guru` 实测 200 出 SSE 正文
 （`go test -tags wirecheck ./internal/upstream -run TestWireCheckLive -v`，需 `TW2A_CAP` 指向抓包 jsonl）。
@@ -746,12 +746,12 @@ gzip/deflate 走标准库，br 走 `andybalholm/brotli`，zstd 走 `klauspost/co
 宁可少对齐一层，也不能发坏包。端到端有 `TestWireTransportHeaderOrderEndToEnd` 钉住 ——
 它在 TLS listener 侧读**明文**头，核对顺序与头名大小写。
 
-**故意没做的两条**：
+**当时故意没做的两条**（2026-12-16 更新：第一条里的 pin/at 与请求体加密已实现）：
 
-- **`X-Medusa` / `X-Helios` / `x-request-pin` / `x-requested-at`**：客户端这几条伴随
-  的是**加密 body**，本仓发明文，带了反而 400。这条差异无法用「头对齐」消除，
-  只能实现那套加密 —— 属于另一件事。
-- **请求体加密**：同上，是最硬的一条差异（见本文前面的结论）。
+- **`X-Medusa` / `X-Helios` / `x-request-pin` / `x-requested-at`**：是**加密 body** 的伴随头。
+  `x-request-pin` / `x-requested-at` 现在随 masticate 密文一起发（见第三轮小节）；
+  `X-Medusa` / `X-Helios` 是 TTNet 原生 mssdk 层加的，仍未发。
+- **请求体加密**：已实现（AES-256-GCM masticate，见第三轮小节）。
 
 ### 2026-12-16 第三轮对拍（Trae CN 3.4.37 / Trae 3.6.24，HTTP/2）
 
@@ -775,8 +775,33 @@ gzip/deflate 走标准库，br 走 `andybalholm/brotli`，zstd 走 `klauspost/co
 `HTTP/2.0 200 text/event-stream`，流式正文正常；INTL 打 `api22-normal-alisg.mchost.guru`
 同样 h2 200 SSE（选中模型报 plan 限制属于账号权益，不是头/协议问题）。
 
-**仍然没对齐的一条**：`x-request-pin` / `x-requested-at` / `x-helios` / `x-medusa` /
-`x-neptune` 只随加密 body 出现；本仓发明文 body，带这些会被上游按密文解而 400，继续不发。
+**请求体加密（masticate）已对齐**：`harness.dll` 里能搜到全套报错串——
+`masticate is enabled but key mics_sj3gy is missing` / `invalid masticate key encoding` /
+`failed to generate masticate request pin: AES-256-GCM encryption failed`。即 chat body 是
+**AES-256-GCM**；算法与公开同血统实现（`ywconetime/trae2api-` 的 `crypto.go`、
+`ruoxhub/magpie-traecode` 的 `lib/crypto.mjs`）一致，并用 2026-12-16 两区抓包**回解验证**：
+`body = base64_std(nonce[12] ‖ ct ‖ tag[16])`、`key = BASE_KEY[32]` 前 8 字节与 `salt` 异或、
+`salt = x-request-pin`（16 hex）、`aad = ascii(x-requested-at)`。已实现
+`internal/upstream/bodycrypto.go`：`chatStream` 每次请求现生成 salt/nonce，加密
+`PrepareBody` 的结果再配对写两条头；单测里用独立 Python 算出的黄金向量钉住 BASE_KEY 与
+参数。两区真 token 实测（h2）都是 200 出流。
+
+`x-helios` / `x-medusa` / `x-neptune` **仍未发**：它们不是 harness 发的，是 TTNet 原生
+mssdk 层（`sscronet.dll` / metasec）加的（中文域名都有、国际域名没有；同机一次抓包里
+Electron 栈和 harness 栈都带），纯 Go 复刻等于重写风控 SDK；上游接受不带的请求（实测 200）。
+
+**单条 `get_detail_param`（IDE 插件通道）已按抓包单独一套**：`x-plugin-channel: icube-ai`、
+`x-ide-version-code: 20260212`（`@byted-icube/ai-modules-chat` 硬编码常量，两区同值）、
+`x-request-id` 为不带 `req_` 的 uuid、`x-os-version` 做 URL 编码、UA 回到 Chromium 家族串；
+没有 `x-app-version` / `x-ide-version` / trace 三件套 / `x-harness` / `x-user-region` /
+`x-requested-at-ms`。`batch_get_detail_param` 与 chat 仍走 harness 那套（2026-12-16 抓包）。
+
+**INTL 的 `x-user-region` / `store-country-code` 改为账号字段驱动**：账号新增
+`region` / `storeCountryCode`（`auths/*.json` 的 `auth` 块，登录时国际版按回调 host 落盘区码，
+如 `growsg-*` → `SG`），没填时按 `ApiHost` 推导区、商店国家回落抓包值 `kr`；客户端那边这两个
+值来自 `userInfo.account.storeRegion / storeCountryCode`，本仓拿不到 userInfo，只能兜底。
+另外 `x-requested-at-ms` 只发 CN（INTL 3.6.24 抓包里没有）。
+
 
 ### TLS 指纹：从脚本栈换成浏览器栈
 

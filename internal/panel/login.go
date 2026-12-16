@@ -292,6 +292,11 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	a.Domain, a.ApiHost = "trae.cn", upstream.OAuthHost
 	if domain, apiHost := intlHost(cb.Host); domain != "" {
 		a.Domain, a.ApiHost = domain, apiHost
+		// 国际版区码随 OAuth host 落盘（x-user-region 用；商店国家客户端从 userInfo 读，
+		// 本仓拿不到时由 upstream 兜底默认值）。
+		if r := upstream.RegionForHost(apiHost); r != "" {
+			a.Region = r
+		}
 	}
 	a.FilePath = path
 	if err := a.SaveAtomic(); err != nil {

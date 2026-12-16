@@ -25,7 +25,7 @@ func auditDeltaWire(t *testing.T, path, body string) map[string]any {
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &captured)
+			_ = json.Unmarshal(decryptWireBody(r, raw), &captured)
 			return &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},

@@ -692,12 +692,20 @@ func modelFromChatBody(body []byte) string {
 }
 
 func (c *Client) chatStream(a *auth.Auth, body []byte, header time.Duration) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	req, err := http.NewRequest(http.MethodPost, c.agentBaseFor(a)+EpChat, bytes.NewReader(PrepareBody(body)))
+	// 先按 OpenAI→SOLO 改写，再用客户端同款 masticate（AES-256-GCM）加密请求体：
+	// x-request-pin / x-requested-at 与密文必须配对生成，所以在建请求前一次算好。
+	encBody, pin, requestedAt, encErr := EncryptChatBody(PrepareBody(body))
+	if encErr != nil {
+		return nil, 0, nil, encErr
+	}
+	req, err := http.NewRequest(http.MethodPost, c.agentBaseFor(a)+EpChat, bytes.NewReader([]byte(encBody)))
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	req = tagEgress(req, a)
 	SOLOHeaders(req, a, true)
+	req.Header.Set("X-Request-Pin", pin)
+	req.Header.Set("X-Requested-At", requestedAt)
 	// 请求级首字节定时器：按模型给不同上限（慢推理 600s、快模型 240s）。
 	// 只作用于 Do 阶段；拿到响应头后停表，流式正文仍只受 idle 看门狗约束。
 	reqCtx, cancel := context.WithCancel(context.Background())

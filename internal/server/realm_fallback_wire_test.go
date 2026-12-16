@@ -44,7 +44,7 @@ func recordingUpstream(t *testing.T, fn func(call int, c wireCall) (status int, 
 				}, nil
 			}
 			raw, _ := io.ReadAll(r.Body)
-			c := wireCall{auth: r.Header.Get("Authorization"), body: raw}
+			c := wireCall{auth: r.Header.Get("Authorization"), body: decryptWireBody(r, raw)}
 			*calls = append(*calls, c)
 			status, body, isStream := fn(len(*calls), c)
 			ct := "application/json"

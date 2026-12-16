@@ -47,6 +47,15 @@ type Auth struct {
 	Nickname     string
 	FilePath     string // 落盘路径；refresh 后原子写回
 
+	// Region / StoreCountryCode 国际版账号的区与商店国家。
+	//
+	// 客户端把这两个值放在 x-user-region / store-country-code 头里（2026-12-16 抓包：
+	// x-user-region: SG、store-country-code: kr、store-country-code-src: uid）。它们是
+	// 账号属性（登录后随 userInfo 落盘），国内版恒为 x-user-region: CN 且不发 store-country-code。
+	// 空值由 upstream 的 regionFor / storeCountryCodeFor 按 ApiHost 或内置默认兜底。
+	Region           string
+	StoreCountryCode string
+
 	// DevicePrivateKeyPEM 设备证明私钥（EC P-256，PKCS#8 或 SEC1 PEM）。
 	//
 	// 为什么需要（2026-12-07）：Trae 新版 ExchangeToken 要 DeviceProof 签名，
@@ -251,6 +260,8 @@ func parseNested(raw []byte) (*Auth, error) {
 			// 但它只在 auths/*.json 里出现，绝不进任何 API 响应（Status 结构没有它）。
 			DevicePrivateKeyPEM string `json:"devicePrivateKeyPem"`
 			DeviceCredSource    string `json:"deviceCredSource"`
+			Region              string `json:"region"`
+			StoreCountryCode    string `json:"storeCountryCode"`
 		} `json:"auth"`
 		Account struct {
 			UID          string `json:"uid"`
@@ -272,6 +283,8 @@ func parseNested(raw []byte) (*Auth, error) {
 		DeviceSeed:          n.Auth.DeviceSeed,
 		DevicePrivateKeyPEM: n.Auth.DevicePrivateKeyPEM,
 		DeviceCredSource:    n.Auth.DeviceCredSource,
+		Region:              n.Auth.Region,
+		StoreCountryCode:    n.Auth.StoreCountryCode,
 		UID:                 n.Account.UID,
 		EnterpriseID:        n.Account.EnterpriseID,
 		Nickname:            n.Account.Nickname,
@@ -293,6 +306,8 @@ func parseFlat(raw []byte) (*Auth, error) {
 		DeviceSeed          int64  `json:"deviceSeed"`
 		DevicePrivateKeyPEM string `json:"devicePrivateKeyPem"`
 		DeviceCredSource    string `json:"deviceCredSource"`
+		Region              string `json:"region"`
+		StoreCountryCode    string `json:"storeCountryCode"`
 		UID                 string `json:"uid"`
 		EnterpriseID        string `json:"enterpriseId"`
 		Nickname            string `json:"nickname"`
@@ -311,6 +326,8 @@ func parseFlat(raw []byte) (*Auth, error) {
 		DeviceSeed:          f.DeviceSeed,
 		DevicePrivateKeyPEM: f.DevicePrivateKeyPEM,
 		DeviceCredSource:    f.DeviceCredSource,
+		Region:              f.Region,
+		StoreCountryCode:    f.StoreCountryCode,
 		UID:                 f.UID,
 		EnterpriseID:        f.EnterpriseID,
 		Nickname:            f.Nickname,
@@ -374,6 +391,8 @@ func (a *Auth) saveAtomicLocked() error {
 			"deviceSeed":          a.DeviceSeed,
 			"devicePrivateKeyPem": a.DevicePrivateKeyPEM,
 			"deviceCredSource":    a.DeviceCredSource,
+			"region":              a.Region,
+			"storeCountryCode":    a.StoreCountryCode,
 		},
 		"account": map[string]any{
 			"uid":          a.UID,

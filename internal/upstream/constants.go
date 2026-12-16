@@ -76,7 +76,7 @@ const (
 	// 与实际调度地址分离，复刻时必须照抄逻辑域名，不能拿 req.URL.Host 拼。
 	//
 	// 值 = 前缀 + 同一条 path，见 soloReferer。
-	RefererBaseCN  = "https://trae-api-cn.mchost.guru"
+	RefererBaseCN   = "https://trae-api-cn.mchost.guru"
 	RefererBaseIntl = "https://coresg-normal.trae.ai"
 
 	Function = "solo_work_lite"
@@ -92,15 +92,15 @@ const (
 	// EpModelsBatch 客户端**模型选择器**用的批量端点：一次要 7 个 function，每组一份配置表。
 	// 与单 function 的 EpModels 是两个视图（可见性标志与上下文口径都不同），
 	// 见 fetchBatchCatalog 的说明。同一 host 上并存，客户端走这个。
-	EpModelsBatch   = "/api/ide/v1/batch_get_detail_param"
-	EpExchange = "/cloudide/api/v3/trae/oauth/ExchangeToken"
+	EpModelsBatch = "/api/ide/v1/batch_get_detail_param"
+	EpExchange    = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 	// EpExchangeV3 新版换票端点（2026-09-16 协议迁移）。
 	//
 	// 与旧端点并存：新版要求 DeviceProof 签名（ECDSA P-256），缺了报 20405；
 	// 没有设备私钥的账号仍走旧端点，保持向后兼容。
 	EpExchangeV3 = "/trae/api/v3/oauth/ExchangeToken"
 	// PlatformCode 新版换票请求体的固定值（客户端 IDE_PC）。
-	PlatformCode = "IDE_PC"
+	PlatformCode    = "IDE_PC"
 	EpUserInfo      = "/cloudide/api/v3/trae/GetUserInfo"
 	EpCheckinStatus = "/trae/api/v2/ug/checkin_credits/status"
 	EpCheckinClaim  = "/trae/api/v2/ug/checkin_credits/claim"
@@ -155,6 +155,17 @@ const (
 	//   x-app-version 字面量 "default"；新版都改回真版本号了。）
 	IdeVersionIntl     = "3.6.24"
 	IdeVersionCodeIntl = "20261110"
+
+	// IdeVersionCodePlugin 是 IDE 插件通道（x-plugin-channel: icube-ai，单条
+	// get_detail_param）的 x-ide-version-code。2026-12-16 抓包实测：值 20260212，
+	// 来自 @byted-icube/ai-modules-chat 里的硬编码常量，两区相同，不随 appVersion 变。
+	IdeVersionCodePlugin = "20260212"
+	// PluginChannel 单条 get_detail_param 的 x-plugin-channel（ai-modules-chat）。
+	PluginChannel = "icube-ai"
+	// IntlRegionDefault / IntlStoreCountryDefault 国际版账号地区/商店国家在本仓
+	// 没有账号数据时的兜底值（2026-12-16 抓包实测：SG / kr）。
+	IntlRegionDefault       = "SG"
+	IntlStoreCountryDefault = "kr"
 )
 
 // SlotRoute 走租户自定义槽位的模型：config_name 指槽位、model 指槽位里具体那个上游模型。
