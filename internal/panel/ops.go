@@ -129,9 +129,6 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cb callbackCreds
-	// 完整凭证里若带官方客户端的 machineId/deviceId，就原样沿用（见下方会话构造）：
-	// SOLO 的 X-Device-Id 有合法域，换成随机值可能直接把号打成 4011。
-	origMachine, origDevice := "", ""
 	if strings.HasPrefix(trim, "{") {
 		a, perr := auth.Parse([]byte(trim))
 		if perr != nil {
@@ -139,10 +136,11 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 				"（只有 refreshToken 的备份请用「添加账号 → refreshToken 直登」）")
 			return
 		}
-		origMachine, origDevice = a.MachineID, a.DeviceID
 		cb = callbackCreds{
 			Access: a.JWT(), Refresh: a.RefreshTokenValue(), Expires: a.ExpiresAtValue(),
 			UID: a.UID, Nickname: a.Nickname, Ent: a.EnterpriseID, Host: a.ApiHost,
+			MachineID: a.MachineID, DeviceID: a.DeviceID,
+			DevicePrivateKey: a.DevicePrivateKeyPEMValue(), DeviceCredSource: a.DeviceCredSource,
 		}
 	} else if cb, err = parseCallback(trim); err != nil {
 		writeErr(w, http.StatusBadRequest, "回调链接解析失败："+err.Error())
@@ -158,17 +156,25 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 一次性登录会话：completeLogin 从会话里取 machine/device。
-	// 导入的凭证自带设备号时原样沿用（等于复用官方客户端身份）；缺失或非法才生成——
-	// 旧版这里固定 randHex(16)，产出的 32hex 一定会被上游按 4011 拒掉。
-	machine := origMachine
-	var e1 error
+	// 完整凭证 JSON 里带了官方客户端的 machine/device 时必须原样保留（合法时）；
+	// 缺失或非法才生成——旧版这里固定 randHex(16)，产出的 32hex 一定会被上游按 4011 拒掉。
+	machine := cb.MachineID
 	if machine == "" {
-		machine, e1 = randHex(16)
+		var e1 error
+		machine, e1 = randHex(32)
+		if e1 != nil {
+			writeErr(w, http.StatusInternalServerError, "random failed")
+			return
+		}
 	}
-	device, e2 := auth.SoloDeviceIDOrDefault(origDevice)
+	device, e2 := auth.SoloDeviceIDOrDefault(cb.DeviceID)
+	if e2 != nil {
+		writeErr(w, http.StatusInternalServerError, "random failed")
+		return
+	}
+	privateKey, credSource := cb.DevicePrivateKey, cb.DeviceCredSource
 	id, e3 := randHex(16)
-	if e1 != nil || e2 != nil || e3 != nil {
+	if e3 != nil {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
 	}
@@ -176,7 +182,10 @@ func (p *Panel) accountImport(w http.ResponseWriter, r *http.Request) {
 	if p.logins == nil {
 		p.logins = map[string]loginSession{}
 	}
-	p.logins[id] = loginSession{Machine: machine, Device: device, At: time.Now()}
+	p.logins[id] = loginSession{
+		Machine: machine, Device: device,
+		DevicePrivateKey: privateKey, DeviceCredSource: credSource, At: time.Now(),
+	}
 	p.loginMu.Unlock()
 
 	uid, nick, code, err := p.completeLogin(id, cb)
