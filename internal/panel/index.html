@@ -89,7 +89,7 @@ body {
   content: ''; position: absolute; left: 2px; top: 6px; bottom: 6px; width: 3px;
   border-radius: 3px; background: var(--accent);
 }
-.nav a svg { width: 15px; height: 15px; flex: none; opacity: .85; }
+.nav a svg { width: 15px; height: 15px; flex: none; opacity: .88; }
 .nav .sig {
   margin: 0 10px 10px; padding: 10px 12px; border: 1px solid var(--line-soft);
   border-radius: 10px; background: var(--surface-2); font-size: 11.5px; color: var(--ink-3);
@@ -172,9 +172,9 @@ body {
 .qdot.skip { background: var(--ink-3); }
 @keyframes qpulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .qdot.run { animation: none; } }
-.pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
-.pulse.bad { background: var(--bad); }
-.pulse.warn { background: var(--warn); }
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; box-shadow: 0 0 0 3px var(--ok-soft); }
+.pulse.bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+.pulse.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
 
 .main {
   min-width: 0; display: flex; flex-direction: column;
@@ -625,6 +625,7 @@ button.mini[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accen
    与「运行日志」页里的请求记录表并存：那张是「进程内最近 N 条 + 时间区间」的
    快速视图，这张是跨重启归档的多列大屏（推理强度 / 缓存 / 执行器 / 上下文展开）。
    配色一律走本仓既有 token，事件标签复用 .tag 三态，不另起一套 .tag-badge。 */
+.events-actions { display: flex; align-items: center; gap: 6px; }
 .events-header {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 15px 18px 12px;
 }
@@ -707,6 +708,7 @@ button.mini[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accen
 .ip-mono { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
 .ua-cell { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--ink-3); cursor: help; }
 /* 上下文弹窗：一条消息一块，长文 pre-wrap；纵向滚动交给 .dlg .body。 */
+.ev-ctx { padding: 2px 0; display: flex; flex-direction: column; gap: 10px; }
 .ev-ctx-msg {
   display: grid; grid-template-columns: 76px 1fr; gap: 10px; align-items: start;
 }
