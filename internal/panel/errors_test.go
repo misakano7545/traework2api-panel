@@ -22,6 +22,7 @@ func TestAggregateErrorsTraeSamples(t *testing.T) {
 		// 噪声：不该进汇总
 		{Text: `checkin 159846356757737: already checked in`, TS: ts},
 		{Text: `checkin 159846356757737: ok +50`, TS: ts},
+		{Text: `checkin catch-up: 已过 9 点签到小时，补跑一轮`, TS: ts},
 		{Text: `[grant] 93928512828617 code_fission_202609: code=9090 活动暂不可用`, TS: ts},
 		// 未归类 WARN 不能丢
 		{Text: `WARN: 某种新文案还没登记`, TS: ts},

@@ -100,11 +100,14 @@ func errKindOf(line string) (kind, code, sev string) {
 		}
 		return "", "", ""
 	case strings.HasPrefix(line, "checkin "):
-		switch {
-		case strings.Contains(line, ": ok +"), strings.Contains(line, "already checked in"),
-			strings.Contains(line, "status ok"), strings.Contains(line, "checked_in=true"):
-			return "", "", ""
-		case strings.Contains(line, "session dead"):
+		// 这个前缀下多数行是进度播报（补跑 / 已签 / 换指纹），只有带失败语义的才算故障。
+		for _, ok := range []string{": ok +", "already checked in", "status ok", "checked_in=true",
+			"补跑", "已过 ", "跳过轮换", "已换设备指纹", "status still checked_in=false"} {
+			if strings.Contains(line, ok) {
+				return "", "", ""
+			}
+		}
+		if strings.Contains(line, "session dead") {
 			return "会话失效", "", sevBad
 		}
 		return "签到失败", "", sevWarn
@@ -170,6 +173,9 @@ func AggregateErrors(lines []LogLine) []ErrStat {
 			acct = m[1]
 		} else if m := errReCheckin.FindStringSubmatch(txt); m != nil {
 			acct = m[1]
+			if acct == "catch-up" { // 汇总结论行没有账号归属
+				acct = ""
+			}
 		}
 		model := ""
 		if m := errReModel.FindStringSubmatch(txt); m != nil {
