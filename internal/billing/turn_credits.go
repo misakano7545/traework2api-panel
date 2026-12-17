@@ -130,23 +130,32 @@ func (ts *turnState) remember(key string, r *turnReading) {
 	ts.readings[key] = r
 }
 
-// fetchTurnRecord 查一次账单并解出累计积分。ok=false 表示网络/解析失败或空记录
-// （上游还没落账），调用方应继续重试或放弃，绝不能据此写 0。
-func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, sessionID string) (*turnRecord, bool) {
+// billingReadTimeout 单次账单 HTTP 读取的上限（移植 magpie BILLING_TIMEOUT=2000）：
+// 整体等待预算可能更长（非流式 2.5s），但单次请求不许被挂死连接拖住。
+const billingReadTimeout = 2000 * time.Millisecond
+
+// fetchTurnRecord 查一次账单并解出累计积分。
+//
+// 返回 (record, terminal, ok)：
+//   - ok=true：成功解出一条已落账记录；
+//   - terminal=true：上游明确拒绝（4xx 非 429、业务 code≠0），本轮再问也不会有，
+//     调用方应立即放弃（与 magpie recordOf 返回 false 同义）；
+//   - 其余 (nil,false,false)：网络/5xx/429/空信封，落账有延迟，调用方可在预算内重试。
+func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, sessionID string) (*turnRecord, bool, bool) {
 	if c == nil || c.disabled.Load() || accessToken == "" || sessionID == "" {
-		return nil, false
+		return nil, false, false
 	}
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
 	if base == "" {
-		return nil, false
+		return nil, false, false
 	}
 	payload, err := json.Marshal(map[string]string{"session_id": sessionID})
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+Path, bytes.NewReader(payload))
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Cloud-IDE-JWT "+accessToken)
@@ -154,26 +163,32 @@ func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, session
 	resp, err := c.http.Do(req)
 	if err != nil {
 		c.noteFail(FailNetwork, truncate(err.Error(), 120))
-		return nil, false
+		return nil, false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		c.noteFail(FailStatus, strconv.Itoa(resp.StatusCode))
-		return nil, false
+		// 429 与 5xx 可能稍后恢复/落账，允许重试；其余 4xx 是本轮拿不到的终态。
+		terminal := resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500
+		return nil, terminal, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil || len(raw) > maxBody {
 		c.noteFail(FailParse, "body")
-		return nil, false
+		return nil, false, false
 	}
 
 	// 兼容两种外壳：直接的 {user_usage_group_by_session:{...}}，
-	// 或 {code:0,data:{user_usage_group_by_session:{...}}}。
+	// 或 {code:0,data:{code:0,user_usage_group_by_session:{...}}}。
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
 		c.noteFail(FailParse, "json")
-		return nil, false
+		return nil, false, false
+	}
+	// 业务码非 0 = 这条记录被拒（与 magpie 一致立即终止，不再重试）。
+	if billingCodeRejected(top) {
+		return nil, true, false
 	}
 	sessRaw := top["user_usage_group_by_session"]
 	if len(sessRaw) == 0 {
@@ -189,12 +204,12 @@ func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, session
 		}
 	}
 	if len(sessRaw) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	var w turnWireSession
 	if err := json.Unmarshal(sessRaw, &w); err != nil {
 		c.noteFail(FailParse, "session")
-		return nil, false
+		return nil, false, false
 	}
 
 	// extra_info 与顶层平铺字段都可能出现，优先 extra_info（Fetch 已验证的位置）。
@@ -231,13 +246,37 @@ func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, session
 	// 空信封（积分/token 全 0）= 还在写，交给上层继续等。
 	if in <= 0 && out <= 0 && cr <= 0 && (credits == nil || *credits <= 0) {
 		c.noteFail(FailEmpty, "")
-		return nil, false
+		return nil, false, false
 	}
 	rec := &turnRecord{input: in, output: out, cacheRead: cr}
 	if credits != nil {
 		rec.credits = *credits
 	}
-	return rec, true
+	return rec, false, true
+}
+
+// billingCodeRejected 判断账单外壳的业务码是否非 0（可嵌套在 data.code）。
+// 与 magpie recordOf 的 `if (code !== "0") return false` 一致：被拒的记录本轮
+// 不会再落账，应立刻放弃。缺 code 字段视为成功。
+func billingCodeRejected(top map[string]json.RawMessage) bool {
+	check := func(m map[string]json.RawMessage) bool {
+		raw, ok := m["code"]
+		if !ok {
+			return false
+		}
+		s := strings.Trim(strings.TrimSpace(string(raw)), "\"")
+		return s != "" && s != "0"
+	}
+	if check(top) {
+		return true
+	}
+	if d, ok := top["data"]; ok {
+		var dm map[string]json.RawMessage
+		if json.Unmarshal(d, &dm) == nil {
+			return check(dm)
+		}
+	}
+	return false
 }
 
 // sumCreditsBySource 把 credits_by_source 各来源相加。值可能是 number 或 string 数字；
@@ -293,6 +332,13 @@ func roundCredit(v float64) float64 {
 	return math.Round(v*10000) / 10000
 }
 
+func min64(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // ownCharge 与 magpie ownCharge 同构：无基线时，只有账单 input 与本轮 prompt
 // （2%/64 token 容差）、output 不超过本轮回复（+64）才认定是本轮自己的花费。
 func ownCharge(r *turnRecord, prompt, completion int64) bool {
@@ -306,7 +352,8 @@ func ownCharge(r *turnRecord, prompt, completion int64) bool {
 	if d := r.input - prompt; d > tol || d < -tol {
 		return false
 	}
-	return r.output <= 0 || completion <= 0 || r.output <= completion+64
+	// 与 magpie ownCharge 逐字对齐：record.output 缺失(0) 放行；否则必须 ≤ 本轮+64。
+	return r.output <= completion+64
 }
 
 // TurnCredit 一轮同步结算的结果。
@@ -357,9 +404,15 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 		if remaining <= 0 {
 			break
 		}
-		callCtx, cancel := context.WithTimeout(ctx, remaining)
-		rec, got := c.fetchTurnRecord(callCtx, base, accessToken, sessionID)
+		// 单次读取有独立上限（对齐 magpie BILLING_TIMEOUT=2000）：整体等待预算
+		// 可能更长（非流式 2.5s），但一次挂死请求最多占 2s，剩余时间仍可重试。
+		callCtx, cancel := context.WithTimeout(ctx, min64(remaining, billingReadTimeout))
+		rec, terminal, got := c.fetchTurnRecord(callCtx, base, accessToken, sessionID)
 		cancel()
+		if terminal {
+			// 上游明确拒绝（4xx 非 429 / code≠0）：本轮再问也不会落账，立刻放弃。
+			return TurnCredit{}, false
+		}
 		if got {
 			rt := rec.total()
 			if before == nil || rt > saw {

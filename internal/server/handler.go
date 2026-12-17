@@ -1777,7 +1777,9 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 }
 
 const (
-	creditWaitStreamDefault = 1500 * time.Millisecond
+	// 缺省对齐 magpie trae 插件 BILLING_WAIT：流式收尾 400ms、非流式 2500ms。
+	// 账单落账慢的部署可用 billing.credits_wait_stream_ms 覆盖（本机实测 1500ms 命中更稳）。
+	creditWaitStreamDefault = 400 * time.Millisecond
 	creditWaitBodyDefault   = 2500 * time.Millisecond
 )
 
@@ -1835,7 +1837,26 @@ func (h *Handler) settleTurnCredit(ctx context.Context, acct *auth.Auth, body []
 	if !ok {
 		return billing.TurnCredit{}, false
 	}
+	// 与 magpie trae 插件 withBilling 对齐：magpie 账本读单数 credit；
+	// 同时写复数 credits 兼容按 OpenAI 惯例读该字段的客户端。
 	usage["credit"] = tc.Credits
+	usage["credits"] = tc.Credits
+	// 账单里的真实缓存命中回填到响应（上游 SSE 该字段恒 0，见 billing.go 顶注）：
+	// 仅当账单给出正值且响应未报缓存时补，避免覆盖上游已给的非零值。
+	if tc.CacheRead > 0 {
+		if cur, _ := numField(usage, "cache_read_input_tokens"); cur <= 0 {
+			usage["cache_read_input_tokens"] = tc.CacheRead
+			usage["cached_tokens"] = tc.CacheRead
+			if det, ok := usage["prompt_tokens_details"].(map[string]any); ok {
+				if c, _ := numField(det, "cached_tokens"); c <= 0 {
+					det["cached_tokens"] = tc.CacheRead
+				}
+			} else {
+				usage["prompt_tokens_details"] = map[string]any{"cached_tokens": tc.CacheRead}
+			}
+			delete(usage, "magpie_cache_unknown")
+		}
+	}
 	return tc, true
 }
 

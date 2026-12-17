@@ -565,12 +565,30 @@ func StreamAggregated(w http.ResponseWriter, resp map[string]any, stat *StreamSt
 		}
 	}
 
-	// 收尾帧：finish_reason + usage，然后唯一的 [DONE]。
-	// 聚合模式同样在收尾前结算（usage 已聚合完整，回调可就地补 credit）。
-	if stat != nil && stat.SettleUsage != nil && usage != nil {
+	// 收尾帧序：挂了 SettleUsage（credits_enabled）才用插件帧序「finish 帧不带
+	// usage → 同步结算补 credit → 独立 usage-only 帧（choices:[]）→ [DONE]」；
+	// 未挂时保持既有行为（usage 与 finish 同帧），零行为变化。
+	if usage != nil && stat != nil && stat.SettleUsage != nil {
+		if err := writeChunk(map[string]any{}, finish, nil); err != nil {
+			return err
+		}
 		stat.SettleUsage(usage)
-	}
-	if err := writeChunk(map[string]any{}, finish, usage); err != nil {
+		uchunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{},
+			"usage":   usage,
+		}
+		raw, _ := json.Marshal(uchunk)
+		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+	} else if err := writeChunk(map[string]any{}, finish, usage); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
@@ -822,6 +840,24 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 	writeDONE := func() error {
 		return writeRaw("data: [DONE]\n\n")
 	}
+	// writeUsageFrame 发一个 OpenAI stream_options.include_usage 形态的收尾帧：
+	// choices 为空数组、只带 usage。magpie trae 插件就是「finish 帧 → 等账单补
+	// credit → 独立 usage 帧 → [DONE]」的顺序；usage 必须在账单结算之后才完整。
+	writeUsageFrame := func(u map[string]any) error {
+		if u == nil {
+			return nil
+		}
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"model":   model,
+			"choices": []any{},
+			"usage":   u,
+		}
+		raw, _ := json.Marshal(chunk)
+		return writeRaw("data: " + string(raw) + "\n\n")
+	}
 
 	// 保活：静默满一个间隔就往下游发一个注释帧——**首字节之前也发**，且首字节之前用
 	// 更短的节拍（headKeepaliveInterval）：那一段正是客户端最容易放弃的地方（3~4s 就
@@ -982,13 +1018,25 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 				if sawToolCalls && (fr == "" || fr == "stop") {
 					fr = "tool_calls"
 				}
-				// 终态结算钩子：在写收尾帧之前、不持 wmu 时调用（回调可能有界阻塞，
-				// 如同步查账单补 usage.credit）。只认终态 done——续写器已把段间 done
-				// 吞掉，这里看到的 done 就是整轮唯一的收尾。
-				if stat != nil && stat.SettleUsage != nil && pendingUsage != nil {
-					stat.SettleUsage(pendingUsage)
-				}
-				if err := writeChunk(map[string]any{}, fr); err != nil {
+				// 帧序：只有挂了 SettleUsage（credits_enabled 开启）才用 magpie 插件
+				// 帧序「finish 帧不带 usage → 同步结算 → 独立 usage-only 帧 → [DONE]」；
+				// 未启用时保持既有行为（usage 挂 finish 帧），零行为变化。
+				// 结算在 finish 帧之后、usage 帧之前，回调不持 wmu、有界阻塞；
+				// 只认终态 done（续写器已吞段间 done，这里是整轮唯一收尾）。
+				if stat != nil && stat.SettleUsage != nil {
+					u := pendingUsage
+					pendingUsage = nil
+					if err := writeChunk(map[string]any{}, fr); err != nil {
+						return lastUsage, err
+					}
+					if u != nil {
+						stat.SettleUsage(u)
+						if err := writeUsageFrame(u); err != nil {
+							return lastUsage, err
+						}
+					}
+				} else if err := writeChunk(map[string]any{}, fr); err != nil {
+					// 既有行为：usage 在 pendingUsage 里，由 writeChunk 隐式带入 finish 帧。
 					return lastUsage, err
 				}
 				if err := writeDONE(); err != nil {
