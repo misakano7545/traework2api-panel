@@ -2249,7 +2249,7 @@ function logLevel(e) {
 let logTab = 'events';
 
 function setLogTab(t) {
-  logTab = t === 'sys' ? 'sys' : 'events';
+  logTab = (t === 'sys' || t === 'errors') ? t : 'events';
   const tabs = $('logTabs');
   if (tabs) {
     tabs.querySelectorAll('button[data-ltab]').forEach(b => {
@@ -2258,15 +2258,56 @@ function setLogTab(t) {
       b.setAttribute('aria-selected', String(on));
     });
   }
-  const pe = $('logPaneEvents'), ps = $('logPaneSys');
-  if (pe) pe.hidden = logTab !== 'events';
-  if (ps) ps.hidden = logTab !== 'sys';
+  ['events', 'errors', 'sys'].forEach(k => {
+    const el = $('logPane' + k[0].toUpperCase() + k.slice(1));
+    if (el) el.hidden = logTab !== k;
+  });
 }
 
 // loadLogTab 只拉当前页签的数据：5s 轮询不再为一个看不见的页签打接口。
 function loadLogTab() {
   if (logTab === 'sys') return loadLogs();
+  if (logTab === 'errors') return loadErrors();
   return loadEvents();
+}
+
+// 错误汇总：后端已聚合排序，这里只渲染（与 WorkBuddy 面板同名页同构）。
+async function loadErrors() {
+  const tb = $('errBody');
+  if (!tb) return;
+  try {
+    const d = await api('error_summary');
+    renderErrorSummary(d);
+  } catch (err) {
+    tb.innerHTML = '<tr><td colspan="7" class="empty">读取失败：' + esc(err.message || String(err)) + '</td></tr>';
+    if ($('errNote')) $('errNote').textContent = '读取失败';
+    if ($('errTabBadge')) $('errTabBadge').hidden = true;
+  }
+}
+
+function renderErrorSummary(d) {
+  const rows = (d && d.rows) || [];
+  const badge = $('errTabBadge');
+  if (badge) {
+    badge.textContent = String(rows.length);
+    badge.hidden = rows.length === 0;
+  }
+  const tb = $('errBody');
+  if (tb) {
+    tb.innerHTML = rows.length ? rows.map(r =>
+      '<tr class="' + (r.sev === 'bad' ? 'lv-e' : r.sev === 'warn' ? 'lv-w' : '') + '">' +
+      '<td>' + esc(r.account || '—') + '</td>' +
+      '<td>' + esc(r.kind) + '</td>' +
+      '<td>' + esc(r.code || '—') + '</td>' +
+      '<td>' + esc(r.model || '—') + '</td>' +
+      '<td class="num">' + r.count + '</td>' +
+      '<td>' + esc(r.last || '—') + '</td>' +
+      '<td class="sample" title="' + esc(r.sample_full || r.sample || '') + '">' + esc(r.sample || '') + '</td></tr>'
+    ).join('') : '<tr><td colspan="7" style="color:var(--ink-3)">窗口内没有 WARN/ERR</td></tr>';
+  }
+  if ($('errNote')) {
+    $('errNote').textContent = d ? '扫描 ' + (d.scanned || 0) + ' 行 · ' + rows.length + ' 类 · 截至 ' + (d.updated_at || '—') : '—';
+  }
 }
 
 async function loadLogs() {
