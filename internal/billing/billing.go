@@ -159,6 +159,10 @@ type Client struct {
 	// 是否登记成功无关**（复审 P1：表满后继续共享串行保证）。
 	shards [shardCount]sync.Mutex
 
+	// turn 精确积分差分状态（turn_credits.go）：独立于 sessions/shards，
+	// 用 ctx 可取消的 per-key 门闩 + 短临界区基线表，HTTP 期间不持锁。
+	turn *turnState
+
 	diag diag
 }
 
@@ -171,6 +175,7 @@ func New(timeout time.Duration) *Client {
 		http:     &http.Client{Timeout: timeout},
 		timeout:  timeout,
 		sessions: make(map[string]*tracker, 64),
+		turn:     newTurnState(),
 		diag: diag{
 			counts:  make(map[FailKind]int64, 8),
 			lastLog: make(map[FailKind]time.Time, 8),
@@ -499,6 +504,30 @@ func (c *Client) FetchDelta(ctx context.Context, base, accessToken, uid, session
 		CacheWriteTok: 0,
 		Credits:       0,
 	}, true
+}
+
+// AlignDelta 用一次已拿到的账单累计快照对齐 FetchDelta 的对账基线，避免同一轮
+// 「同步结算积分 + 异步缓存回填」打两次账单接口（复审 P1-5）。
+//
+// 必须在拿到权威累计值（FetchTurnCredits 的 TotalIn/TotalCR）后调用：直接把
+// confirmed 基线设为该累计值并清空 pending，后续 FetchDelta 从这里继续增量对账。
+// 表满（sessionState=nil）时静默跳过，退回原有异步回填逻辑。
+func (c *Client) AlignDelta(base, uid, sessionID string, inputTokens, cacheRead int64) {
+	if c == nil || sessionID == "" {
+		return
+	}
+	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + uid + "|" + sessionID
+	idx := shardIndex(key)
+	c.shards[idx].Lock()
+	defer c.shards[idx].Unlock()
+	tr := c.sessionState(key)
+	if tr == nil {
+		return
+	}
+	tr.confirmedIn = inputTokens
+	tr.confirmedCR = cacheRead
+	tr.pending = nil
+	tr.gap = false
 }
 
 // retryDelays 内部重试的等待序列（首查立即发）。

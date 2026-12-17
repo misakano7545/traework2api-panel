@@ -566,6 +566,10 @@ func StreamAggregated(w http.ResponseWriter, resp map[string]any, stat *StreamSt
 	}
 
 	// 收尾帧：finish_reason + usage，然后唯一的 [DONE]。
+	// 聚合模式同样在收尾前结算（usage 已聚合完整，回调可就地补 credit）。
+	if stat != nil && stat.SettleUsage != nil && usage != nil {
+		stat.SettleUsage(usage)
+	}
 	if err := writeChunk(map[string]any{}, finish, usage); err != nil {
 		return err
 	}
@@ -702,6 +706,11 @@ type StreamStat struct {
 	// 账单回查按它查，比客户端自报的 id 可靠；只在主线程写，读取发生在
 	// Stream* 返回之后，因此不需要额外同步。
 	SessionID string
+	// SettleUsage 可选：在终态 done 写出带 usage 的收尾帧之前调用，允许回调
+	// 就地给 usage 补字段（如同步回查账单得到的真实 usage.credit）。
+	// 约定：实现必须有界、不得长时间持锁；只在终态 done 触发一次（续写中途的
+	// 段间 token_usage 不触发），回调内可延迟读取 SessionID。
+	SettleUsage func(usage map[string]any)
 }
 
 // Stream 流式转换：SOLO SSE → OpenAI SSE chunk，每 chunk flush，保证至少一个 [DONE]。
@@ -972,6 +981,12 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 				fr := ev.FinishReason
 				if sawToolCalls && (fr == "" || fr == "stop") {
 					fr = "tool_calls"
+				}
+				// 终态结算钩子：在写收尾帧之前、不持 wmu 时调用（回调可能有界阻塞，
+				// 如同步查账单补 usage.credit）。只认终态 done——续写器已把段间 done
+				// 吞掉，这里看到的 done 就是整轮唯一的收尾。
+				if stat != nil && stat.SettleUsage != nil && pendingUsage != nil {
+					stat.SettleUsage(pendingUsage)
 				}
 				if err := writeChunk(map[string]any{}, fr); err != nil {
 					return lastUsage, err
