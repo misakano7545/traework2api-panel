@@ -1259,6 +1259,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <div class="box">
         <header>
           <h3>账号池</h3>
+          <span class="vtabs" id="accRealmTabs">
+            <button type="button" data-realm="all" class="on">全部<span class="cnt" id="accCntAll">0</span></button>
+            <button type="button" data-realm="cn">国内版<span class="cnt" id="accCntCn">0</span></button>
+            <button type="button" data-realm="intl">国际版<span class="cnt" id="accCntIntl">0</span></button>
+          </span>
           <span class="grow"></span>
           <span class="note" id="agHostNote" title="当前生效的 agent 基址与来源（自动发现 > 显式配置 > 内置常量）"></span>
           <span class="note" id="accQuick" hidden></span>

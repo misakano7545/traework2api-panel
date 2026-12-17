@@ -348,6 +348,8 @@ let accCache = [];
 // alertBar 的快捷筛选（'' | checkin | disabled | cooling）：与分组筛选是 AND 关系。
 // 点同一 chip 再点一次取消，筛选状态不占 URL、刷新即清。
 let accQuickFilter = '';
+// 域切换（全部 / 国内版 / 国际版）：与分组、快捷筛选同为 AND 关系，纯本地筛选。
+let accRealmFilter = '';
 // 最近一次成功 overview 的原始账号列表：切快捷筛选时本地重绘，不再打一次接口。
 let accRaw = [];
 // 最近一次 overview 响应：alertBar 点击后本地点亮/重算，不重新拉接口。
@@ -361,6 +363,7 @@ function filterAccounts(list) {
       untilMs(a.checkin_claim_until) || untilMs(a.checkin_status_until)));
   else if (accQuickFilter === 'disabled') out = out.filter(a => a.disabled);
   else if (accQuickFilter === 'cooling') out = out.filter(a => !a.disabled && a.cooling);
+  if (accRealmFilter) out = out.filter(a => (a.realm === 'intl' ? 'intl' : 'cn') === accRealmFilter);
   if (!accGroupFilter) return out;
   const keep = accGroupFilter === '__ungrouped__'
     ? a => !a.group
@@ -1425,6 +1428,10 @@ async function loadOverview(quiet) {
     $('sCooling').textContent = d.cooling;
     $('sDisabled').textContent = d.disabled;
     if ($('sPaused')) $('sPaused').textContent = list.filter(a => a.paused && !a.disabled).length;
+    const nCn = list.filter(a => a.realm !== 'intl').length;
+    if ($('accCntAll')) $('accCntAll').textContent = list.length;
+    if ($('accCntCn')) $('accCntCn').textContent = nCn;
+    if ($('accCntIntl')) $('accCntIntl').textContent = list.length - nCn;
     renderHeroCredits(list);
     // 在途 / 排队（overview.pressure）：砍掉旧 stats 行后这两格进「实时运行」卡。
     const pr = d.pressure || {};
@@ -3483,6 +3490,17 @@ function elapsedNote(ms) { return '（用时 ' + Math.max(1, Math.round(ms / 100
   const accGroupSel = $('accGroup');
   if (accGroupSel) {
     accGroupSel.onchange = () => { accGroupFilter = accGroupSel.value; loadOverview(true); };
+  // 域切换：只筛账号表（与 WorkBuddy 面板账号池页的「全部 / 国内版 / 国际版」同一位置）。
+  const realmTabs = $('accRealmTabs');
+  if (realmTabs) {
+    realmTabs.addEventListener('click', ev => {
+      const b = ev.target.closest('button[data-realm]');
+      if (!b) return;
+      accRealmFilter = b.dataset.realm === 'all' ? '' : b.dataset.realm;
+      realmTabs.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+      loadOverview(true);
+    });
+  }
   // 需处理事项 chips：点击定位/筛选账号表（不重新拉接口，本地点亮）。
   const ab = $('alertBar');
   if (ab) ab.addEventListener('click', onAlertBarClick);
