@@ -12,7 +12,8 @@
   --line: rgba(148,163,184,.16); --line-soft: rgba(148,163,184,.09);
   --ink: #f1f5f9; --ink-2: #94a3b8; --ink-3: #64748b;
   --accent: #60a5fa; --accent-ink: #081226; --accent-soft: rgba(96,165,250,.14);
-  --cn: #818cf8;
+  --cn: #818cf8; --cn-soft: rgba(129,140,248,.14);
+  --global: #22d3ee; --global-soft: rgba(34,211,238,.13);
   --ok: #34d399; --ok-soft: rgba(52,211,153,.13);
   --warn: #fbbf24; --warn-soft: rgba(251,191,36,.13);
   --bad: #f87171; --bad-soft: rgba(248,113,113,.13);
@@ -26,7 +27,8 @@
   --line: rgba(15,23,42,.09); --line-soft: rgba(15,23,42,.055);
   --ink: #0f172a; --ink-2: #475569; --ink-3: #64748b;
   --accent: #2563eb; --accent-ink: #ffffff; --accent-soft: rgba(37,99,235,.095);
-  --cn: #4f46e5;
+  --cn: #4f46e5; --cn-soft: rgba(79,70,229,.095);
+  --global: #0891b2; --global-soft: rgba(8,145,178,.095);
   --ok: #059669; --ok-soft: rgba(5,150,105,.10);
   --warn: #d97706; --warn-soft: rgba(217,119,6,.105);
   --bad: #dc2626; --bad-soft: rgba(220,38,38,.095);
@@ -253,6 +255,101 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
   display: flex; align-items: stretch; gap: 9px;
 }
 
+/* ── 首页 Bento Hero 概览卡（账号池状态 + 国内/国际分域积分 + 实时运行）──────── */
+.hero-grid {
+  display: grid; grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px; margin-bottom: 18px;
+}
+.hero-card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 16px 18px; display: flex; flex-direction: column; min-width: 0;
+}
+.hero-pool { grid-column: span 4; }
+.hero-credits { grid-column: span 5; }
+.hero-runtime { grid-column: span 3; }
+@media (max-width: 1220px) {
+  .hero-pool { grid-column: span 6; }
+  .hero-runtime { grid-column: span 6; }
+  .hero-credits { grid-column: span 12; }
+}
+@media (max-width: 720px) {
+  .hero-pool, .hero-credits, .hero-runtime { grid-column: span 12; }
+}
+.hero-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hero-lb { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.hero-sub { font-size: 11px; color: var(--ink-3); }
+.hero-pct {
+  font: 600 11px var(--mono); padding: 2px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); white-space: nowrap;
+}
+.hero-pct.ok { background: var(--ok-soft); color: var(--ok); }
+.hero-pct.warn { background: var(--warn-soft); color: var(--warn); }
+.hero-pct.bad { background: var(--bad-soft); color: var(--bad); }
+.hero-main { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 12px; }
+.hero-num {
+  font: 700 28px/1.1 var(--mono); font-variant-numeric: tabular-nums;
+  letter-spacing: -.03em; color: var(--ink);
+}
+.hero-unit { font-size: 12px; color: var(--ink-3); }
+.hero-pills {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-top: auto;
+}
+.hpill {
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 8px;
+  font-size: 12px;
+}
+.hpill .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--ink-3); }
+.hpill .k { color: var(--ink-2); }
+.hpill b { margin-left: auto; font: 650 13.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); }
+.hpill.good .dot { background: var(--ok); }
+.hpill.good b { color: var(--ok); }
+.hpill.warn .dot { background: var(--warn); }
+.hpill.warn b { color: var(--warn); }
+.hpill.bad .dot { background: var(--bad); }
+.hpill.bad b { color: var(--bad); }
+
+.realm-credit-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: auto;
+}
+@media (max-width: 520px) { .realm-credit-grid { grid-template-columns: 1fr; } }
+.rcard {
+  background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px;
+  padding: 9px 11px; min-width: 0;
+}
+.rcard-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+.rbadge {
+  font-size: 10.5px; font-weight: 650; padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+}
+.rbadge.cn { background: var(--cn-soft); color: var(--cn); }
+.rbadge.global { background: var(--global-soft); color: var(--global); }
+.rmeta { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rval {
+  font: 700 18px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rexp {
+  margin-top: 6px; font-size: 11px; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.rexp.warn { color: var(--warn); font-weight: 550; }
+.rexp.bad { color: var(--bad); font-weight: 600; }
+.rexp.ok { color: var(--ok); }
+
+.rt-grid { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 12px; flex: 1; }
+.rt-item {
+  display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto auto; gap: 2px 8px;
+  align-items: center; padding: 10px 12px;
+  background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 9px;
+}
+.rt-k { font-size: 12px; font-weight: 550; color: var(--ink-2); }
+.rt-s { font-size: 11px; color: var(--ink-3); grid-column: 1; }
+.rt-v {
+  grid-column: 2; grid-row: 1 / span 2;
+  font: 700 22px/1.1 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink);
+}
+
 /* ── 统计条（观测区）──────────────────────────────────────────────── */
 /* 列数按格数自适应而不是写死：本仓 KPI 可见 6~7 格，国际额度的美元格还会动态出现第 8 格，
    写死列数会让多出来的那一格单独掉到第二行，破坏基线「单行等分 + 细分割线」的形态。 */
@@ -309,9 +406,6 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .alert-chip.mute { color: var(--ink-3); }
 
 /* KPI 降为第二层：视觉上弱化一档（数值仍可读，不再抢首屏视线）。 */
-.stats.quiet .stat .v { font-size: 19px; font-weight: 600; }
-.stats.quiet .stat .k { font-size: 11px; }
-.stats.quiet .stat { padding: 9px 12px; }
 
 /* 第二层提示行：公平度等摘要小卡。 */
 .insight-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 14px; }
@@ -1071,18 +1165,81 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <!-- 需处理事项：只在真有异常时出现（默认隐藏，不占空白）。信息层级在 KPI 之上：
            先回答「要不要我动手」，再给统计数字。每条可点击定位/筛选账号行。 -->
       <div class="alertbar" id="alertBar" hidden></div>
-      <div class="stats quiet">
-        <div class="stat"><div class="v" id="sTotal">-</div><div class="k">账号总数</div></div>
-        <div class="stat good"><div class="v" id="sHealthy">-</div><div class="k">可用</div></div>
-        <div class="stat warn"><div class="v" id="sCooling">-</div><div class="k">冷却中</div></div>
-        <div class="stat bad"><div class="v" id="sDisabled">-</div><div class="k">已禁用</div></div>
-        <div class="stat"><div class="v frac" id="sCredits">-</div><div class="k">积分合计</div></div>
-        <!-- 国际版不是「无限免费」：Free plan 走美元计量（实测 basic_usage_limit=1 即 $1 额度）。
-             单列一张卡，不把美元并进「积分合计」——两种单位不可换算。无美元账号时整卡隐藏。 -->
-        <div class="stat" id="sCreditsUsdBox" hidden><div class="v frac" id="sCreditsUsd">-</div><div class="k">国际额度（美元）</div></div>
-        <div class="stat warn"><div class="v" id="sCheckin">-</div><div class="k">签到冷却</div></div>
-        <!-- 排程现状：下次签到/保活几点（时点在服务端配置里，改排程要重启）。 -->
-        <div class="stat" title="排程现状（面板只读）"><div class="v" id="sSchedule">-</div><div class="k">下次签到</div></div>
+      <div class="hero-grid">
+        <!-- 概览卡与基准项目 WorkBuddy 面板同构：池状态 / 分域积分 / 实时运行 -->
+        <div class="hero-card hero-pool">
+          <div class="hero-hd">
+            <span class="hero-lb">账号池状态</span>
+            <span class="hero-sub">实时节点可用度</span>
+          </div>
+          <div class="hero-main">
+            <div class="hero-num" id="sTotal">-</div>
+            <span class="hero-unit">个账号</span>
+          </div>
+          <div class="hero-pills">
+            <div class="hpill good"><span class="dot"></span><span class="k">可用</span><b id="sHealthy">-</b></div>
+            <div class="hpill warn"><span class="dot"></span><span class="k">冷却</span><b id="sCooling">-</b></div>
+            <div class="hpill mute"><span class="dot"></span><span class="k">暂停</span><b id="sPaused">-</b></div>
+            <div class="hpill bad"><span class="dot"></span><span class="k">禁用</span><b id="sDisabled">-</b></div>
+          </div>
+        </div>
+
+        <div class="hero-card hero-credits">
+          <div class="hero-hd">
+            <span class="hero-lb">当前可用积分</span>
+            <span class="hero-pct" id="sCreditsExpBadge">—</span>
+          </div>
+          <div class="hero-main">
+            <div class="hero-num" id="sCredits">-</div>
+          </div>
+          <div class="realm-credit-grid">
+            <div class="rcard cn">
+              <div class="rcard-top">
+                <span class="rbadge cn">国内版 CN</span>
+                <span class="rmeta" id="sCreditsCnMeta">0 账号</span>
+              </div>
+              <div class="rval" id="sCreditsCn">-</div>
+              <div class="rexp" id="sCreditsCnExp">—</div>
+            </div>
+            <div class="rcard global">
+              <div class="rcard-top">
+                <span class="rbadge global">国际版 Global</span>
+                <span class="rmeta" id="sCreditsGlobalMeta">0 账号</span>
+              </div>
+              <div class="rval" id="sCreditsGlobal">-</div>
+              <div class="rexp" id="sCreditsGlobalExp">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-card hero-runtime">
+          <div class="hero-hd">
+            <span class="hero-lb">实时运行</span>
+            <span class="hero-sub">并发 / 签到节奏</span>
+          </div>
+          <div class="rt-grid">
+            <div class="rt-item">
+              <div class="rt-k">全池在途</div>
+              <div class="rt-v" id="sInFlight">-</div>
+              <div class="rt-s" id="sInFlightHint">并发上限</div>
+            </div>
+            <div class="rt-item">
+              <div class="rt-k">排队等待</div>
+              <div class="rt-v" id="sQueue">-</div>
+              <div class="rt-s" id="sQueueHint">队列上限</div>
+            </div>
+            <div class="rt-item" title="签到冷却：只挡自动签到轮次，不参与选号">
+              <div class="rt-k">签到冷却</div>
+              <div class="rt-v" id="sCheckin">-</div>
+              <div class="rt-s">账号数</div>
+            </div>
+            <div class="rt-item" title="排程现状（面板只读）">
+              <div class="rt-k">下次签到</div>
+              <div class="rt-v" id="sSchedule">-</div>
+              <div class="rt-s" id="sScheduleHint">签到 / 保活时点</div>
+            </div>
+          </div>
+        </div>
       </div>
       <!-- 第二层提示：公平度摘要。纯前端读 overview.fairness，后端无字段时整块隐藏。 -->
       <div class="insight-row" id="fairRow" hidden>

@@ -1093,6 +1093,72 @@ function applyExpToggle() {
   btn.textContent = (expOpen ? '收起其余 ' : '其余 ') + n + ' 个账号' + (expOpen ? '' : '，展开');
 }
 
+// heroCreditSummary 首页「当前可用积分」卡的纯数据：国内按积分、国际按美元额度分别合计。
+// 两种单位不可换算，不能并成一个数；expire/expire_credits 是 Unix 秒，
+// exp7 = 7 天内真正会作废的额度（优先 expire_credits，缺失时回退剩余总额）。
+function heroCreditSummary(list, nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const mk = () => ({ count: 0, rem: 0, tot: 0, exp7: 0, earliest: 0 });
+  const out = { cn: mk(), global: mk(), exp7: 0, earliestDays: null };
+  for (const a of list || []) {
+    if (!a) continue;
+    const g = a.realm === 'intl' ? out.global : out.cn;
+    g.count++;
+    if (isUSD(a)) {
+      const limit = Number(a.limit_usd || 0);
+      g.rem += Math.max(0, limit - Number(a.used_usd || 0));
+      g.tot += limit;
+      continue;
+    }
+    const rem = Number(a.credits || 0);
+    g.rem += rem;
+    g.tot += Number(a.credits_total || 0);
+    const expMs = Number(a.expire || 0) * 1000;
+    if (!expMs || rem <= 0) continue;
+    const due = Number(a.expire_credits || 0) > 0 ? Number(a.expire_credits) : rem;
+    if (expMs - now <= 7 * 86400000) {
+      out.exp7 += due;
+      const days = Math.max(0, Math.round((expMs - now) / 86400000));
+      if (out.earliestDays === null || days < out.earliestDays) out.earliestDays = days;
+      if (!g.earliest || expMs < g.earliest) g.earliest = expMs;
+    }
+  }
+  return out;
+}
+
+// renderRealmTile 写一张分域额度卡（值 / 账号数 / 到期行），口径按 usd 分支。
+function renderRealmTile(valId, metaId, expId, info, usd) {
+  const val = $(valId), meta = $(metaId), exp = $(expId);
+  if (val) {
+    val.textContent = !info.count ? '—'
+      : (usd ? fmtUSD(info.rem) + ' / ' + fmtUSD(info.tot)
+             : fmtNum(info.rem) + (info.tot ? ' / ' + fmtNum(info.tot) : ''));
+  }
+  if (meta) meta.textContent = info.count + ' 账号';
+  if (exp) {
+    if (!info.count) { exp.textContent = '暂无账号'; exp.className = 'rexp'; }
+    else if (usd) { exp.textContent = '按量计费（美元）'; exp.className = 'rexp'; }
+    else if (info.earliest) {
+      const days = Math.max(0, Math.round((info.earliest - Date.now()) / 86400000));
+      exp.textContent = '7日内到期（' + (days === 0 ? '今日' : days + ' 天后') + '）';
+      exp.className = 'rexp ' + (days === 0 ? 'bad' : 'warn');
+    } else { exp.textContent = '7日内无到期'; exp.className = 'rexp ok'; }
+  }
+}
+
+// renderHeroCredits 填充首页积分概览卡（总额 / 7 日内到期徽标 / 国内·国际两张分域卡）。
+function renderHeroCredits(list) {
+  const s = heroCreditSummary(list, Date.now());
+  if ($('sCredits')) $('sCredits').textContent = fmtNum(s.cn.rem) + (s.cn.tot ? ' / ' + fmtNum(s.cn.tot) : '');
+  const badge = $('sCreditsExpBadge');
+  if (badge) {
+    badge.textContent = '7日内到期 ' + fmtNum(s.exp7);
+    badge.className = 'hero-pct ' + (s.exp7 > 0 ? (s.earliestDays === 0 ? 'bad' : 'warn') : 'ok');
+  }
+  renderRealmTile('sCreditsCn', 'sCreditsCnMeta', 'sCreditsCnExp', s.cn, false);
+  renderRealmTile('sCreditsGlobal', 'sCreditsGlobalMeta', 'sCreditsGlobalExp', s.global, true);
+}
+
 // ── 轮询并发保护（A1）────────────────────────────────────────────
 // 5s 轮询与手动刷新会并发：慢响应晚到如果直接写 DOM，会把新数据覆盖成旧状态。
 // seq 单调递增，响应回来只认「当前最后一次请求」；quiet（轮询）在途时直接跳过，
@@ -1358,22 +1424,16 @@ async function loadOverview(quiet) {
     $('sHealthy').textContent = d.healthy;
     $('sCooling').textContent = d.cooling;
     $('sDisabled').textContent = d.disabled;
-    const cSum = list.reduce((s, a) => s + (isUSD(a) ? 0 : (a.credits || 0)), 0);
-    const cTot = list.reduce((s, a) => s + (isUSD(a) ? 0 : (a.credits_total || 0)), 0);
-    $('sCredits').textContent = cSum + (cTot ? '/' + cTot : '');
-    // 国际版额度是美元，单独一张卡，不并进「积分合计」——两个口径不可换算，
-    // 相加只会得到一个既不是积分也不是美元的假数。没有美元账号就整卡隐藏。
-    const usdAccounts = list.filter(isUSD);
-    const usdLimit = usdAccounts.reduce((s, a) => s + Number(a.limit_usd || 0), 0);
-    const usdUsed = usdAccounts.reduce((s, a) => s + Number(a.used_usd || 0), 0);
-    const usdBox = $('sCreditsUsdBox');
-    if (usdBox) {
-      usdBox.hidden = usdAccounts.length === 0;
-      if (usdAccounts.length) {
-        $('sCreditsUsd').textContent = fmtUSD(Math.max(0, usdLimit - usdUsed)) + '/' + fmtUSD(usdLimit);
-        usdBox.title = usdAccounts.length + ' 个国际账号（按量计费，美元）· 已用 ' + fmtUSD(usdUsed);
-      }
-    }
+    if ($('sPaused')) $('sPaused').textContent = list.filter(a => a.paused && !a.disabled).length;
+    renderHeroCredits(list);
+    // 在途 / 排队（overview.pressure）：砍掉旧 stats 行后这两格进「实时运行」卡。
+    const pr = d.pressure || {};
+    const gf = Number(pr.global_in_flight || 0), gm = Number(pr.global_max || 0);
+    const ql = Number(pr.queue_len || 0), qc = Number(pr.queue_cap || 0);
+    if ($('sInFlight')) $('sInFlight').textContent = gf;
+    if ($('sInFlightHint')) $('sInFlightHint').textContent = '上限 ' + (gm > 0 ? gm : '不限');
+    if ($('sQueue')) $('sQueue').textContent = ql;
+    if ($('sQueueHint')) $('sQueueHint').textContent = '上限 ' + (qc > 0 ? qc : '关闭');
     $('sCheckin').textContent = list.filter(a => a.checkin_cooling && !a.disabled).length;
     // 排程现状：只报下一次（时点是本地小时）。「已关」与「未排」都显示 —。
     const sch = d.schedule || {};
