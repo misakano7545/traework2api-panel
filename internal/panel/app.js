@@ -164,7 +164,7 @@ async function submitKey() {
 }
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', models: '模型', usage: '用量', packages: '积分构成', config: '配置', events: '请求事件', logs: '运行日志' };
+const TITLES = { accounts: '账号池', models: '模型', usage: '用量', packages: '积分构成', config: '配置', logs: '运行日志' };
 function go(v) {
   navSet(false);
   view = v;
@@ -177,8 +177,7 @@ function go(v) {
   if (v === 'usage') loadUsage(true);
   if (v === 'packages') loadPackages();
   if (v === 'config') loadConfig();
-  if (v === 'events') loadEvents();
-  if (v === 'logs') loadLogs();
+  if (v === 'logs') loadLogTab();
 }
 
 /* ── 账号池 ───────────────────────────────────────────────────────── */
@@ -2245,6 +2244,31 @@ function logLevel(e) {
 }
 
 /* ── 日志（频道：全部/任务/对话/系统；级别：全部/警告/仅错误）───────────── */
+// ── 请求事件 / 系统日志 合页页签（与 WorkBuddy 面板的运行日志页同构）──────────
+// 默认落在「请求事件」：它是排障先看的那一屏；「系统日志」里保留请求记录表 + 运行日志环。
+let logTab = 'events';
+
+function setLogTab(t) {
+  logTab = t === 'sys' ? 'sys' : 'events';
+  const tabs = $('logTabs');
+  if (tabs) {
+    tabs.querySelectorAll('button[data-ltab]').forEach(b => {
+      const on = b.dataset.ltab === logTab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+  }
+  const pe = $('logPaneEvents'), ps = $('logPaneSys');
+  if (pe) pe.hidden = logTab !== 'events';
+  if (ps) ps.hidden = logTab !== 'sys';
+}
+
+// loadLogTab 只拉当前页签的数据：5s 轮询不再为一个看不见的页签打接口。
+function loadLogTab() {
+  if (logTab === 'sys') return loadLogs();
+  return loadEvents();
+}
+
 async function loadLogs() {
   const box = $('logBox');
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
@@ -3339,8 +3363,7 @@ function start() {
     if (document.hidden) return;
     if (view === 'accounts') loadOverview(true);
     if (view === 'usage') loadUsage(true);
-    if (view === 'events') loadEvents();
-    if (view === 'logs') loadLogs();
+    if (view === 'logs') loadLogTab();
   }, 5000);
 }
 
@@ -3387,6 +3410,16 @@ function boot() {
   $('btnKey').onclick = submitKey;
   $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitKey(); });
   bindEventPage();
+  const logTabs = $('logTabs');
+  if (logTabs) {
+    logTabs.addEventListener('click', ev => {
+      const b = ev.target.closest('button[data-ltab]');
+      if (!b) return;
+      setLogTab(b.dataset.ltab);
+      loadLogTab();
+    });
+    setLogTab(logTab);
+  }
 
   document.querySelectorAll('.nav a').forEach(a => a.onclick = e => {
     e.preventDefault();

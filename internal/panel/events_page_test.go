@@ -8,10 +8,11 @@ import (
 	"testing"
 )
 
-// TestEventsPageWiring 把「请求事件」页的四条硬约束钉住。
+// TestEventsPageWiring 把「请求事件」页的硬约束钉住。
 //
 // 这一页与「运行日志」里的请求记录表是**两个视角**（后者是进程内最近 N 条 +
-// 时间区间，前者是归档口径的多列大屏）。重构导航、合并页面、或把事件表挪回
+// 时间区间，前者是归档口径的多列大屏），现在与 WorkBuddy 面板同构：合到「运行日志」
+// 页下用页签切换（请求事件 / 系统日志）。重构导航、合并页面、或把事件表挪回
 // 运行日志时，最容易漏掉的是下面任意一条——漏了不会报错，只会安静地少一个入口
 // 或让整页空白，所以在这里静态拦下。
 func TestEventsPageWiring(t *testing.T) {
@@ -25,30 +26,40 @@ func TestEventsPageWiring(t *testing.T) {
 	}
 	h, a := string(html), string(app)
 
-	// 1) 侧边栏入口 + 视图容器：两者缺一，用户就点不到这一页。
-	if !strings.Contains(h, `data-view="events"`) {
-		t.Error(`侧边栏缺少 data-view="events" 入口`)
+	// 1) 独立视图已并入运行日志页：侧边栏不再有 events 入口，事件表落在
+	//    #logPaneEvents、系统日志落在 #logPaneSys（后者默认 hidden）。
+	if strings.Contains(h, `data-view="events"`) {
+		t.Error(`侧边栏不应再有独立的 events 入口`)
 	}
-	if !strings.Contains(h, `id="view-events"`) {
-		t.Error(`缺少 id="view-events" 视图容器`)
+	if !strings.Contains(h, `id="logTabs"`) {
+		t.Error(`缺少 id="logTabs" 页签条`)
+	}
+	if !strings.Contains(h, `data-ltab="events"`) || !strings.Contains(h, `data-ltab="sys"`) {
+		t.Error("页签条缺少 events / sys 两个页签按钮")
+	}
+	if !strings.Contains(h, `id="logPaneEvents"`) || !strings.Contains(h, `id="logPaneSys" hidden`) {
+		t.Error("缺少 #logPaneEvents 或 #logPaneSys（后者须默认 hidden）")
 	}
 
-	// 2) 路由表：标题与懒加载分支都要有，否则 go('events') 会渲染出空标题且不取数。
-	if !regexp.MustCompile(`TITLES\s*=\s*\{[^}]*events:\s*'请求事件'`).MatchString(a) {
-		t.Error("TITLES 里缺少 events 的标题")
+	// 2) 路由表：标题与页签懒加载分支都要有，否则 go('logs') 渲染空标题且不取数。
+	if !regexp.MustCompile(`TITLES\s*=\s*\{[^}]*logs:\s*'运行日志'`).MatchString(a) {
+		t.Error("TITLES 里缺少 logs 的标题")
 	}
-	if !strings.Contains(a, "if (v === 'events') loadEvents();") {
-		t.Error("go() 里缺少 events 的加载分支")
+	if !strings.Contains(a, "if (v === 'logs') loadLogTab();") {
+		t.Error("go() 里缺少 logs 的加载分支（loadLogTab）")
+	}
+	if !strings.Contains(a, "logTab = 'events'") {
+		t.Error("logTab 默认值应为 events")
 	}
 
-	// 3) 视图容器必须默认 hidden：面板靠 go() 逐个切换 hidden，漏了这个属性
-	//    会让事件页在首屏与账号池同时可见。
-	section := regexp.MustCompile(`(?s)<section[^>]*id="view-events"[^>]*>`).FindString(h)
+	// 3) 运行日志视图必须默认 hidden：面板靠 go() 逐个切换 hidden，漏了这个属性
+	//    会让日志页在首屏与账号池同时可见。
+	section := regexp.MustCompile(`(?s)<section[^>]*id="view-logs"[^>]*>`).FindString(h)
 	if section == "" {
-		t.Fatal("没匹配到 view-events 的 <section> 开标签")
+		t.Fatal("没匹配到 view-logs 的 <section> 开标签")
 	}
 	if !strings.Contains(section, "hidden") {
-		t.Errorf("view-events 缺少 hidden 属性: %s", section)
+		t.Errorf("view-logs 缺少 hidden 属性: %s", section)
 	}
 
 	// 4) 表格列数必须与初始空态的 colspan 一致。列数是手写的，改列不改 colspan
