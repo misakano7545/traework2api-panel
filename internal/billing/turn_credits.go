@@ -40,7 +40,8 @@ const turnMaxReadings = 512
 
 // turnReading 某会话上一次已采纳的累计账单快照。
 type turnReading struct {
-	credits   float64
+	// credits 为 nil 表示基线只含 token、不含可信积分（M2：不得用 0 冒充）。
+	credits   *float64
 	input     int64
 	output    int64
 	cacheRead int64
@@ -48,10 +49,19 @@ type turnReading struct {
 
 // turnRecord 一次账单读取解出的累计值。
 type turnRecord struct {
-	credits   float64
+	// credits 为 nil 表示账单记录里**没有积分字段**（token 已落账但积分尚未写入，
+	// 或上游改字段名）。缺失 != 0：不能当成 0 结算并推进基线（codex 复审 M2）。
+	credits   *float64
 	input     int64
 	output    int64
 	cacheRead int64
+}
+
+func (r *turnRecord) creditsVal() float64 {
+	if r == nil || r.credits == nil {
+		return 0
+	}
+	return *r.credits
 }
 
 // total 与 magpie total() 同构：token、缓存、积分一起判断「这条记录有没有增长」。
@@ -59,7 +69,7 @@ func (r *turnRecord) total() float64 {
 	if r == nil {
 		return 0
 	}
-	return float64(r.input+r.output+r.cacheRead) + r.credits
+	return float64(r.input+r.output+r.cacheRead) + r.creditsVal()
 }
 
 // 账单 JSON 的宽松结构：上游可能把数据包在 data 里，字段也有 snake/camel 两种写法。
@@ -70,43 +80,95 @@ type turnWireSession struct {
 		CacheReadToken  int64 `json:"cache_read_token"`
 		CacheWriteToken int64 `json:"cache_write_token"`
 	} `json:"extra_info"`
-	InputToken         int64                       `json:"input_token"`
-	OutputToken        int64                       `json:"output_token"`
-	CacheReadToken     int64                       `json:"cache_read_token"`
-	CreditsFloat       float64                     `json:"credits_float"`
-	CreditsFloatCamel  float64                     `json:"creditsFloat"`
-	CreditsBySource    map[string]json.RawMessage  `json:"credits_by_source"`
-	CreditsBySourceCam map[string]json.RawMessage  `json:"creditsBySource"`
-	CreditsConsumed    float64                     `json:"credits_consumed"`
-	ConsumedCredits    float64                     `json:"consumed_credits"`
-	CreditCost         float64                     `json:"credit_cost"`
-	CreditsCost        float64                     `json:"credits_cost"`
-	AmountFloat        float64                     `json:"amount_float"`
-	AmountFloatCamel   float64                     `json:"amountFloat"`
+	InputToken         int64                      `json:"input_token"`
+	OutputToken        int64                      `json:"output_token"`
+	CacheReadToken     int64                      `json:"cache_read_token"`
+	CreditsFloat       float64                    `json:"credits_float"`
+	CreditsFloatCamel  float64                    `json:"creditsFloat"`
+	CreditsBySource    map[string]json.RawMessage `json:"credits_by_source"`
+	CreditsBySourceCam map[string]json.RawMessage `json:"creditsBySource"`
+	CreditsConsumed    float64                    `json:"credits_consumed"`
+	ConsumedCredits    float64                    `json:"consumed_credits"`
+	CreditCost         float64                    `json:"credit_cost"`
+	CreditsCost        float64                    `json:"credits_cost"`
+	AmountFloat        float64                    `json:"amount_float"`
+	AmountFloatCamel   float64                    `json:"amountFloat"`
 }
 
 // turnState 是 Client 上独立的积分差分状态（与 cache 回填的 sessions 表互不影响）。
 type turnState struct {
 	mu       sync.Mutex
 	readings map[string]*turnReading
-	gates    map[string]chan struct{}
+	gates    map[string]*turnGate
+	// active 统计每个 key 当前在结算中的请求数（含正在等门闩的）。
+	// codex 复审 M3：同账号同 session 两个请求并发时，账单累计值已混进两轮，
+	// 基线差分无法证明某一笔归谁；active>1 即判归属不明，本轮省略 credit。
+	active map[string]int
+}
+
+// turnGate 某会话的串行门闩（容量 1 的 chan）+ 引用计数（持有者 + 排队者）。
+// codex 复审 m1：gates 以前永不删除，历史 session 越多内存越涨；引用计数归零
+// 时才回收条目（不能在有持有者/排队者时删，否则同一 key 会拿到两个不同门闩）。
+type turnGate struct {
+	ch   chan struct{}
+	refs int
 }
 
 func newTurnState() *turnState {
 	return &turnState{
 		readings: make(map[string]*turnReading, 64),
-		gates:    make(map[string]chan struct{}, 64),
+		gates:    make(map[string]*turnGate, 64),
+		active:   make(map[string]int, 64),
 	}
 }
 
-// gate 取/建某个会话的串行门闩（容量 1 的 chan）。调用方须持有 ts.mu。
-func (ts *turnState) gate(key string) chan struct{} {
+// enter/leave 维护每 key 的活跃结算计数（M3）。
+func (ts *turnState) enter(key string) {
+	ts.mu.Lock()
+	ts.active[key]++
+	ts.mu.Unlock()
+}
+
+func (ts *turnState) leave(key string) {
+	ts.mu.Lock()
+	if n := ts.active[key] - 1; n > 0 {
+		ts.active[key] = n
+	} else {
+		delete(ts.active, key)
+	}
+	ts.mu.Unlock()
+}
+
+func (ts *turnState) activeCount(key string) int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.active[key]
+}
+
+// acquireGate 取/建某会话的门闩并占一个引用。调用方拿到后必须调用 release。
+func (ts *turnState) acquireGate(key string) *turnGate {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	g, ok := ts.gates[key]
 	if !ok {
-		g = make(chan struct{}, 1)
+		g = &turnGate{ch: make(chan struct{}, 1)}
 		ts.gates[key] = g
 	}
+	g.refs++
 	return g
+}
+
+// releaseGate 释放一个引用；引用归零时从表中删除条目（不泄漏）。
+func (ts *turnState) releaseGate(key string, g *turnGate) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if cur, ok := ts.gates[key]; !ok || cur != g {
+		return
+	}
+	g.refs--
+	if g.refs <= 0 {
+		delete(ts.gates, key)
+	}
 }
 
 // baseline 取基线快照；表满时淘汰最旧的一个（map 无顺序，删任意一条即可，
@@ -248,10 +310,7 @@ func (c *Client) fetchTurnRecord(ctx context.Context, base, accessToken, session
 		c.noteFail(FailEmpty, "")
 		return nil, false, false
 	}
-	rec := &turnRecord{input: in, output: out, cacheRead: cr}
-	if credits != nil {
-		rec.credits = *credits
-	}
+	rec := &turnRecord{input: in, output: out, cacheRead: cr, credits: credits}
 	return rec, false, true
 }
 
@@ -326,12 +385,6 @@ func finiteNonNeg(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
-// roundCredit 消除多个 credits_by_source 浮点数相加的二进制长尾
-// （如 5.029999999999999 → 5.03）。计费量子远小于 1e-4，4 位足够。
-func roundCredit(v float64) float64 {
-	return math.Round(v*10000) / 10000
-}
-
 func min64(a, b time.Duration) time.Duration {
 	if a < b {
 		return a
@@ -377,14 +430,26 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 	}
 	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + uid + "|" + sessionID
 
+	// M5: 把 wait 预算派生到 ctx 上，门闩排队、重试与 HTTP 全部受它约束。
+	if wait > 0 {
+		var cancelBudget context.CancelFunc
+		ctx, cancelBudget = context.WithTimeout(ctx, wait)
+		defer cancelBudget()
+	}
 	// 同一 (base,uid,session) 的同步结算串行化：门闩获取响应 ctx 取消
 	// （客户端断开立刻放弃），不使用不响应 ctx 的 sync.Mutex 跨 HTTP。
-	c.turn.mu.Lock()
-	gate := c.turn.gate(key)
-	c.turn.mu.Unlock()
+	// M3: 进进出出都登记活跃数。>1 说明同 key 有并发结算在跑，账单累计值
+	// 已混进多轮，归属无法证明——本轮省略 credit（基线照常推进）。
+	c.turn.enter(key)
+	defer c.turn.leave(key)
+	// 进入瞬间捕获竞争：排队等门闩的第二个请求在第一个返回后 active 会降回 1，
+	// 但它确实与另一轮重叠过，必须用进入时的快照判定，不能在结尾重读。
+	contended := c.turn.activeCount(key) > 1
+	g := c.turn.acquireGate(key)
+	defer c.turn.releaseGate(key, g)
 	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
+	case g.ch <- struct{}{}:
+		defer func() { <-g.ch }()
 	case <-ctx.Done():
 		return TurnCredit{}, false
 	}
@@ -447,9 +512,20 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 		// 账单始终没动：保留旧基线（与 magpie 一致），本轮不报。
 		return TurnCredit{}, false
 	}
+	// M2：token 已增长但积分字段缺失（credits==nil）→ 积分还没落账 / 字段名变了。
+	// 不得按 0 成功结算、也不得把 0 写进基线（会把本轮积分吞掉），直接省略。
+	if record.credits == nil {
+		return TurnCredit{}, false
+	}
 
 	reading := &turnReading{
 		credits: record.credits, input: record.input, output: record.output, cacheRead: record.cacheRead,
+	}
+	// M3: 同 key 有并发结算（含排队重叠）时，这条累计记录混了不止一轮，归属
+	// 无法证明：基线照常推进，但本轮不报 credit（宁缺勿错归）。
+	if contended {
+		c.turn.remember(key, reading)
+		return TurnCredit{}, false
 	}
 	if before == nil {
 		if !ownCharge(record, promptTokens, completionTokens) {
@@ -459,12 +535,17 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 		}
 		c.turn.remember(key, reading)
 		return TurnCredit{
-			Credits: roundCredit(record.credits), CacheRead: record.cacheRead,
+			Credits: record.creditsVal(), CacheRead: record.cacheRead,
 			TotalIn: record.input, TotalCR: record.cacheRead,
 		}, true
 	}
+	// 基线只有 token、没有可信积分（M2 遗留）：本轮积分无法按差分得出。
+	if before.credits == nil {
+		c.turn.remember(key, reading)
+		return TurnCredit{}, false
+	}
 
-	share := record.credits - before.credits
+	share := record.creditsVal() - *before.credits
 	if share < 0 {
 		share = 0
 	}
@@ -474,8 +555,7 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 	}
 	c.turn.remember(key, reading)
 	return TurnCredit{
-		Credits: roundCredit(share), CacheRead: shareCR,
+		Credits: share, CacheRead: shareCR,
 		TotalIn: record.input, TotalCR: record.cacheRead,
 	}, true
 }
-

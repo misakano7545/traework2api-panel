@@ -1433,10 +1433,14 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 结果暂存，供 noteUsage 后的缓存回填复用，避免再打一次账单。
 		var settledTC billing.TurnCredit
 		settledOK := false
-		stat.SettleUsage = func(u map[string]any) {
-			sw, _ := h.creditWaits()
-			if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
-				settledTC, settledOK = tc, true
+		// 只有功能**实际启用**时才挂钩（M1）：credits_enabled=false 时 stat.SettleUsage
+		// 保持 nil，solosse 走既有帧序（usage 挂 finish 帧），零行为变化。
+		if h.cfg.CreditsEnabled && h.cfg.Billing != nil {
+			stat.SettleUsage = func(u map[string]any) {
+				sw, _ := h.creditWaits()
+				if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
+					settledTC, settledOK = tc, true
+				}
 			}
 		}
 		usg, serr := upstream.StreamWithErrorModel(w, cont, func(se *upstream.SOLOStreamError) {
@@ -1608,10 +1612,13 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 	// 由 StreamAggregated 在收尾帧前回调（有界 400ms）。
 	var aggTC billing.TurnCredit
 	aggOK := false
-	stat.SettleUsage = func(u map[string]any) {
-		sw, _ := h.creditWaits()
-		if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
-			aggTC, aggOK = tc, true
+	// 只在功能实际启用时才挂钩（M1）；否则聚合 SSE 也保持既有帧序。
+	if h.cfg.CreditsEnabled && h.cfg.Billing != nil {
+		stat.SettleUsage = func(u map[string]any) {
+			sw, _ := h.creditWaits()
+			if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
+				aggTC, aggOK = tc, true
+			}
 		}
 	}
 	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
@@ -1809,6 +1816,11 @@ func (h *Handler) settleTurnCredit(ctx context.Context, acct *auth.Auth, body []
 	stat *upstream.StreamStat, usage map[string]any, wait time.Duration) (billing.TurnCredit, bool) {
 	if !h.cfg.CreditsEnabled || h.cfg.Billing == nil || usage == nil || acct == nil ||
 		h.cfg.Upstream == nil || stat == nil {
+		return billing.TurnCredit{}, false
+	}
+	// M4: 自动续写若跨了多个上游 session，账单按会话累计，单查最后一段会把整轮
+	// 积分错归（甚至漏掉前段）；出现多个不同 session 时整轮省略精确值。
+	if len(stat.SessionIDs) > 1 {
 		return billing.TurnCredit{}, false
 	}
 	// 账单口径的 session_id 延迟到这里取：流式 metadata 事件在 done 之前到达，

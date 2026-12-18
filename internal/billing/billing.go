@@ -512,13 +512,19 @@ func (c *Client) FetchDelta(ctx context.Context, base, accessToken, uid, session
 // 必须在拿到权威累计值（FetchTurnCredits 的 TotalIn/TotalCR）后调用：直接把
 // confirmed 基线设为该累计值并清空 pending，后续 FetchDelta 从这里继续增量对账。
 // 表满（sessionState=nil）时静默跳过，退回原有异步回填逻辑。
+//
+// codex 复审 M6：FetchDelta 持 shard 锁跨 HTTP（重试最长 ~1.2s），这里若用
+// 阻塞 Lock 会把响应收尾拖住且不可取消。改用 TryLock：抢不到就跳过——最坏
+// 后果只是该轮多打一次异步回填，不影响响应延迟与 credit 结果。
 func (c *Client) AlignDelta(base, uid, sessionID string, inputTokens, cacheRead int64) {
 	if c == nil || sessionID == "" {
 		return
 	}
 	key := strings.TrimRight(strings.TrimSpace(base), "/") + "|" + uid + "|" + sessionID
 	idx := shardIndex(key)
-	c.shards[idx].Lock()
+	if !c.shards[idx].TryLock() {
+		return
+	}
 	defer c.shards[idx].Unlock()
 	tr := c.sessionState(key)
 	if tr == nil {
