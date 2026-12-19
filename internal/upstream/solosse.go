@@ -318,6 +318,16 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 	return resp, err
 }
 
+// appendUnique 去重追加（M4 跨段 session 记录）。
+func appendUnique(xs []string, v string) []string {
+	for _, x := range xs {
+		if x == v {
+			return xs
+		}
+	}
+	return append(xs, v)
+}
+
 // AggregateStat 同 Aggregate，另外回传下发给客户端的统计（含上游 metadata
 // 里的 session_id，供计费账单回查使用）。
 func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
@@ -332,6 +342,7 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 		toolOrder    []int
 		upstreamErr  error
 		sessionID    string
+		sessionIDs   []string
 	)
 	st := &sseState{}
 	for {
@@ -344,6 +355,7 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 			case "metadata":
 				if ev.SessionID != "" {
 					sessionID = ev.SessionID
+					sessionIDs = appendUnique(sessionIDs, ev.SessionID)
 				}
 			case "output":
 				content.WriteString(ev.Response)
@@ -409,7 +421,7 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 	if usage != nil {
 		resp["usage"] = usage
 	}
-	return resp, &StreamStat{SessionID: sessionID}, nil
+	return resp, &StreamStat{SessionID: sessionID, SessionIDs: sessionIDs}, nil
 }
 
 // errAggregateTooLarge 聚合缓冲超限。因为此时一个数据帧都还没下发，调用方可以换号。
@@ -565,8 +577,30 @@ func StreamAggregated(w http.ResponseWriter, resp map[string]any, stat *StreamSt
 		}
 	}
 
-	// 收尾帧：finish_reason + usage，然后唯一的 [DONE]。
-	if err := writeChunk(map[string]any{}, finish, usage); err != nil {
+	// 收尾帧序：挂了 SettleUsage（credits_enabled）才用插件帧序「finish 帧不带
+	// usage → 同步结算补 credit → 独立 usage-only 帧（choices:[]）→ [DONE]」；
+	// 未挂时保持既有行为（usage 与 finish 同帧），零行为变化。
+	if usage != nil && stat != nil && stat.SettleUsage != nil {
+		if err := writeChunk(map[string]any{}, finish, nil); err != nil {
+			return err
+		}
+		stat.SettleUsage(usage)
+		uchunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{},
+			"usage":   usage,
+		}
+		raw, _ := json.Marshal(uchunk)
+		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+	} else if err := writeChunk(map[string]any{}, finish, usage); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
@@ -696,12 +730,34 @@ func sortInts(a []int) {
 
 // StreamStat 下发统计：stat 非 nil 时由 Stream* 回填，供调用方记账。
 // ToolCalls 在**帧写给客户端的那一刻**置 1——客户端中途断开也算它收到过。
+// addSessionID 去重记录本轮出现过的 session_id（M4）。
+func (s *StreamStat) addSessionID(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	for _, x := range s.SessionIDs {
+		if x == id {
+			return
+		}
+	}
+	s.SessionIDs = append(s.SessionIDs, id)
+}
+
 type StreamStat struct {
 	ToolCalls int
-	// SessionID 上游 metadata 事件里的 session_id（没有 metadata 时为空）。
+	// SessionID 上游 metadata 事件里最后一个 session_id（没有 metadata 时为空）。
 	// 账单回查按它查，比客户端自报的 id 可靠；只在主线程写，读取发生在
 	// Stream* 返回之后，因此不需要额外同步。
 	SessionID string
+	// SessionIDs 记录本轮（含自动续写的多个上游段）出现过的全部不同 session_id。
+	// codex 复审 M4：续写若换了 session，账单按会话累计，只查最后一段会把整轮
+	// 积分错归到最后一个会话；出现多个时调用方应放弃整轮精确值（省略 credit）。
+	SessionIDs []string
+	// SettleUsage 可选：在终态 done 写出带 usage 的收尾帧之前调用，允许回调
+	// 就地给 usage 补字段（如同步回查账单得到的真实 usage.credit）。
+	// 约定：实现必须有界、不得长时间持锁；只在终态 done 触发一次（续写中途的
+	// 段间 token_usage 不触发），回调内可延迟读取 SessionID。
+	SettleUsage func(usage map[string]any)
 }
 
 // Stream 流式转换：SOLO SSE → OpenAI SSE chunk，每 chunk flush，保证至少一个 [DONE]。
@@ -813,6 +869,24 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 	writeDONE := func() error {
 		return writeRaw("data: [DONE]\n\n")
 	}
+	// writeUsageFrame 发一个 OpenAI stream_options.include_usage 形态的收尾帧：
+	// choices 为空数组、只带 usage。magpie trae 插件就是「finish 帧 → 等账单补
+	// credit → 独立 usage 帧 → [DONE]」的顺序；usage 必须在账单结算之后才完整。
+	writeUsageFrame := func(u map[string]any) error {
+		if u == nil {
+			return nil
+		}
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"model":   model,
+			"choices": []any{},
+			"usage":   u,
+		}
+		raw, _ := json.Marshal(chunk)
+		return writeRaw("data: " + string(raw) + "\n\n")
+	}
 
 	// 保活：静默满一个间隔就往下游发一个注释帧——**首字节之前也发**，且首字节之前用
 	// 更短的节拍（headKeepaliveInterval）：那一段正是客户端最容易放弃的地方（3~4s 就
@@ -906,6 +980,7 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 				// 上游为本次会话分配的 session_id：账单回查要按它查（见 billing 包）。
 				if stat != nil && ev.SessionID != "" {
 					stat.SessionID = ev.SessionID
+					stat.addSessionID(ev.SessionID)
 				}
 			case "output":
 				if errSent {
@@ -973,7 +1048,25 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 				if sawToolCalls && (fr == "" || fr == "stop") {
 					fr = "tool_calls"
 				}
-				if err := writeChunk(map[string]any{}, fr); err != nil {
+				// 帧序：只有挂了 SettleUsage（credits_enabled 开启）才用 magpie 插件
+				// 帧序「finish 帧不带 usage → 同步结算 → 独立 usage-only 帧 → [DONE]」；
+				// 未启用时保持既有行为（usage 挂 finish 帧），零行为变化。
+				// 结算在 finish 帧之后、usage 帧之前，回调不持 wmu、有界阻塞；
+				// 只认终态 done（续写器已吞段间 done，这里是整轮唯一收尾）。
+				if stat != nil && stat.SettleUsage != nil {
+					u := pendingUsage
+					pendingUsage = nil
+					if err := writeChunk(map[string]any{}, fr); err != nil {
+						return lastUsage, err
+					}
+					if u != nil {
+						stat.SettleUsage(u)
+						if err := writeUsageFrame(u); err != nil {
+							return lastUsage, err
+						}
+					}
+				} else if err := writeChunk(map[string]any{}, fr); err != nil {
+					// 既有行为：usage 在 pendingUsage 里，由 writeChunk 隐式带入 finish 帧。
 					return lastUsage, err
 				}
 				if err := writeDONE(); err != nil {

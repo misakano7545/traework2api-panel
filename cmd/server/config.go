@@ -58,6 +58,16 @@ type Config struct {
 		// MaxConcurrency 同时在跑的回查数上限。0 = 用缺省 16。
 		// 名额满时这次回查直接跳过（少报一次命中优于拖垮主链路），不排队。
 		MaxConcurrency int `json:"max_concurrency"`
+		// CreditsEnabled 开启后在响应收尾前有界同步回查账单，把本轮真实结算积分
+		// 写进 usage.credit（供 magpie 等下游展示）。**默认 false（opt-in）**，
+		// 且依赖 Enabled=true（billing.Client 存在）。拿不到已落账精确值时省略
+		// credit，绝不写估算值（避免与后续账单差分重复计费）。
+		CreditsEnabled bool `json:"credits_enabled"`
+		// CreditsWaitStreamMS 流式收尾等待账单落账的上限（毫秒，缺省 400）。
+		// 实测账单落账有延迟：窗口太短会拿不到（省略 credit），太长会拖慢收尾。
+		CreditsWaitStreamMS int `json:"credits_wait_stream_ms"`
+		// CreditsWaitBodyMS 非流式响应前等待账单落账的上限（毫秒，缺省 2500）。
+		CreditsWaitBodyMS int `json:"credits_wait_body_ms"`
 	} `json:"billing"`
 	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
 	//

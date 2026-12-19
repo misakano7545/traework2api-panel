@@ -66,6 +66,15 @@ type Config struct {
 	// BillingMaxConcurrency 同时在跑的回查数上限（0 = 用缺省 16）。
 	// 名额满时这次回查直接跳过并计一次 skipped，不排队、不阻塞响应。
 	BillingMaxConcurrency int
+	// CreditsEnabled 开启后，在响应收尾前有界同步回查一次账单，把本轮**真实结算
+	// 积分**写进 usage.credit（供 magpie 等下游展示）。默认 false（opt-in），
+	// 且必须 Billing != nil（即配置 billing.enabled=true）才有意义。
+	// 拿不到已落账的精确值时省略 credit，绝不写估算值（避免与下轮账单差分重复计费）。
+	CreditsEnabled bool
+	// CreditWaitStream / CreditWaitBody 流式收尾帧前 / 非流式响应前等待账单落账
+	// 的上限。0 时回落到 creditWaitStreamDefault / creditWaitBodyDefault。
+	CreditWaitStream time.Duration
+	CreditWaitBody   time.Duration
 	// StreamMode 流式失败恢复模式：off（默认，现行为）/ aggregate / hybrid。
 	// 见 cmd/server/config.go 的 StreamRecovery 注释。
 	StreamMode string
@@ -1142,7 +1151,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			var err error
 			func() {
 				defer release()
-				done, err = h.attempt(w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl)
+				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl)
 			}()
 			if done {
 				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
@@ -1331,7 +1340,7 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 // 可以换下一个号（错误只用于最终 503 的说明文案）。
 // shown 是回给客户端的模型名（剥掉地域前缀的客户端名字，可能带 -max）；peek.Model
 // 到这一步已是内部 config_name，只能进台账，不能拿去回显。
-func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
+func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
 		// 本机出口速率闸挡住（刷新请求同样要过出口令牌）：不是账号的问题。
@@ -1394,7 +1403,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 			// （headKeepaliveInterval 当初就是为同一个原因加的）。
 			kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 			defer kw.Stop()
-			return h.attemptAggregated(kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl)
+			return h.attemptAggregated(ctx, kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl)
 		}
 		// 混合：先预读到「首字出现」或「超时」为止。
 		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
@@ -1408,7 +1417,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 				// 预取阶段同样是静默窗口，补保活。
 				kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 				defer kw.Stop()
-				return h.attemptAggregated(kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl)
+				return h.attemptAggregated(ctx, kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl)
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
@@ -1420,6 +1429,20 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 		// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 		streamErr := false
 		stat := &upstream.StreamStat{}
+		// 精确积分结算：终态 done 写收尾帧前同步查一次账单（有界 400ms）。
+		// 结果暂存，供 noteUsage 后的缓存回填复用，避免再打一次账单。
+		var settledTC billing.TurnCredit
+		settledOK := false
+		// 只有功能**实际启用**时才挂钩（M1）：credits_enabled=false 时 stat.SettleUsage
+		// 保持 nil，solosse 走既有帧序（usage 挂 finish 帧），零行为变化。
+		if h.cfg.CreditsEnabled && h.cfg.Billing != nil {
+			stat.SettleUsage = func(u map[string]any) {
+				sw, _ := h.creditWaits()
+				if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
+					settledTC, settledOK = tc, true
+				}
+			}
+		}
 		usg, serr := upstream.StreamWithErrorModel(w, cont, func(se *upstream.SOLOStreamError) {
 			streamErr = true
 			h.handleStreamError(acct.UID, peek.Model, se, bl)
@@ -1470,7 +1493,19 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
 			// 账单口径的 session_id 优先取上游 metadata，其次取客户端自报（复审 P1#4：
 			// 不能用粘性路由键 sessKey——那里塞的是 conversation_id，账单查不到）。
-			h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
+			billSess := h.billingSessionID(body, stat.SessionID)
+			if settledOK {
+				// 本轮已同步拿到账单：直接复用其缓存增量，并对齐异步回填的累计基线，
+				// 不再打第二次账单接口（复审 P1-5）。
+				if settledTC.CacheRead > 0 && h.cfg.Usage != nil {
+					h.cfg.Usage.AddCacheHit(scope, acct.UID, peek.Model, settledTC.CacheRead)
+				}
+				if h.cfg.Billing != nil {
+					h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, settledTC.TotalIn, settledTC.TotalCR)
+				}
+			} else {
+				h.backfillCacheHit(acct.UID, peek.Model, billSess, scope, usg)
+			}
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Unbind(sessKey)
@@ -1511,7 +1546,20 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 	}
 	usg2 := usageOf(resp)
 	scope2 := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg2, tr)
-	h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope2, usg2)
+	billSess2 := h.billingSessionID(body, stat.SessionID)
+	// 非流式：noteUsage 之后、writeJSON 之前同步结算（复审 P2：防止被覆写）。
+	// 拿到精确值就直接复用其缓存增量并跳过异步回填（复审 P1-5）。
+	_, cwb := h.creditWaits()
+	if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, usg2, cwb); ok {
+		if tc.CacheRead > 0 && h.cfg.Usage != nil {
+			h.cfg.Usage.AddCacheHit(scope2, acct.UID, peek.Model, tc.CacheRead)
+		}
+		if h.cfg.Billing != nil {
+			h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess2, tc.TotalIn, tc.TotalCR)
+		}
+	} else {
+		h.backfillCacheHit(acct.UID, peek.Model, billSess2, scope2, usg2)
+	}
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
 	// 模型名，部分 SDK 会拿它做校验/路由，空着会踩坑。
@@ -1528,7 +1576,7 @@ func (h *Handler) attempt(w http.ResponseWriter, acct *auth.Auth, body []byte, p
 // 到了这里，语义完全一致——断流/流内错误都还没下发任何数据帧，可以无损换号。
 //
 // 返回 (true, nil) 表示已写给客户端；返回 (false, err) 表示这次尝试失败，调用方可换号。
-func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body []byte,
+func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte,
 	peek chatRequest, src io.ReadCloser, attemptStart time.Time, tr *reqTrace,
 	shown, sessKey string, bl *blameLedger) (bool, error) {
 
@@ -1560,13 +1608,36 @@ func (h *Handler) attemptAggregated(w http.ResponseWriter, acct *auth.Auth, body
 	usg := usageOf(resp)
 	h.settleBlame(bl, acct.UID, peek.Model, tr)
 	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	// 聚合 SSE 的 credit 必须在收尾 chunk 写出前补进 usage：挂到 stat 钩子，
+	// 由 StreamAggregated 在收尾帧前回调（有界 400ms）。
+	var aggTC billing.TurnCredit
+	aggOK := false
+	// 只在功能实际启用时才挂钩（M1）；否则聚合 SSE 也保持既有帧序。
+	if h.cfg.CreditsEnabled && h.cfg.Billing != nil {
+		stat.SettleUsage = func(u map[string]any) {
+			sw, _ := h.creditWaits()
+			if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, u, sw); ok {
+				aggTC, aggOK = tc, true
+			}
+		}
+	}
 	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
 	if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
 		return true, nil // 已下发，不能再换号
 	}
 	scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
-	h.backfillCacheHit(acct.UID, peek.Model, h.billingSessionID(body, stat.SessionID), scope, usg)
+	billSess := h.billingSessionID(body, stat.SessionID)
+	if aggOK {
+		if aggTC.CacheRead > 0 && h.cfg.Usage != nil {
+			h.cfg.Usage.AddCacheHit(scope, acct.UID, peek.Model, aggTC.CacheRead)
+		}
+		if h.cfg.Billing != nil {
+			h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, aggTC.TotalIn, aggTC.TotalCR)
+		}
+	} else {
+		h.backfillCacheHit(acct.UID, peek.Model, billSess, scope, usg)
+	}
 	h.bindSession(sessKey, acct.UID)
 	return true, nil
 }
@@ -1710,6 +1781,95 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	// 其他请求错开。started 由 attempt 在出站前取，同一次尝试的所有记账共用它。
 	h.cfg.Usage.Add(started, uid, model, d, ok)
 	return usage.HourScope(started)
+}
+
+const (
+	// 缺省对齐 magpie trae 插件 BILLING_WAIT：流式收尾 400ms、非流式 2500ms。
+	// 账单落账慢的部署可用 billing.credits_wait_stream_ms 覆盖（本机实测 1500ms 命中更稳）。
+	creditWaitStreamDefault = 400 * time.Millisecond
+	creditWaitBodyDefault   = 2500 * time.Millisecond
+)
+
+// creditWaits 返回生效的流式/非流式等待上限（0 回落缺省）。
+func (h *Handler) creditWaits() (time.Duration, time.Duration) {
+	s, b := h.cfg.CreditWaitStream, h.cfg.CreditWaitBody
+	if s <= 0 {
+		s = creditWaitStreamDefault
+	}
+	if b <= 0 {
+		b = creditWaitBodyDefault
+	}
+	return s, b
+}
+
+// settleTurnCredit 在响应收尾前同步回查一次账单，把本轮**真实结算积分**写进
+// usage["credit"]（单数，magpie 等下游按它展示消耗积分）。
+//
+// 返回 (TurnCredit, true) 表示已写入；false 表示拿不到可归属本轮的精确值——
+// 调用方必须保留原样（**绝不写估算值**，否则会与后续账单差分重复计费）。
+//
+// 并发与超时（复审 P0-2）：
+//   - 非阻塞抢占 billSem：名额满直接放弃（少报一轮优于拖慢主链路）；
+//   - ctx 派生自客户端请求，客户端断开立刻放弃；
+//   - 账单查询在 billing.Client 内部用独立门闩按会话串行，不持 Client 级锁。
+func (h *Handler) settleTurnCredit(ctx context.Context, acct *auth.Auth, body []byte,
+	stat *upstream.StreamStat, usage map[string]any, wait time.Duration) (billing.TurnCredit, bool) {
+	if !h.cfg.CreditsEnabled || h.cfg.Billing == nil || usage == nil || acct == nil ||
+		h.cfg.Upstream == nil || stat == nil {
+		return billing.TurnCredit{}, false
+	}
+	// M4: 自动续写若跨了多个上游 session，账单按会话累计，单查最后一段会把整轮
+	// 积分错归（甚至漏掉前段）；出现多个不同 session 时整轮省略精确值。
+	if len(stat.SessionIDs) > 1 {
+		return billing.TurnCredit{}, false
+	}
+	// 账单口径的 session_id 延迟到这里取：流式 metadata 事件在 done 之前到达，
+	// 回调触发时 stat.SessionID 已就绪（复审 P0-3）。
+	billSess := h.billingSessionID(body, stat.SessionID)
+	if billSess == "" {
+		return billing.TurnCredit{}, false
+	}
+	if h.billSem != nil {
+		select {
+		case h.billSem <- struct{}{}:
+			defer func() { <-h.billSem }()
+		default:
+			h.cfg.Billing.NoteSkip()
+			return billing.TurnCredit{}, false
+		}
+	}
+	base := h.cfg.Upstream.AgentBaseFor(acct)
+	token := acct.JWT()
+	if base == "" || token == "" {
+		return billing.TurnCredit{}, false
+	}
+	pt, _ := numField(usage, "prompt_tokens")
+	ct, _ := numField(usage, "completion_tokens")
+	tc, ok := h.cfg.Billing.FetchTurnCredits(ctx, base, token, acct.UID, billSess, pt, ct, wait)
+	if !ok {
+		return billing.TurnCredit{}, false
+	}
+	// 与 magpie trae 插件 withBilling 对齐：magpie 账本读单数 credit；
+	// 同时写复数 credits 兼容按 OpenAI 惯例读该字段的客户端。
+	usage["credit"] = tc.Credits
+	usage["credits"] = tc.Credits
+	// 账单里的真实缓存命中回填到响应（上游 SSE 该字段恒 0，见 billing.go 顶注）：
+	// 仅当账单给出正值且响应未报缓存时补，避免覆盖上游已给的非零值。
+	if tc.CacheRead > 0 {
+		if cur, _ := numField(usage, "cache_read_input_tokens"); cur <= 0 {
+			usage["cache_read_input_tokens"] = tc.CacheRead
+			usage["cached_tokens"] = tc.CacheRead
+			if det, ok := usage["prompt_tokens_details"].(map[string]any); ok {
+				if c, _ := numField(det, "cached_tokens"); c <= 0 {
+					det["cached_tokens"] = tc.CacheRead
+				}
+			} else {
+				usage["prompt_tokens_details"] = map[string]any{"cached_tokens": tc.CacheRead}
+			}
+			delete(usage, "magpie_cache_unknown")
+		}
+	}
+	return tc, true
 }
 
 // billConcurrencyDefault 回查并发上限缺省值（配置 billing.max_concurrency 可改）。
