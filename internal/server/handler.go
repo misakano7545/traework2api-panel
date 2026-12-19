@@ -1495,11 +1495,8 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			// 不能用粘性路由键 sessKey——那里塞的是 conversation_id，账单查不到）。
 			billSess := h.billingSessionID(body, stat.SessionID)
 			if settledOK {
-				// 本轮已同步拿到账单：直接复用其缓存增量，并对齐异步回填的累计基线，
-				// 不再打第二次账单接口（复审 P1-5）。
-				if settledTC.CacheRead > 0 && h.cfg.Usage != nil {
-					h.cfg.Usage.AddCacheHit(scope, acct.UID, peek.Model, settledTC.CacheRead)
-				}
+				// 缓存命中已随 usage 由上面 noteUsage 计过一次（settleTurnCredit 写进了
+				// usage.cache_read_input_tokens），这里不能再 AddCacheHit，否则 CH/CHN 双计。
 				if h.cfg.Billing != nil {
 					h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, settledTC.TotalIn, settledTC.TotalCR)
 				}
@@ -1629,9 +1626,7 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 	scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
 	billSess := h.billingSessionID(body, stat.SessionID)
 	if aggOK {
-		if aggTC.CacheRead > 0 && h.cfg.Usage != nil {
-			h.cfg.Usage.AddCacheHit(scope, acct.UID, peek.Model, aggTC.CacheRead)
-		}
+		// 同上：聚合路径的 noteUsage 在 StreamAggregated 之后，已计入写进 usage 的命中数。
 		if h.cfg.Billing != nil {
 			h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, aggTC.TotalIn, aggTC.TotalCR)
 		}
