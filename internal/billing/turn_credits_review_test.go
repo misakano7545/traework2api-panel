@@ -3,9 +3,6 @@ package billing
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -44,24 +41,22 @@ func TestFetchTurnCreditsMissingCreditsNotZero(t *testing.T) {
 	}
 }
 
-// TestFetchTurnCreditsConcurrentSameSession codex 复审 M3：
-// 同 key 两个并发结算，其中一个必须因归属不明而省略（不能两个都报同一笔差分）。
-// 用阻塞式账单服务保证两个请求在门闩处真实重叠（第二个已 enter 并拍到 active=2）。
+// TestFetchTurnCreditsConcurrentSameSession codex 复审 M3（维护者 2026-12-19 加严）：
+// 同 key 有并发结算时**两个调用都必须省略**（oks==0）—— 账单累计值已混进多轮，
+// 归属无法证明，宁缺勿错归。旧断言只写 oks<=1：门闩把 HTTP 串行化后，第二个本就
+// 因账单未增长返回 false，把 contended 改恒 false 变异后用例仍绿。
+// 确定性：先手动 enter(key) 模拟同 key 另一路「已在结算中」的请求，两个调用一进入
+// 就必然拍到 active>1，不靠 goroutine 赛跑。若 contended 被改恒 false，第一个调用
+// 会按无基线 ownCharge 报出 1.0 → 本用例变红。
 func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
 	body := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-release // 门闩已把 HTTP 串行化；这里只负责拉长第一个请求窗口
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body)
-	}))
-	defer srv.Close()
+	srv, _ := turnBillServer(t, body)
 	c := newTurnTestClient(t)
+
+	// 模拟第三路「已在结算中」的请求：active 从 1 起算，两个调用进入时都 >1。
+	key := srv.URL + "|uid-c|sess-c"
+	c.turn.enter(key)
+	defer c.turn.leave(key)
 
 	start := make(chan struct{})
 	type res struct {
@@ -69,37 +64,27 @@ func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
 		ok bool
 	}
 	out := make(chan res, 2)
-	go func() {
-		<-start
-		tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 3*time.Second)
-		out <- res{tc, ok}
-	}()
-	go func() {
-		<-start
-		tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 3*time.Second)
-		out <- res{tc, ok}
-	}()
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, time.Second)
+			out <- res{tc, ok}
+		}()
+	}
 	close(start)
 
-	// 等第一个请求进入 HTTP（此时第二个必然已完成 enter 并阻塞在门闩上）。
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first billing call did not start")
+	for i := 0; i < 2; i++ {
+		r := <-out
+		if r.ok || r.tc.Credits != 0 {
+			t.Fatalf("contended same-session must not attribute either call (oks must be 0): tc=%+v ok=%v", r.tc, r.ok)
+		}
 	}
-	time.Sleep(100 * time.Millisecond)
-	close(release)
 
-	r1 := <-out
-	r2 := <-out
-	oks := 0
-	if r1.ok {
-		oks++
-	}
-	if r2.ok {
-		oks++
-	}
-	if oks > 1 {
-		t.Fatalf("concurrent same-session must not both attribute: r1=%+v r2=%+v", r1, r2)
+	// 对照：同一账单、无并发（全新 client + 新 key）应正常报 1.0 ——
+	// 证明上面的 false 来自 contended，而不是账单本身不合格或实现被改坏。
+	ctrl := newTurnTestClient(t)
+	tc, ok := ctrl.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-ctl", "sess-ctl", 100, 20, time.Second)
+	if !ok || tc.Credits != 1.0 {
+		t.Fatalf("control without contention should report 1.0: ok=%v tc=%+v", ok, tc)
 	}
 }

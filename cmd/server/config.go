@@ -1091,6 +1091,11 @@ func RestartFields(bound, next *Config) []string {
 	if next.Upstream.HostDiscoveryHours != bound.Upstream.HostDiscoveryHours {
 		out = append(out, "upstream.host_discovery_hours")
 	}
+	// billing 段启动期读取（billing.Client 与 credits 开关都在建 handler 时接线），
+	// 改任何 billing.* 字段都要重启才生效。
+	if next.Billing != bound.Billing {
+		out = append(out, "billing")
+	}
 	return out
 }
 

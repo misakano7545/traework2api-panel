@@ -1611,6 +1611,23 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
         </div>
 
+        <div class="box">
+          <header><h3>精确积分回传（billing）</h3></header>
+          <div class="pad">
+            <div class="grid3">
+              <label class="fld"><span class="lb">回传本轮精确积分</span>
+                <select name="credits_enabled"><option value="true">开</option><option value="false">关</option></select>
+                <span class="hint">响应收尾前有界同步回查账单，把本轮真实结算积分写进 usage.credit；依赖 config.json 里 billing.enabled=true</span></label>
+              <label class="fld"><span class="lb">流式等待上限（毫秒）</span>
+                <input name="credits_wait_stream_ms" type="number" min="0" placeholder="400">
+                <span class="hint">流式收尾最多等账单落账多久；太短拿不到（省略 credit），太长拖慢收尾</span></label>
+              <label class="fld"><span class="lb">非流式等待上限（毫秒）</span>
+                <input name="credits_wait_body_ms" type="number" min="0" placeholder="2500"></label>
+            </div>
+            <div class="hint">billing 段启动期读取，改完需重启进程。留空 = 沿用现值。</div>
+          </div>
+        </div>
+
         <div class="savebar">
           <span class="grow"></span>
           <span class="restart-note" id="cfgNote"></span>

@@ -176,6 +176,36 @@ go build -o tw2api ./cmd/server
 `pool.cost_explore_interval`（成本分层探索）、`upstream.device_token*/cli_version` 未提供——
 写成空壳字段只会让人以为改了有效果。
 
+## 精确积分回传（`billing.credits_*`）
+
+默认关闭。`billing.enabled=true` 且 `billing.credits_enabled=true` 后，每轮响应收尾前会
+**有界同步**回查一次账单（`POST /trae/api/v2/pay/query_user_usage_group_by_session`），
+把本轮真实结算积分写进响应的 `usage.credit`（`/v1/chat/completions` 与 `/v1/responses` 都带），
+供 magpie 等下游展示。拿不到已落账的精确值时**省略**该字段（绝不写估算值）。
+
+```json
+"billing": {
+  "enabled": true,
+  "timeout_seconds": 5,
+  "max_concurrency": 16,
+  "credits_enabled": true,
+  "credits_wait_stream_ms": 400,
+  "credits_wait_body_ms": 2500
+}
+```
+
+| 键 | 缺省 | 说明 |
+|---|---|---|
+| `billing.enabled` | `false` | 计费回查总开关（`credits_*` 依赖它） |
+| `billing.timeout_seconds` | `5` | 单次账单回查超时（秒） |
+| `billing.max_concurrency` | `16` | 同时在跑的回查上限（满额跳过本次） |
+| `billing.credits_enabled` | `false` | 响应回传本轮精确积分（opt-in） |
+| `billing.credits_wait_stream_ms` | `400` | 流式收尾等待账单落账的上限（毫秒） |
+| `billing.credits_wait_body_ms` | `2500` | 非流式响应前等待上限（毫秒） |
+
+注意：`billing.*` 是**启动期读取**（不在热更新范围），改完需重启进程才生效；同账号同会话
+有并发结算时归属无法证明，本轮省略 `credit`（宁缺勿错归）。
+
 ## 有界排队（`pool.queue_cap` / `pool.queue_wait`）
 
 默认 `queue_cap=0`：容量满直接回 429，不排队（与旧版一致）。设成大于 0 后，
