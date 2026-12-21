@@ -34,7 +34,7 @@ func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	cfgRestart := parseCFGRestart(t)
 	coldKeys := backendRestartKeys(t)
 
-	if len(cfgMap) != 55 {
+	if len(cfgMap) != 56 {
 		t.Fatalf("CFG_MAP 应有 55 个字段，实际 %d（表单/映射改动后请同步本测试）", len(cfgMap))
 	}
 
@@ -72,11 +72,11 @@ func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 			cold++
 		}
 	}
-	if cold != 16 {
-		t.Errorf("需重启字段应为 16 个，实际 %d", cold)
+	if cold != 17 {
+		t.Errorf("需重启字段应为 17 个，实际 %d", cold)
 	}
-	if 55-cold != 39 {
-		t.Errorf("立即生效字段应为 39 个，实际 %d", 55-cold)
+	if 56-cold != 39 {
+		t.Errorf("立即生效字段应为 39 个，实际 %d", 56-cold)
 	}
 	if _, ok := cfgRestart["session_sticky_ttl"]; ok {
 		t.Error("session_sticky_ttl 又被标成「需重启」了：它写的是 session_sticky.ttl，" +
@@ -137,8 +137,8 @@ func TestConfigEffectBadgesRender(t *testing.T) {
 			t.Errorf("%s 的 tooltip 指向了面板上不存在的 idle_ttl：%q", name, b.Title)
 		}
 	}
-	if cold != 16 {
-		t.Errorf("渲染口径下需重启字段应为 16 个，实际 %d", cold)
+	if cold != 17 {
+		t.Errorf("渲染口径下需重启字段应为 17 个，实际 %d", cold)
 	}
 	b := badges["session_sticky_ttl"]
 	if b.Text != "立即生效" {

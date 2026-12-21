@@ -442,8 +442,8 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 	// 已混进多轮，归属无法证明——本轮省略 credit（基线照常推进）。
 	c.turn.enter(key)
 	defer c.turn.leave(key)
-	// 进入瞬间捕获竞争：排队等门闩的第二个请求在第一个返回后 active 会降回 1，
-	// 但它确实与另一轮重叠过，必须用进入时的快照判定，不能在结尾重读。
+	// 进入瞬间先拍一次竞争：排队等门闩的第二个请求在第一个返回后 active 会降回 1，
+	// 但它确实与另一轮重叠过，必须用进入时的快照判定（返回前还会再拍一次，见下）。
 	contended := c.turn.activeCount(key) > 1
 	g := c.turn.acquireGate(key)
 	defer c.turn.releaseGate(key, g)
@@ -520,6 +520,12 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 
 	reading := &turnReading{
 		credits: record.credits, input: record.input, output: record.output, cacheRead: record.cacheRead,
+	}
+	// M3 补：进场快照只覆盖「进场时已经有人在跑」。真实双并发时后到者是在先到者
+	// 等账单的窗口里才 enter 的，先到者进场时看不到它；返回前再拍一次 active，
+	// 仍 >1 说明这条累计记录同样可能混入后到者的轮次，一并省略（宁缺勿错归）。
+	if !contended && c.turn.activeCount(key) > 1 {
+		contended = true
 	}
 	// M3: 同 key 有并发结算（含排队重叠）时，这条累计记录混了不止一轮，归属
 	// 无法证明：基线照常推进，但本轮不报 credit（宁缺勿错归）。

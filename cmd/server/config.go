@@ -728,6 +728,14 @@ func (c *Config) normalize() error {
 	if c.Pool.AccountRPM < 0 {
 		return fmt.Errorf("pool.account_rpm must be >= 0 (0 = disabled)")
 	}
+	// 精确积分回传（2026-12-19）：等待上限 0 = 用默认（400 / 2500），负数同样不是「不限」，
+	// 必须报错而不是静默当默认。billing.* 启动期读取，改完需重启。
+	if c.Billing.CreditsWaitStreamMS < 0 {
+		return fmt.Errorf("billing.credits_wait_stream_ms must be >= 0 (0 = default 400)")
+	}
+	if c.Billing.CreditsWaitBodyMS < 0 {
+		return fmt.Errorf("billing.credits_wait_body_ms must be >= 0 (0 = default 2500)")
+	}
 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
 		d, err := time.ParseDuration(c.Pool.QueueWait)
 		if err != nil {

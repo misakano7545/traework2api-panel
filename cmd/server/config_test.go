@@ -343,3 +343,30 @@ func TestRestartFieldsExcludesHotIdleTTL(t *testing.T) {
 		t.Fatal("gc_interval 改了却没报重启：真需重启的项被误删了")
 	}
 }
+
+// TestRestartFieldsReportBilling —— billing 段整段启动期读取：任意 billing 字段变化都要
+// 报重启（面板 CFG_RESTART 的 billing 聚合键与之一一对应），同值不报。
+func TestRestartFieldsReportBilling(t *testing.T) {
+	base := Default()
+	next, err := ParseBody(base, []byte(`{"billing":{"enabled":true,"credits_enabled":true,"credits_wait_stream_ms":400,"credits_wait_body_ms":2500}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(RestartFields(base, next), ","); got != "billing" {
+		t.Fatalf("billing 改动应只报 billing，实际 %q", got)
+	}
+	same, err := ParseBody(next, []byte(`{"billing":{"enabled":true,"credits_enabled":true,"credits_wait_stream_ms":400,"credits_wait_body_ms":2500}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := RestartFields(next, same); len(got) != 0 {
+		t.Fatalf("同值不应报重启，实际 %v", got)
+	}
+	one, err := ParseBody(base, []byte(`{"billing":{"credits_enabled":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(RestartFields(base, one), ","); got != "billing" {
+		t.Fatalf("只改一个 billing 键也应报 billing，实际 %q", got)
+	}
+}

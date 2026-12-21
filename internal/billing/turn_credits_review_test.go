@@ -3,6 +3,11 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,49 +47,112 @@ func TestFetchTurnCreditsMissingCreditsNotZero(t *testing.T) {
 }
 
 // TestFetchTurnCreditsConcurrentSameSession codex 复审 M3（维护者 2026-12-19 加严）：
-// 同 key 有并发结算时**两个调用都必须省略**（oks==0）—— 账单累计值已混进多轮，
-// 归属无法证明，宁缺勿错归。旧断言只写 oks<=1：门闩把 HTTP 串行化后，第二个本就
-// 因账单未增长返回 false，把 contended 改恒 false 变异后用例仍绿。
-// 确定性：先手动 enter(key) 模拟同 key 另一路「已在结算中」的请求，两个调用一进入
-// 就必然拍到 active>1，不靠 goroutine 赛跑。若 contended 被改恒 false，第一个调用
-// 会按无基线 ownCharge 报出 1.0 → 本用例变红。
+// 同 key 两路真实并发（A 已进 HTTP 等账单、B 随后 enter 并在门闩上排队）时，两个
+// 调用都必须省略（oks==0）—— 账单累计值可能已混进后到者的轮次，归属无法证明，
+// 宁缺勿错归。并发结束后基线照常推进：下一轮账单涨到 1.8 应差分报出 0.8。
+// 旧断言只写 oks<=1（把 contended 改恒 false 变异后仍绿）；这里确定性要求 oks==0。
 func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
-	body := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
-	srv, _ := turnBillServer(t, body)
+	body10 := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
+	body18 := sessionEnvelope(map[string]any{"chat": "1.8"}, 1.8, 180, 30, 0)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var hits, phase int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&hits, 1)
+		if atomic.LoadInt32(&phase) == 0 {
+			if n <= 2 {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body10)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body18)
+	}))
+	defer srv.Close()
 	c := newTurnTestClient(t)
-
-	// 模拟第三路「已在结算中」的请求：active 从 1 起算，两个调用进入时都 >1。
 	key := srv.URL + "|uid-c|sess-c"
-	c.turn.enter(key)
-	defer c.turn.leave(key)
 
-	start := make(chan struct{})
 	type res struct {
 		tc TurnCredit
 		ok bool
 	}
+	start := make(chan struct{})
 	out := make(chan res, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
 			<-start
-			tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, time.Second)
+			tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 2*time.Second)
 			out <- res{tc, ok}
 		}()
 	}
 	close(start)
 
+	// 等第一路进入 HTTP、第二路在门闩上排队（active=2 即真实重叠）。
+	<-entered
+	deadline := time.Now().Add(2 * time.Second)
+	for c.turn.activeCount(key) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("second billing call did not enter: active=%d", c.turn.activeCount(key))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+
 	for i := 0; i < 2; i++ {
 		r := <-out
 		if r.ok || r.tc.Credits != 0 {
-			t.Fatalf("contended same-session must not attribute either call (oks must be 0): tc=%+v ok=%v", r.tc, r.ok)
+			t.Fatalf("concurrent same-session must omit both (oks must be 0): tc=%+v ok=%v", r.tc, r.ok)
 		}
 	}
 
-	// 对照：同一账单、无并发（全新 client + 新 key）应正常报 1.0 ——
-	// 证明上面的 false 来自 contended，而不是账单本身不合格或实现被改坏。
-	ctrl := newTurnTestClient(t)
-	tc, ok := ctrl.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-ctl", "sess-ctl", 100, 20, time.Second)
-	if !ok || tc.Credits != 1.0 {
-		t.Fatalf("control without contention should report 1.0: ok=%v tc=%+v", ok, tc)
+	// 基线照常推进：并发结束后下一轮（账单 1.8）应差分报出 0.8。
+	atomic.StoreInt32(&phase, 1)
+	tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, time.Second)
+	if !ok {
+		t.Fatal("next turn after contention should report")
+	}
+	if math.Abs(tc.Credits-0.8) > 1e-9 {
+		t.Fatalf("next turn credits=%v want 0.8 (baseline must advance through contention)", tc.Credits)
+	}
+}
+
+// TestFetchTurnCreditsContendedAtEntryStillOmits 钉住 M3 的「进场快照」：
+// 进场瞬间同 key 有别的结算在跑（active>1），即使那一轮在本次返回前就结束
+// （结尾 recheck 时 active 已回 1），也必须按进场快照省略 —— 账单累计可能
+// 已经混入那一轮的积分。把进场 contended 改恒 false 时本用例必红。
+func TestFetchTurnCreditsContendedAtEntryStillOmits(t *testing.T) {
+	body := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c := newTurnTestClient(t)
+	key := srv.URL + "|uid-e|sess-e"
+
+	c.turn.enter(key) // 另一路结算在进场前已经在跑
+	go func() {
+		<-entered
+		c.turn.leave(key) // 它在我们的 HTTP 返回前就结束 → 结尾 recheck 看不到它
+		time.Sleep(20 * time.Millisecond)
+		close(release)
+	}()
+
+	tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-e", "sess-e", 100, 20, time.Second)
+	if ok || tc.Credits != 0 {
+		t.Fatalf("contended at entry must omit even if the other finishes first: tc=%+v ok=%v", tc, ok)
 	}
 }
