@@ -160,7 +160,7 @@ go build -o tw2api ./cmd/server
 | `prompt` | 系统提示词改写模式与文件 |
 | `billing` | 计费回查与精确积分回传（`enabled` / `credits_*`，见下） |
 
-全部项可用 env 覆盖：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
+可用 env 覆盖的项（未列出的只认 config.json，如 `billing.*`）：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
 `TW2A_STATE_FILE` / `TW2A_DEFAULT_MODEL` / `TW2A_PLAN_CREDIT` / `TW2A_SOFT_RATE` /
 `TW2A_SOFT_RATE_MAX` / `TW2A_CHECKIN_HOURS` / `TW2A_KEEPALIVE_HOURS` /
 `TW2A_TIMEOUT_SECONDS` / `TW2A_HEADER_TIMEOUT_SECONDS` / `TW2A_IDLE_TIMEOUT_SECONDS` /

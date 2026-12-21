@@ -82,19 +82,20 @@ func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
 		tc TurnCredit
 		ok bool
 	}
-	start := make(chan struct{})
-	out := make(chan res, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			<-start
-			tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 2*time.Second)
-			out <- res{tc, ok}
-		}()
-	}
-	close(start)
-
-	// 等第一路进入 HTTP、第二路在门闩上排队（active=2 即真实重叠）。
+	// 先起 A 并等它进入 HTTP（此刻 A 的进场快照必为 contended=false），再起 B：
+	// 若同时起跑，调度交错时两路可能在进场快照就都看到 refs>0，删掉结尾复查也
+	// 会偶然变绿（agy 第二轮复审 F2）。
+	first := make(chan res, 1)
+	go func() {
+		tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 2*time.Second)
+		first <- res{tc, ok}
+	}()
 	<-entered
+	second := make(chan res, 1)
+	go func() {
+		tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-c", "sess-c", 100, 20, 2*time.Second)
+		second <- res{tc, ok}
+	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for c.turn.activeCount(key) < 2 {
 		if time.Now().After(deadline) {
@@ -104,8 +105,8 @@ func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
 	}
 	close(release)
 
-	for i := 0; i < 2; i++ {
-		r := <-out
+	for _, ch := range []chan res{first, second} {
+		r := <-ch
 		if r.ok || r.tc.Credits != 0 {
 			t.Fatalf("concurrent same-session must omit both (oks must be 0): tc=%+v ok=%v", r.tc, r.ok)
 		}
@@ -123,9 +124,9 @@ func TestFetchTurnCreditsConcurrentSameSession(t *testing.T) {
 }
 
 // TestFetchTurnCreditsContendedAtEntryStillOmits 钉住 M3 的「进场快照」：
-// 进场瞬间同 key 有别的结算在跑（active>1），即使那一轮在本次返回前就结束
-// （结尾 recheck 时 active 已回 1），也必须按进场快照省略 —— 账单累计可能
-// 已经混入那一轮的积分。把进场 contended 改恒 false 时本用例必红。
+// 进场瞬间同 key 有别的结算在跑（refs>0），即使那一轮在本次返回前就结束，
+// 也必须按进场快照省略 —— 账单累计可能已经混入那一轮的积分。
+// 把进场 contended 改恒 false 时本用例必红。
 func TestFetchTurnCreditsContendedAtEntryStillOmits(t *testing.T) {
 	body := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
 	entered := make(chan struct{}, 1)
@@ -143,10 +144,10 @@ func TestFetchTurnCreditsContendedAtEntryStillOmits(t *testing.T) {
 	c := newTurnTestClient(t)
 	key := srv.URL + "|uid-e|sess-e"
 
-	c.turn.enter(key) // 另一路结算在进场前已经在跑
+	g, _, _ := c.turn.enterGate(key) // 另一路结算在进场前已经在跑（refs=1）
 	go func() {
 		<-entered
-		c.turn.leave(key) // 它在我们的 HTTP 返回前就结束 → 结尾 recheck 看不到它
+		c.turn.releaseGate(key, g) // 它在我们的 HTTP 返回前就结束
 		time.Sleep(20 * time.Millisecond)
 		close(release)
 	}()
@@ -154,5 +155,48 @@ func TestFetchTurnCreditsContendedAtEntryStillOmits(t *testing.T) {
 	tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-e", "sess-e", 100, 20, time.Second)
 	if ok || tc.Credits != 0 {
 		t.Fatalf("contended at entry must omit even if the other finishes first: tc=%+v ok=%v", tc, ok)
+	}
+}
+
+// TestFetchTurnCreditsLateJoinerTimeoutStillContends 钉住 F1（agy 第二轮复审）：
+// 先到者 A 已进场（contended=false）并在等账单；后到者 B 进场后因 wait 超时
+// 提前离场（refs 落回 1）。B 的轮次可能已汇入同一条账单累计，A 也必须省略。
+// 只看瞬时 active 的实现会在这里漏判（B 离开后 active 回到 1）。
+func TestFetchTurnCreditsLateJoinerTimeoutStillContends(t *testing.T) {
+	body := sessionEnvelope(map[string]any{"chat": "1.0"}, 1.0, 100, 20, 0)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c := newTurnTestClient(t)
+
+	type res struct {
+		tc TurnCredit
+		ok bool
+	}
+	aOut := make(chan res, 1)
+	go func() {
+		tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-l", "sess-l", 100, 20, 3*time.Second)
+		aOut <- res{tc, ok}
+	}()
+	<-entered // A 已过进场快照（contended=false）并卡在 HTTP 等账单
+
+	// B：同 key 后到，wait=100ms 在门闩上等到 ctx 超时提前离场。
+	if tc, ok := c.FetchTurnCredits(context.Background(), srv.URL, "tok", "uid-l", "sess-l", 100, 20, 100*time.Millisecond); ok {
+		t.Fatalf("late joiner with tiny wait should not report: %+v", tc)
+	}
+	close(release)
+
+	r := <-aOut
+	if r.ok || r.tc.Credits != 0 {
+		t.Fatalf("late joiner left before recheck but overlapped the window: A must omit, got %+v ok=%v", r.tc, r.ok)
 	}
 }

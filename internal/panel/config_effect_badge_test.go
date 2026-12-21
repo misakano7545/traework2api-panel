@@ -22,7 +22,7 @@ import (
 //   - 前端 CFG_RESTART 的每个键必须真的出现在后端 RestartFields 里；
 //   - 每个表单字段是否标「需重启」，由它 CFG_MAP 指向的配置路径是否出现在
 //     RestartFields 决定（schedule.balance_refresh 是后端聚合键，覆盖两个字段）；
-//   - 55 个字段里 16 冷 / 39 热，session_sticky_ttl 必须立即生效。
+//   - 56 个字段里 17 冷 / 39 热，session_sticky_ttl 必须立即生效。
 func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	src, err := os.ReadFile("app.js")
 	if err != nil {
@@ -35,7 +35,7 @@ func TestConfigEffectBadgesMatchBackend(t *testing.T) {
 	coldKeys := backendRestartKeys(t)
 
 	if len(cfgMap) != 56 {
-		t.Fatalf("CFG_MAP 应有 55 个字段，实际 %d（表单/映射改动后请同步本测试）", len(cfgMap))
+		t.Fatalf("CFG_MAP 应有 56 个字段，实际 %d（表单/映射改动后请同步本测试）", len(cfgMap))
 	}
 
 	// 1) CFG_RESTART 里的键必须是后端真实存在的冷键。

@@ -370,3 +370,31 @@ func TestRestartFieldsReportBilling(t *testing.T) {
 		t.Fatalf("只改一个 billing 键也应报 billing，实际 %q", got)
 	}
 }
+
+// TestNormalizeRejectsNegativeBillingCreditsWait —— normalize 拒负的 credits_wait_*_ms
+// （0 = 用默认 400/2500；负数不是「不限」），0 与正数放行。
+func TestNormalizeRejectsNegativeBillingCreditsWait(t *testing.T) {
+	cases := []struct {
+		name    string
+		stream  int
+		body    int
+		wantErr bool
+	}{
+		{"stream negative", -1, 2500, true},
+		{"body negative", 400, -1, true},
+		{"zero means default", 0, 0, false},
+		{"positive ok", 400, 2500, false},
+	}
+	for _, tc := range cases {
+		c := Default()
+		c.Billing.CreditsWaitStreamMS = tc.stream
+		c.Billing.CreditsWaitBodyMS = tc.body
+		err := c.normalize()
+		if tc.wantErr && err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+	}
+}
