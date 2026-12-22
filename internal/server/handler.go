@@ -44,6 +44,20 @@ func t2ModelAllowed(model string, list []string) bool {
 	return false
 }
 
+// t2CapableFor M4：综合 Runtime 判断某模型是否允许走 T2。
+// 用 t2_models（支持 "*"）+ t2_exclude_models（最高优先）；t2_models 为空时回退旧键
+// t2_fallback_models；两者都空 = 全模型允许（配合 normalize 已把 t2_models 填成 ["*"]）。
+func t2CapableFor(rt Runtime, model string, hasImages bool) bool {
+	if hasImages {
+		return false
+	}
+	models := rt.T2Models
+	if len(models) == 0 {
+		models = rt.T2FallbackModels
+	}
+	return t2AllowedFor(model, false, models, rt.T2ExcludeModels)
+}
+
 // isHeaderTimeoutErr 首字节（响应头）超时错误：T1 文案 "header timeout after ..."、
 // T2 文案 "agent_v3 header timeout after ..."，都含 "header timeout"。
 // HALF_OPEN 探测失败（超时要升档重开并同请求切 T2）用这个判据把超时与其它传输错区分开。
@@ -135,6 +149,14 @@ type Config struct {
 	T2FallbackEnabled bool
 	// T2FallbackModels 允许自动切 T2 的模型名单（上游 config_name，忽略大小写）。
 	T2FallbackModels []string
+	// TransportPriority M4 传输优先级枚举：t2_first(缺省)/t1_first/t1_only/t2_only。
+	// 空 = 按旧字段推断（T2FallbackEnabled=true → t1_first，否则 t1_only）。
+	TransportPriority string
+	// T2Models / T2ExcludeModels M4 T2 模型白名单（支持 "*"）/ 黑名单（最高优先）。
+	T2Models        []string
+	T2ExcludeModels []string
+	// T2NormalizeDeviceHeaders M4：T2 设备头归一化（15 位 device / 64 hex machine）。
+	T2NormalizeDeviceHeaders bool
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -182,6 +204,10 @@ type Handler struct {
 
 	// fallback 出口回退有向图 + 策略（方案 E 第 2/3 层）。零值 = 空图 = 关闭。
 	fallback fallbackState
+
+	// salts T2 conversation_id 的 (AccountUID, ClientKey) 级盐存储（M4 缺口①）：
+	// scope 含 AccountUID+Salt → 换号换 ID、同号 4011 可换盐重试。
+	salts *upstream.ConvSaltStore
 }
 
 // NewHandler 构建 handler。
@@ -198,7 +224,10 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.StreamMaxAggregateBytes <= 0 {
 		cfg.StreamMaxAggregateBytes = 64 << 20 // 兜底缺省 64 MiB（与 config.normalize 一致）
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}}
+	if cfg.Upstream != nil {
+		cfg.Upstream.SetT2NormalizeDeviceHeaders(cfg.T2NormalizeDeviceHeaders)
+	}
+	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}, salts: upstream.NewConvSaltStore()}
 	if cfg.Billing != nil {
 		// 回查名额：够用又不至于把上游打满。0/负值退回缺省。
 		n := cfg.BillingMaxConcurrency
@@ -258,6 +287,11 @@ type Runtime struct {
 	// T2FallbackEnabled / T2FallbackModels M2 自动切 T2 兜底（热生效）。
 	T2FallbackEnabled bool
 	T2FallbackModels  []string
+	// M4 传输优先级与 T2 白名单/黑名单/设备头归一化（热生效）。
+	TransportPriority        string
+	T2Models                 []string
+	T2ExcludeModels          []string
+	T2NormalizeDeviceHeaders bool
 	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
 	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
 	// 为空 = 退回单 APIKey 的老行为（含「都不配 = 不鉴权」）。
@@ -317,6 +351,15 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.ForceTransport = rt.ForceTransport
 	h.cfg.T2FallbackEnabled = rt.T2FallbackEnabled
 	h.cfg.T2FallbackModels = rt.T2FallbackModels
+	h.cfg.TransportPriority = rt.TransportPriority
+	h.cfg.T2Models = rt.T2Models
+	h.cfg.T2ExcludeModels = rt.T2ExcludeModels
+	h.cfg.T2NormalizeDeviceHeaders = rt.T2NormalizeDeviceHeaders
+	// 热生效必须同时下发给 upstream Client（复审 P0：只在 applyUpstream 设不够，
+	// 面板热改也要立刻作用于后续 T2 请求）。
+	if h.cfg.Upstream != nil {
+		h.cfg.Upstream.SetT2NormalizeDeviceHeaders(rt.T2NormalizeDeviceHeaders)
+	}
 	// 多密钥：面板保存配置时一并套用（与 api_key 同一条路，热生效）。
 	// 注意 Keys 用「传了就覆盖」而不是「非空才覆盖」：否则面板上清空 Keys、
 	// 退回单密钥这条路径永远走不通。
@@ -340,6 +383,11 @@ func (h *Handler) runtime() Runtime {
 		// T2 自动兜底（M2）：同样一起读回，否则热开关失效。
 		T2FallbackEnabled: h.cfg.T2FallbackEnabled,
 		T2FallbackModels:  h.cfg.T2FallbackModels,
+		// M4：传输优先级与 T2 白名单/黑名单/设备头归一化（热生效，必须读回）。
+		TransportPriority:        h.cfg.TransportPriority,
+		T2Models:                 h.cfg.T2Models,
+		T2ExcludeModels:          h.cfg.T2ExcludeModels,
+		T2NormalizeDeviceHeaders: h.cfg.T2NormalizeDeviceHeaders,
 		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
 		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
 		Keys:  h.cfg.Keys,
@@ -1104,16 +1152,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//     失败由同一请求同号切 T2 兜底（不向客户端报错）。
 	t2rt := h.runtime()
 	forceT2 := strings.EqualFold(strings.TrimSpace(t2rt.ForceTransport), "t2")
+	// M4：传输优先级枚举（t2_first 缺省 / t1_first / t1_only / t2_only）；空按旧 M2 字段推断。
+	priority := effectiveTransportPriority(t2rt.TransportPriority, t2rt.T2FallbackEnabled)
 	// 含图只检测一次：跨区换模型时白名单按目标模型重算，但图片是请求本身的属性。
 	hasImages := upstream.ChatBodyHasImages(body)
-	t2Capable := forceT2 || (t2rt.T2FallbackEnabled &&
-		t2ModelAllowed(configName, t2rt.T2FallbackModels) && !hasImages)
+	// 含图硬禁 T2（缺口④）：即便 forceT2/t2_only 也不得把图静默丢掉，强制 T1。
+	if hasImages {
+		forceT2 = false
+		priority = TransportPriorityT1Only
+	}
+	t2Capable := forceT2 || t2CapableFor(t2rt, configName, hasImages)
 	var cd CircuitDecision
 	if forceT2 {
 		cd = h.cfg.PoolCircuit.BeginT(TransportT2, configName)
 	} else {
 		probeOK := len(body) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
-		cd = h.cfg.PoolCircuit.Route(configName, t2Capable, probeOK)
+		cd = h.cfg.PoolCircuit.RoutePriority(priority, configName, t2Capable, probeOK)
 	}
 	if !cd.Allow {
 		h.writeCircuitOpen(w, cd, configName)
@@ -1240,8 +1294,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 不能拿首跳 configName 的结论去决定 tgt.model 的传输）。
 		hopT2Capable := t2Capable
 		if hi > 0 {
-			hopT2Capable = forceT2 || (t2rt.T2FallbackEnabled &&
-				t2ModelAllowed(tgt.model, t2rt.T2FallbackModels) && !hasImages)
+			hopT2Capable = forceT2 || t2CapableFor(t2rt, tgt.model, hasImages)
 		}
 		// M2 传输状态：首跳用入口路由结果；跨区回退的目标模型是另一个桶，
 		// 必须按目标模型再过一次熔断闸——否则 T1/T2 双 OPEN 时会被跨区路径击穿（复审 P1）。
@@ -1249,11 +1302,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		hopProbe := false
 		if hi > 0 {
 			var hopCD CircuitDecision
-			if forceT2 {
+			if forceT2 && !hasImages {
 				hopCD = h.cfg.PoolCircuit.BeginT(TransportT2, tgt.model)
 			} else {
 				probeOK := len(hopBody) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
-				hopCD = h.cfg.PoolCircuit.Route(tgt.model, hopT2Capable, probeOK)
+				hopCD = h.cfg.PoolCircuit.RoutePriority(priority, tgt.model, hopT2Capable, probeOK)
 			}
 			if !hopCD.Allow {
 				log.Printf("[fallback] 跳过 %s:%s（目标传输熔断中 state=%s）", tgt.realm, tgt.model, hopCD.State)
@@ -1332,7 +1385,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			switched := false
 			t2Probed := false
 			recordAttempt4011 := func(transport string, e error) {
-				if h.cfg.PoolCircuit == nil || e == nil || !circuitErrIs4011(e) {
+				if e == nil || !circuitErrIs4011(e) {
+					return
+				}
+				// M4 缺口①：T2 首包前撞 4011 → 轮换该账号会话盐，同号换盐重试时
+				// conversation_id 立刻换新（4011 强绑定创建账号的旧 ID）。
+				if transport == TransportT2 {
+					var ep uint32
+					if t := traceFrom(r); t != nil {
+						ep = t.SaltEpoch
+					}
+					h.rotateT2Salt(acct.UID, hopSess, ep)
+				}
+				if h.cfg.PoolCircuit == nil {
 					return
 				}
 				var seCounted *upstream.SOLOStreamError
@@ -1364,9 +1429,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if done || err == nil {
 					return
 				}
-				// 同号切 T2（agy 方案 §3.1/§3.3）：T1 首包前撞 4011（单次即切，不等凑 4 号）
-				// 或 HALF_OPEN 探针失败 → 复用当前账号租约立刻改走 T2，不换号。
-				if attemptTransport != TransportT1 || !hopT2Capable {
+				// M4 同号切传输（方案 §3.1/§3.3）：首包前撞 4011（单次即切，不等凑 4 号）
+				// 或 HALF_OPEN 探针失败 → 复用当前账号租约立刻改走兜底传输，不换号。
+				//   - t2_first（缺省）：起点 T2 → 兜底 T1（T1 恒 capable，不受白名单限制）；
+				//   - t1_first（M2 旧行为）：起点 T1 → 兜底 T2（需 hopT2Capable）；
+				//   - t1_only / t2_only / forceT2：无兜底，直接返回由外层换号/报错。
+				fallbackTransport := ""
+				if !forceT2 {
+					switch priority {
+					case TransportPriorityT2First:
+						if attemptTransport == TransportT2 {
+							fallbackTransport = TransportT1
+						}
+					case TransportPriorityT1First:
+						if attemptTransport == TransportT1 && hopT2Capable {
+							fallbackTransport = TransportT2
+						}
+					}
+				}
+				if fallbackTransport == "" {
 					return
 				}
 				if !circuitErrIs4011(err) && !(probeThis && isHeaderTimeoutErr(err)) {
@@ -1375,14 +1456,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, upstream.ErrEgressLimited) || isRequestLevelError(err) {
 					return
 				}
-				// 总预算共享不放大：切 T2 也吃一次 MaxRotate；唯一例外是探针兜底
-				// （探测失败不能让客户端报错，maxRotate=1 时也要给它一次 T2）。
-				// 预算先查再 BeginT：否则超预算时会把 T2 的 HALF_OPEN 探针位带上又
+				// 总预算共享不放大：切传输也吃一次 MaxRotate；唯一例外是探针兜底
+				// （探针失败不能让客户端报错，maxRotate=1 时也要给它一次兜底）。
+				// 预算先查再 BeginT：否则超预算时会把兜底的 HALF_OPEN 探针位带上又
 				// 立刻释放，白白制造一次状态跃迁（复审 P2）。
 				if !probeThis && attempts >= hopMaxRotate {
 					return
 				}
-				d2 := h.cfg.PoolCircuit.BeginT(TransportT2, hopPeek.Model)
+				d2 := h.cfg.PoolCircuit.BeginT(fallbackTransport, hopPeek.Model)
 				if !d2.Allow {
 					return
 				}
@@ -1390,12 +1471,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					attempts++
 				}
 				switched = true
-				attemptTransport = TransportT2
+				attemptTransport = fallbackTransport
 				if d2.Probe {
-					// T2 也处于 HALF_OPEN：本次顺带当 T2 的单飞探针；成功/4011 由
+					// 兜底也处于 HALF_OPEN：本次顺带当它的单飞探针；成功/4011 由
 					// RecordSuccessT/Record4011T 关桶，其余失败由这里释放占位。
 					t2Probed = true
-					defer h.cfg.PoolCircuit.ReleaseProbeT(TransportT2, hopPeek.Model)
+					defer h.cfg.PoolCircuit.ReleaseProbeT(fallbackTransport, hopPeek.Model)
 				}
 				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, attemptTransport, d2.Probe)
 				if done {
@@ -1403,12 +1484,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				recordAttempt4011(attemptTransport, err)
 				if d2.Probe && isHeaderTimeoutErr(err) {
-					h.cfg.PoolCircuit.FailProbeT(TransportT2, hopPeek.Model)
+					h.cfg.PoolCircuit.FailProbeT(fallbackTransport, hopPeek.Model)
 				}
 			}()
 			if switched {
-				// 本请求剩余轮转直接走 T2（不再回试 T1）。
-				hopTransport = TransportT2
+				// 本请求剩余轮转直接走兜底传输（不再回试失败的起点）。
+				hopTransport = attemptTransport
 			}
 			if done {
 				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
@@ -1681,10 +1762,36 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		if sessKey != "" && !session.IsDerived(sessKey) {
 			explicitSess = sessKey
 		}
+		// M4 conversation_id scope：必含 AccountUID + Salt（缺口①，社区 trae2api-hub #39 /
+		// dsh #1400：conversation_id 绑定创建账号，跨号复用必 4011 并级联全池冷却）。
+		// ClientKey 取 SessionSticky key，否则用本次 reqID（每次独立）。
+		convScope := ""
+		if acct.UID == "" {
+			// 防御底线：AccountUID 为空时禁用空 scope 派生全局共享 ID，退化为随机 UUID。
+			log.Printf("WARN: agent-v3 T2 请求 AccountUID 为空，conversation_id 退化为随机（禁空 scope 共享）")
+			convScope = "anon:" + ugUUIDForScope()
+		} else {
+			clientKey := sessKey
+			if clientKey == "" || session.IsDerived(clientKey) {
+				clientKey = ""
+			}
+			if clientKey == "" {
+				// 无显式会话键：用请求内随机盐，绝不写全局盐表（复审 P0：一次性 reqID
+				// 会打爆有界表并驱逐活跃长会话的盐）。同请求 4011 时由外层切 T1 兜底。
+				convScope = "trae-v3:" + acct.UID + ":nosess:" + ugUUIDForScope()
+			} else {
+				salt, epoch := h.salts.Get(acct.UID, clientKey)
+				convScope = "trae-v3:" + acct.UID + ":" + clientKey + ":" + salt
+				if tr != nil {
+					tr.SaltEpoch = epoch // 4011 回调用它做 CAS 轮换
+				}
+			}
+		}
 		av3, berr := upstream.BuildAgentV3Request(acct, payload, upstream.AgentV3Options{
 			ModelKey:        peek.Model,
 			Effort:          eff,
 			ExplicitSession: explicitSess,
+			SessionScope:    convScope,
 		})
 		if berr != nil {
 			var ae *upstream.AgentV3Error

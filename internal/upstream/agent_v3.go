@@ -800,6 +800,50 @@ func agentV3ClientVersionCode() string {
 
 // BuildAgentV3Headers 复刻 Python build_headers（官方 Trae CN create_agent_task 头集）。
 // 注意 Authorization 前缀与 T1 同源（headers.go 的同一占位符）。
+// NormalizeDeviceID 把原始设备号归一化为 15 位纯数字（首位非 0）。
+// 已是 15 位纯数字且首位非 0 时原样返回；否则 SHA256("trae-dev:"+raw) 前 8 字节
+// 转 uint64，映射到 [100000000000000, 999999999999999]。纯函数、确定性、不漂移。
+func NormalizeDeviceID(raw string) string {
+	if len(raw) == 15 {
+		allDigit, firstNonZero := true, raw[0] != '0'
+		for i := 0; i < len(raw); i++ {
+			if raw[i] < '0' || raw[i] > '9' {
+				allDigit = false
+				break
+			}
+		}
+		if allDigit && firstNonZero {
+			return raw
+		}
+	}
+	sum := sha256.Sum256([]byte("trae-dev:" + raw))
+	var v uint64
+	for i := 0; i < 8; i++ {
+		v = v<<8 | uint64(sum[i])
+	}
+	return strconv.FormatUint(100000000000000+v%900000000000000, 10)
+}
+
+// NormalizeMachineID 把原始机器号归一化为 64 位小写 hex。
+// 已是 64 位小写 hex 时原样返回；否则 SHA256("trae-mid:"+raw) 的 hex。
+func NormalizeMachineID(raw string) string {
+	if len(raw) == 64 {
+		ok := true
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return raw
+		}
+	}
+	sum := sha256.Sum256([]byte("trae-mid:" + raw))
+	return hex.EncodeToString(sum[:])
+}
+
 func BuildAgentV3Headers(a *auth.Auth, requestPin, requestedAt string) http.Header {
 	prof := agentV3ProfileSnapshot()
 	h := make(http.Header)
@@ -929,6 +973,14 @@ func (c *Client) agentV3Stream(a *auth.Auth, body []byte, header time.Duration) 
 	}
 	req = tagEgress(req, a)
 	req.Header = BuildAgentV3Headers(a, pin, requestedAt)
+	if c.t2NormalizeDeviceHeaders.Load() && a != nil {
+		if dev := req.Header.Get("X-Device-Id"); dev != "" {
+			req.Header.Set("X-Device-Id", NormalizeDeviceID(dev))
+		}
+		if mid := req.Header.Get("X-Machine-Id"); mid != "" {
+			req.Header.Set("X-Machine-Id", NormalizeMachineID(mid))
+		}
+	}
 
 	// 请求级首字节定时器（同 chatStream）：只作用于 Do 阶段；拿到响应头后停表。
 	reqCtx, cancel := context.WithCancel(context.Background())

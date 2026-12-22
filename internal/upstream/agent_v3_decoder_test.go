@@ -232,3 +232,73 @@ func TestAgentV3StreamFakeTransport(t *testing.T) {
 		t.Errorf("401 path: rc=%v status=%d body=%q err=%v", rc2, st2, rb2, err2)
 	}
 }
+
+// M4 缺口③：decoder 把上游各类 credit 字段镜像到 usage["credit"]（单数，magpie 按它读）。
+func TestM4DecoderCreditMirror(t *testing.T) {
+	sse := "event: output\ndata: {\"response\":\"ok\"}\n\n" +
+		"event: token_usage\ndata: {\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"credits\":1.75}\n\n" +
+		"event: turn_completion\ndata: {\"finish_reason\":\"end_turn\"}\n\n"
+	evs, err := collectAV3(t, sse, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var usage map[string]any
+	for _, e := range evs {
+		if e.Event == "token_usage" && e.Usage != nil {
+			usage = e.Usage
+		}
+	}
+	if usage == nil {
+		t.Fatal("没有 token_usage 事件")
+	}
+	if v, ok := usage["credit"]; !ok || v != 1.75 {
+		t.Fatalf("usage.credit = %v (ok=%v)，期望 1.75", v, ok)
+	}
+	if v := usage["credits"]; v != 1.75 {
+		t.Fatalf("原始 credits 应保留：%v", v)
+	}
+}
+
+// M4 缺口③：credit_cost 也应镜像（上游字段名之一）。
+func TestM4DecoderCreditCostMirror(t *testing.T) {
+	sse := "event: output\ndata: {\"response\":\"ok\"}\n\n" +
+		"event: token_usage\ndata: {\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"credit_cost\":2.5}\n\n" +
+		"event: turn_completion\ndata: {\"finish_reason\":\"end_turn\"}\n\n"
+	evs, err := collectAV3(t, sse, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Event == "token_usage" && e.Usage != nil {
+			if v, ok := e.Usage["credit"]; !ok || v != 2.5 {
+				t.Fatalf("credit_cost 未镜像到 credit: %v (ok=%v)", v, ok)
+			}
+			return
+		}
+	}
+	t.Fatal("没有 token_usage 事件")
+}
+
+// M4 复审 P1：首帧 credits:0 不得把后续帧的 1.75 锁死。
+func TestM4DecoderCreditMultiFrame(t *testing.T) {
+	sse := "event: output\ndata: {\"response\":\"ok\"}\n\n" +
+		"event: token_usage\ndata: {\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"credits\":0}\n\n" +
+		"event: token_usage\ndata: {\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"credits\":1.75}\n\n" +
+		"event: turn_completion\ndata: {\"finish_reason\":\"end_turn\"}\n\n"
+	evs, err := collectAV3(t, sse, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last map[string]any
+	for _, e := range evs {
+		if e.Event == "token_usage" && e.Usage != nil {
+			last = e.Usage
+		}
+	}
+	if last == nil {
+		t.Fatal("no usage")
+	}
+	if v, ok := last["credit"]; !ok || v != 1.75 {
+		t.Fatalf("credit=%v ok=%v want 1.75", v, ok)
+	}
+}

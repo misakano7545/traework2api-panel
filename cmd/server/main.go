@@ -109,6 +109,8 @@ func applyUpstream(up *upstream.Client, c *Config) {
 	// 所以这里只 SetRate，不涉及指针替换，也没有并发创建问题。
 	// egress_rpm=0 时 SetRate 关闸（Enabled()==false，Transport 直接放行）。
 	up.SetEgressRate(c.Pool.EgressRPM, c.Pool.EgressBurst)
+	// M4 缺口②：T2 设备头归一化（15 位 device / 64 hex machine），缺省 true。
+	up.SetT2NormalizeDeviceHeaders(c.T2NormalizeDeviceHeaders == nil || *c.T2NormalizeDeviceHeaders)
 	upstream.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	upstream.SetDevice(c.Upstream.DeviceBrand, c.Upstream.OsVersion)
 	// TLS 指纹：空 = 内置默认（chrome_133）。值非法只记日志不拦启动 ——
@@ -327,35 +329,41 @@ func main() {
 	}
 
 	t2FallbackEnabled := cfg.T2FallbackEnabled == nil || *cfg.T2FallbackEnabled
-	log.Printf("[t2-fallback] 内置 agent-v3 兜底=%v models=%v", t2FallbackEnabled, cfg.T2FallbackModels)
+	log.Printf("[transport] priority=%s t2_models=%v t2_exclude=%v normalize_device_headers=%v",
+		cfg.TransportPriority, cfg.T2Models, cfg.T2ExcludeModels,
+		cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders)
 
 	h := server.NewHandler(server.Config{
-		Pool:                    p,
-		PoolCircuit:             poolCircuit,
-		Upstream:                up,
-		APIKey:                  cfg.APIKey,
-		DefaultModel:            cfg.DefaultModel,
-		PromptMode:              cfg.Prompt.Mode,
-		PromptText:              cfg.PromptText,
-		MaxFunction:             cfg.Upstream.MaxFunction,
-		Session:                 sess,
-		Usage:                   rec,
-		RequestLog:              rlog,
-		RequestClientInfo:       cfg.Logging.RequestClientInfo,
-		Keys:                    cfg.Keys,
-		KeyQuota:                kq,
-		Billing:                 billc,
-		BillingMaxConcurrency:   cfg.Billing.MaxConcurrency,
-		CreditsEnabled:          cfg.Billing.Enabled && cfg.Billing.CreditsEnabled,
-		CreditWaitStream:        time.Duration(cfg.Billing.CreditsWaitStreamMS) * time.Millisecond,
-		CreditWaitBody:          time.Duration(cfg.Billing.CreditsWaitBodyMS) * time.Millisecond,
-		StreamMode:              cfg.StreamRecovery.Mode,
-		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
-		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
-		ForceTransport:          cfg.ForceTransport,
-		T2FallbackEnabled:       t2FallbackEnabled,
-		T2FallbackModels:        cfg.T2FallbackModels,
-		QuotaTotal:              cfg.KeyQuotaTotalDaily,
+		Pool:                     p,
+		PoolCircuit:              poolCircuit,
+		Upstream:                 up,
+		APIKey:                   cfg.APIKey,
+		DefaultModel:             cfg.DefaultModel,
+		PromptMode:               cfg.Prompt.Mode,
+		PromptText:               cfg.PromptText,
+		MaxFunction:              cfg.Upstream.MaxFunction,
+		Session:                  sess,
+		Usage:                    rec,
+		RequestLog:               rlog,
+		RequestClientInfo:        cfg.Logging.RequestClientInfo,
+		Keys:                     cfg.Keys,
+		KeyQuota:                 kq,
+		Billing:                  billc,
+		BillingMaxConcurrency:    cfg.Billing.MaxConcurrency,
+		CreditsEnabled:           cfg.Billing.Enabled && cfg.Billing.CreditsEnabled,
+		CreditWaitStream:         time.Duration(cfg.Billing.CreditsWaitStreamMS) * time.Millisecond,
+		CreditWaitBody:           time.Duration(cfg.Billing.CreditsWaitBodyMS) * time.Millisecond,
+		StreamMode:               cfg.StreamRecovery.Mode,
+		StreamFirstTokenTimeout:  time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
+		StreamMaxAggregateBytes:  cfg.StreamRecovery.MaxAggregateBytes,
+		ForceTransport:           cfg.ForceTransport,
+		T2FallbackEnabled:        t2FallbackEnabled,
+		T2FallbackModels:         cfg.T2FallbackModels,
+		TransportPriority:        cfg.TransportPriority,
+		T2Models:                 cfg.T2Models,
+		T2ExcludeModels:          cfg.T2ExcludeModels,
+		T2NormalizeDeviceHeaders: cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders,
+		QuotaTotal:               cfg.KeyQuotaTotalDaily,
 	})
 	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
 	// 缺省（enabled=false / edges 为空）完全关闭，行为与旧版逐位一致。
@@ -441,14 +449,18 @@ func main() {
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
-				DefaultModel:      next.DefaultModel,
-				PromptMode:        next.Prompt.Mode,
-				PromptText:        next.PromptText,
-				MaxFunction:       next.Upstream.MaxFunction,
-				APIKey:            next.APIKey,
-				ForceTransport:    next.ForceTransport,
-				T2FallbackEnabled: next.T2FallbackEnabled == nil || *next.T2FallbackEnabled,
-				T2FallbackModels:  next.T2FallbackModels,
+				DefaultModel:             next.DefaultModel,
+				PromptMode:               next.Prompt.Mode,
+				PromptText:               next.PromptText,
+				MaxFunction:              next.Upstream.MaxFunction,
+				APIKey:                   next.APIKey,
+				ForceTransport:           next.ForceTransport,
+				T2FallbackEnabled:        next.T2FallbackEnabled == nil || *next.T2FallbackEnabled,
+				T2FallbackModels:         next.T2FallbackModels,
+				TransportPriority:        next.TransportPriority,
+				T2Models:                 next.T2Models,
+				T2ExcludeModels:          next.T2ExcludeModels,
+				T2NormalizeDeviceHeaders: next.T2NormalizeDeviceHeaders != nil && *next.T2NormalizeDeviceHeaders,
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)

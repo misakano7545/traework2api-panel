@@ -91,6 +91,18 @@ type Config struct {
 	// 也接受带 cn:/intl: 前缀的写法）。空 = 用缺省名单 DefaultT2FallbackModels。
 	// 只放真在 agent-v3 通道可用的模型：名单外的模型保持旧行为（T1 熔断就 503）。
 	T2FallbackModels []string `json:"t2_fallback_models,omitempty"`
+	// ── M4 T2 主力化（2026-12-22）──────────────────────────────
+	// TransportPriority 传输优先级枚举（M4）："t2_first"（缺省）= T2 主、T1 兜底；
+	// "t1_first" = M2 旧行为（T1 主、T2 兜底）；"t1_only" = 硬禁 T2；"t2_only" = 仅调试不兜底。
+	// 空 = 未显式配置：缺省 t2_first（旧键 t2_fallback_enabled=false → t1_only 兼容别名）。热生效。
+	TransportPriority string `json:"transport_priority,omitempty"`
+	// T2Models T2 允许模型名单（M4）：支持 "*" 通配；空 = 回退旧键 t2_fallback_models；仍空 = ["*"]。
+	T2Models []string `json:"t2_models,omitempty"`
+	// T2ExcludeModels T2 手动黑名单（M4），优先级高于 t2_models（含 "*" 时也除外）。
+	T2ExcludeModels []string `json:"t2_exclude_models,omitempty"`
+	// T2NormalizeDeviceHeaders T2 设备头归一化（M4）：X-Device-Id→15 位数字、X-Machine-Id→64 位 hex。
+	// 缺省 true，显式 false 才关；热生效。
+	T2NormalizeDeviceHeaders *bool `json:"t2_normalize_device_headers,omitempty"`
 
 	Cooldown struct {
 		// PlanCredit trae 扩展：1005 权益不足的硬冷却时长（wb 固定成"到次日 04:00"，没有键）。
@@ -475,8 +487,27 @@ func Default() *Config {
 	// 与 pool_circuit_enabled 同一套「键缺席=开」写法：Default() 先赋 true，JSON 显式 false 才关。
 	enabled := true
 	c.T2FallbackEnabled = &enabled
-	c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+	// M4：T2 主力化缺省由 normalize() 落定——transport_priority 缺省 t2_first、
+	// t2_models 缺省 ["*"]、t2_normalize_device_headers 缺省 true。
 	return c
+}
+
+// normalizeT2ModelList 把模型名单规范成小写去重形态（M4）。保留 "*" 通配。
+func normalizeT2ModelList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, m := range in {
+		m = strings.ToLower(strings.TrimSpace(m))
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
 }
 
 // DefaultT2FallbackModels 内置 agent-v3 自动兜底的缺省模型名单。
@@ -790,26 +821,36 @@ func (c *Config) normalize() error {
 		v := true
 		c.T2FallbackEnabled = &v
 	}
-	// T2 兜底名单（M2）：去空白、转小写、去重；清空 = 用缺省名单（不是「一个都不许」）。
-	// 「一个都不许」用 t2_fallback_enabled=false 表达，两个开关的语义不混。
-	if len(c.T2FallbackModels) > 0 {
-		seen := make(map[string]bool, len(c.T2FallbackModels))
-		clean := make([]string, 0, len(c.T2FallbackModels))
-		for _, m := range c.T2FallbackModels {
-			m = strings.ToLower(strings.TrimSpace(m))
-			if m == "" || seen[m] {
-				continue
-			}
-			seen[m] = true
-			clean = append(clean, m)
-		}
-		if len(clean) == 0 {
-			c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+	// 旧键 t2_fallback_models（M2，弃用保留）：规范化；M4 起不再回填缺省名单
+	//（缺省由 t2_models=["*"] 表达，旧键只在 t2_models 为空时作兼容别名）。
+	c.T2FallbackModels = normalizeT2ModelList(c.T2FallbackModels)
+	// ── M4 传输优先级枚举（transport_priority）与 T2 白名单 ──
+	switch strings.ToLower(strings.TrimSpace(c.TransportPriority)) {
+	case "":
+		// 未显式配置：旧键 t2_fallback_enabled=false → t1_only（兼容别名）；否则缺省 t2_first。
+		if c.T2FallbackEnabled != nil && !*c.T2FallbackEnabled {
+			c.TransportPriority = "t1_only"
 		} else {
-			c.T2FallbackModels = clean
+			c.TransportPriority = "t2_first"
 		}
-	} else {
-		c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+	case "t2_first", "t1_first", "t1_only", "t2_only":
+		c.TransportPriority = strings.ToLower(strings.TrimSpace(c.TransportPriority))
+	default:
+		return fmt.Errorf("transport_priority: 未知取值 %q（只认 t2_first/t1_first/t1_only/t2_only）", c.TransportPriority)
+	}
+	// t2_models：空 → 回退旧键 t2_fallback_models；仍空 → ["*"]（全模型）。
+	if len(c.T2Models) == 0 && len(c.T2FallbackModels) > 0 {
+		c.T2Models = append([]string(nil), c.T2FallbackModels...)
+	}
+	c.T2Models = normalizeT2ModelList(c.T2Models)
+	if len(c.T2Models) == 0 {
+		c.T2Models = []string{"*"}
+	}
+	c.T2ExcludeModels = normalizeT2ModelList(c.T2ExcludeModels)
+	// 设备头归一化缺省 true（显式 false 才关）。
+	if c.T2NormalizeDeviceHeaders == nil {
+		v := true
+		c.T2NormalizeDeviceHeaders = &v
 	}
 	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
 	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成
@@ -1058,6 +1099,12 @@ func (c *Config) Clone() *Config {
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
 	cp.Egress.Proxies = append([]string(nil), c.Egress.Proxies...)
 	cp.T2FallbackModels = append([]string(nil), c.T2FallbackModels...)
+	cp.T2Models = append([]string(nil), c.T2Models...)
+	cp.T2ExcludeModels = append([]string(nil), c.T2ExcludeModels...)
+	if c.T2NormalizeDeviceHeaders != nil {
+		v := *c.T2NormalizeDeviceHeaders
+		cp.T2NormalizeDeviceHeaders = &v
+	}
 	// *bool 必须深拷贝：ParseBody 的 json.Unmarshal 对非 nil 指针是原地覆盖，
 	// 共享底层 bool 会把旧配置一起改掉（复审 P1）。
 	if c.T2FallbackEnabled != nil {

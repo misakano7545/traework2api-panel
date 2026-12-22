@@ -48,6 +48,10 @@ type reqTrace struct {
 	// 声明了工具而一次都没调用的「正常收尾」在客户端看来就是工具停摆，两个数一起才判得出。
 	ToolsDeclared int
 	ToolCalls     int
+
+	// saltEpoch 本请求最近一次 T2 attempt 所用的会话盐 epoch（M4 缺口①）：
+	// 4011 回调用它做 CAS 轮换，避免「读后写」把并发请求刚恢复的盐踩废（复审 P0）。
+	SaltEpoch uint32
 }
 
 // addUsage 把一次出站尝试的用量吸收进本请求的追踪游标。

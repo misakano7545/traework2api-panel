@@ -268,6 +268,10 @@ type Client struct {
 	// ponytail: 写锁要等一个在途 Do 落地；保存配置是人工低频动作，够用。
 	timeoutMu sync.RWMutex
 
+	// t2NormalizeDeviceHeaders 控制 T2 请求是否把设备头归一化为 15 位 device / 64 hex machine。
+	// 只在 T2 请求生效，T1 不受影响；热切换，缺省 false（灰度高开）。
+	t2NormalizeDeviceHeaders atomic.Bool
+
 	AgentHost string // https://trae-api-cn.mchost.guru
 	// AgentHostIntl 国际版（realm=intl）的 agent host；空则用内置默认。
 	AgentHostIntl string // https://a0ai-api-sg.byteintlapi.com
@@ -2120,6 +2124,13 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 // SetTimeouts 更新超时三元组：短 RPC 总时长 / 聊天首字节 / 聊天流内空闲。
 // 流式整流仍不设总超时（长推理不该被截断），"上游既不吐数据也不断连"交给空闲看门狗。
 // 持写锁：请求路径持读锁跨过 Do，两边互斥后才不会改到正在用的 http.Client。
+// SetT2NormalizeDeviceHeaders 热切换 T2 设备头归一化（缺口②灰度开关）。
+func (c *Client) SetT2NormalizeDeviceHeaders(on bool) {
+	if c != nil {
+		c.t2NormalizeDeviceHeaders.Store(on)
+	}
+}
+
 func (c *Client) SetTimeouts(short, header, idle time.Duration) {
 	if c == nil || c.HTTP == nil {
 		return

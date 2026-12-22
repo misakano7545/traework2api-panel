@@ -46,6 +46,7 @@ type AgentV3Decoder struct {
 	toolSlots         map[string]*av3ToolSlot
 	usage             map[string]any
 	usageTotalGiven   bool
+	hasExplicitCredit bool // 上游帧本身给过 "credit" 键：后续帧不再用别名覆盖（复审 P1：多帧锁死 0）
 	finishReason      string
 	sawTurnCompletion bool
 	taskCompletion    *bool
@@ -415,13 +416,10 @@ func (d *AgentV3Decoder) handleTokenUsage(m map[string]any) {
 		return
 	}
 	// credits / details 即使单独成帧（无 token 数字）也要保留：先于空判定提取。
-	for _, key := range []string{"credits", "credit", "original_credits"} {
+	for _, key := range []string{"credits", "credit", "original_credits", "credit_cost", "consumed_credits"} {
 		if v, ok := src[key]; ok && v != nil {
-			if n, ok := av3NonNegInt(v); ok {
-				incoming[key] = float64(n)
-			} else {
-				incoming[key] = v
-			}
+			// M4 缺口③：credit 是浮点（如 1.75），不能用 av3NonNegInt 截断成整数；原样保留。
+			incoming[key] = v
 		}
 	}
 	if v, ok := src["billable"]; ok && v != nil {
@@ -467,6 +465,23 @@ func (d *AgentV3Decoder) handleTokenUsage(m map[string]any) {
 		pt, _ := av3NonNegInt(d.usage["prompt_tokens"])
 		ct, _ := av3NonNegInt(d.usage["completion_tokens"])
 		d.usage["total_tokens"] = float64(pt + ct)
+	}
+	// M4 缺口③：T2 credit 回传 usage.credit。上游字段名五花八门（credits/credit/
+	// original_credits/credit_cost/consumed_credits），统一镜像出单数 credit
+	// （magpie 账本按单数读）。上游帧自身给过 "credit" 才锁定；否则每帧按最新值
+	// 刷新（复审 P1：首帧 credits:0 不能把后续帧的 1.75 锁死）。
+	if _, ok := src["credit"]; ok && src["credit"] != nil {
+		d.hasExplicitCredit = true
+	}
+	if !d.hasExplicitCredit {
+		// 复审 P1：优先看**本帧** incoming 的别名，避免前帧 credits:0 把后帧
+		// credit_cost:1.75 永久压住（跨帧换键名的上游也能收敛到最新值）。
+		for _, k := range []string{"credits", "original_credits", "credit_cost", "consumed_credits"} {
+			if v, ok := incoming[k]; ok && v != nil {
+				d.usage["credit"] = v
+				break
+			}
+		}
 	}
 	mirrorOpenAIUsage(d.usage)
 	d.pending = append(d.pending, &SOLOEvent{Event: "token_usage", Usage: av3CloneUsage(d.usage)})

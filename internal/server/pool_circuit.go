@@ -48,6 +48,76 @@ const (
 	TransportT2 = "t2"
 )
 
+// M4 传输优先级枚举（transport_priority 配置键的取值）。
+const (
+	TransportPriorityT2First = "t2_first"
+	TransportPriorityT1First = "t1_first"
+	TransportPriorityT1Only  = "t1_only"
+	TransportPriorityT2Only  = "t2_only"
+)
+
+// effectiveTransportPriority M4：把 transport_priority 归一成枚举。
+// 空串 = 未显式配置 → 按旧 M2 字段推断：T2FallbackEnabled=true → t1_first（M2 旧行为），
+// 否则 t1_only（旧行为 T1-only）。未知取值按 t1_first 兜底（配置层已校验，不会到这）。
+func effectiveTransportPriority(priority string, t2FallbackEnabled bool) string {
+	switch strings.ToLower(strings.TrimSpace(priority)) {
+	case TransportPriorityT2First:
+		return TransportPriorityT2First
+	case TransportPriorityT1First:
+		return TransportPriorityT1First
+	case TransportPriorityT1Only:
+		return TransportPriorityT1Only
+	case TransportPriorityT2Only:
+		return TransportPriorityT2Only
+	}
+	if t2FallbackEnabled {
+		return TransportPriorityT1First
+	}
+	return TransportPriorityT1Only
+}
+
+// t2AllowedFor M4：判断该请求（模型 + 是否含图）是否允许走 T2。
+// 优先级：含图 → 硬禁止（含图请求必须走 T1，绝不静默丢图）；t2_exclude_models 最高优先；
+// t2_models 含 "*" 或命中（忽略大小写、去 cn:/intl: 前缀）→ 允许。
+// canonicalT2Model 归一化模型名：小写 + 去 cn:/intl: 区域前缀（复审 P0：黑名单必须不可绕过）。
+func canonicalT2Model(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	for {
+		if t := strings.TrimPrefix(s, "cn:"); t != s {
+			s = t
+			continue
+		}
+		if t := strings.TrimPrefix(s, "intl:"); t != s {
+			s = t
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(s)
+}
+
+func t2AllowedFor(model string, hasImages bool, models, exclude []string) bool {
+	if hasImages {
+		return false
+	}
+	m := canonicalT2Model(model)
+	if m == "" {
+		return false
+	}
+	for _, x := range exclude {
+		if canonicalT2Model(x) == m {
+			return false
+		}
+	}
+	for _, x := range models {
+		x = strings.ToLower(strings.TrimSpace(x))
+		if x == "*" || canonicalT2Model(x) == m {
+			return true
+		}
+	}
+	return false
+}
+
 // circuitBucketKey (transport, model) → 熔断桶键。T1 沿用裸模型键（兼容 M2 前状态与测试），
 // T2 用 "t2|model" 独立桶。
 func circuitBucketKey(transport, model string) string {
@@ -256,60 +326,95 @@ func transportOf(t string) string {
 //
 // 探针准入：canProbe=false（超长请求、带图等）不占 T1 探测位，直接按 T1 不可用处理。
 func (b *PoolCircuitBreaker) Route(model string, t2Capable, canProbe bool) CircuitDecision {
-	if b == nil {
-		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: TransportT1}
-	}
-	now := b.cfg.Now()
-	// 探针准入（复审 P1）：只有「有 T2 兜底」时才可以按 canProbe 跳过 T1 探针。
-	// t2Capable=false（t2_fallback 热关 / 白名单外 / 含图）时，若也跳过探针，
-	// T1 到期后将永远无法恢复（长请求/含图请求只能走 T1，等同永久 503 活锁，
-	// 也回归了 M1 的「到期首个请求探测恢复」语义）。
-	allowProbe := canProbe || !t2Capable
-	t1 := b.bucket(circuitBucketKey(TransportT1, model))
-	t1.mu.Lock()
-	switch t1.state {
-	case circuitOpen:
-		if now.Before(t1.openUntil) {
-			sec := circuitRetrySec(t1.openUntil, now)
-			t1.mu.Unlock()
-			return b.routeT2OrReject(model, t2Capable, sec, circuitOpen.String())
+	return b.routeSym(TransportT1, model, t2Capable, canProbe)
+}
+
+// RoutePriority 入口路由（M4）：按 transport_priority 枚举决定主/备传输。
+// 语义（对称双桶）：
+//   - t2_first（缺省）：T2 主、T1 兜底。t2Capable=false（含图/黑名单/名单外）走 T1-only。
+//     双 OPEN → Allow=false（503 pool_circuit_open）；T2 HALF_OPEN 单飞探测失败→同请求切 T1。
+//   - t1_first：M2 旧行为（T1 主、T2 兜底，= Route）。
+//   - t1_only：只走 T1（硬禁 T2，旧 t2_fallback_enabled=false 等价物）。
+//   - t2_only：只走 T2 不兜底（仅调试）；t2Capable=false 时退回 T1-only（含图硬规则）。
+func (b *PoolCircuitBreaker) RoutePriority(priority, model string, t2Capable, canProbe bool) CircuitDecision {
+	switch priority {
+	case TransportPriorityT2First:
+		if t2Capable {
+			return b.routeSym(TransportT2, model, true, canProbe)
 		}
-		if allowProbe {
-			t1.state = circuitHalfOpen
-			t1.probeInFlight = true
-			t1.mu.Unlock()
-			log.Printf("[pool-circuit] %s OPEN 到期 → HALF_OPEN，放行单飞探测", circuitBucketKey(TransportT1, model))
-			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: TransportT1}
+		return b.routeSym(TransportT1, model, false, canProbe)
+	case TransportPriorityT2Only:
+		if t2Capable {
+			return b.routeSym(TransportT2, model, false, canProbe)
 		}
-		// 不合格探针（超长/带图）且有 T2 兜底：保持 OPEN 不占位，改走 T2。
-		t1.mu.Unlock()
-		return b.routeT2OrReject(model, t2Capable, b.cfg.HalfOpenRetryAfter, circuitOpen.String())
-	case circuitHalfOpen:
-		if allowProbe && !t1.probeInFlight {
-			t1.probeInFlight = true
-			t1.mu.Unlock()
-			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: TransportT1}
-		}
-		t1.mu.Unlock()
-		return b.routeT2OrReject(model, t2Capable, b.cfg.HalfOpenRetryAfter, circuitHalfOpen.String())
-	default:
-		t1.mu.Unlock()
-		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: TransportT1}
+		return b.routeSym(TransportT1, model, false, canProbe)
+	case TransportPriorityT1Only:
+		return b.routeSym(TransportT1, model, false, canProbe)
+	default: // t1_first（及未知值兜底）
+		return b.routeSym(TransportT1, model, t2Capable, canProbe)
 	}
 }
 
-// routeT2OrReject T1 不可用时的落点：t2Capable 且 T2 桶放行 → 走 T2（可能带 T2 自己的
-// HALF_OPEN 探测位）；否则 Allow=false（双 OPEN 才 503；RetryAfter 取两者较小值）。
-func (b *PoolCircuitBreaker) routeT2OrReject(model string, t2Capable bool, t1RetryAfter int, t1State string) CircuitDecision {
-	if !t2Capable {
-		return CircuitDecision{Allow: false, RetryAfter: t1RetryAfter, State: t1State, Transport: TransportT1}
+// routeSym 对称双桶入口路由（M4）：以 primary 为主、另一桶为兜底（fallbackCapable）。
+// 与旧 Route 的 T1-first 语义逐条等价（T1 ↔ primary 时）。
+func (b *PoolCircuitBreaker) routeSym(primary, model string, fallbackCapable, canProbe bool) CircuitDecision {
+	if b == nil {
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: primary}
 	}
-	d := b.BeginT(TransportT2, model)
-	if !d.Allow {
-		if t1RetryAfter > 0 && (d.RetryAfter <= 0 || t1RetryAfter < d.RetryAfter) {
-			d.RetryAfter = t1RetryAfter
+	fallback := TransportT2
+	if primary == TransportT2 {
+		fallback = TransportT1
+	}
+	now := b.cfg.Now()
+	// 探针准入（复审 P1）：只有「有兜底」时才可以按 canProbe 跳过探针。
+	// fallbackCapable=false（无兜底）时，若也跳过探针，到期后将永远无法恢复
+	//（长请求/含图请求只能走 primary，等同永久 503 活锁）。
+	allowProbe := canProbe || !fallbackCapable
+	mb := b.bucket(circuitBucketKey(primary, model))
+	mb.mu.Lock()
+	switch mb.state {
+	case circuitOpen:
+		if now.Before(mb.openUntil) {
+			sec := circuitRetrySec(mb.openUntil, now)
+			mb.mu.Unlock()
+			return b.routeFallbackOrReject(primary, fallback, model, fallbackCapable, sec, circuitOpen.String())
 		}
-		return d
+		if allowProbe {
+			mb.state = circuitHalfOpen
+			mb.probeInFlight = true
+			mb.mu.Unlock()
+			log.Printf("[pool-circuit] %s OPEN 到期 → HALF_OPEN，放行单飞探测", circuitBucketKey(primary, model))
+			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: primary}
+		}
+		// 不合格探针（超长/带图）且有兜底：保持 OPEN 不占位，改走兜底。
+		mb.mu.Unlock()
+		return b.routeFallbackOrReject(primary, fallback, model, fallbackCapable, b.cfg.HalfOpenRetryAfter, circuitOpen.String())
+	case circuitHalfOpen:
+		if allowProbe && !mb.probeInFlight {
+			mb.probeInFlight = true
+			mb.mu.Unlock()
+			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: primary}
+		}
+		mb.mu.Unlock()
+		return b.routeFallbackOrReject(primary, fallback, model, fallbackCapable, b.cfg.HalfOpenRetryAfter, circuitHalfOpen.String())
+	default:
+		mb.mu.Unlock()
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: primary}
+	}
+}
+
+// routeFallbackOrReject primary 不可用时的落点：fallbackCapable 且兜底桶放行 →
+// 走兜底（可能带兜底桶自己的 HALF_OPEN 探测位）；否则 Allow=false（双 OPEN 才 503；
+// RetryAfter 取两者较小值）。M4 把 M2 的 routeT2OrReject 泛化为任意 primary。
+func (b *PoolCircuitBreaker) routeFallbackOrReject(primary, fallback, model string, fallbackCapable bool, primaryRetryAfter int, primaryState string) CircuitDecision {
+	if !fallbackCapable {
+		return CircuitDecision{Allow: false, RetryAfter: primaryRetryAfter, State: primaryState, Transport: primary}
+	}
+	d := b.BeginT(fallback, model)
+	if !d.Allow {
+		if primaryRetryAfter > 0 && (d.RetryAfter <= 0 || primaryRetryAfter < d.RetryAfter) {
+			d.RetryAfter = primaryRetryAfter
+		}
 	}
 	return d
 }
