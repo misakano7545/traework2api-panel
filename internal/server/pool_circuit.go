@@ -41,6 +41,34 @@ func circuitErrIs4011(err error) bool {
 // 与 pool 包的账号级软冷却有意隔离：这里是「端点/通道级」止血，不落盘、
 // 不罚单个账号；状态只在进程内存活，重启回到 CLOSED（fail-open 到旧行为）。
 
+// 传输标识（M2）：T1 = llm_utils_chat（旧主通道），T2 = 内置 agent-v3（create_agent_task）。
+// 熔断桶与模型软冷却都按 (Transport, Model) 隔离：T1 上撞 4011 不应把 T2 也判死。
+const (
+	TransportT1 = "t1"
+	TransportT2 = "t2"
+)
+
+// circuitBucketKey (transport, model) → 熔断桶键。T1 沿用裸模型键（兼容 M2 前状态与测试），
+// T2 用 "t2|model" 独立桶。
+func circuitBucketKey(transport, model string) string {
+	if transport == "" || transport == TransportT1 {
+		return model
+	}
+	return transport + "|" + model
+}
+
+// circuitRetrySec 把「距 openUntil 的剩余时长」转成 503 的 Retry-After 秒（1..60）。
+func circuitRetrySec(openUntil, now time.Time) int {
+	sec := int(openUntil.Sub(now).Seconds()) + 1
+	if sec < 1 {
+		sec = 1
+	}
+	if sec > 60 {
+		sec = 60
+	}
+	return sec
+}
+
 // CircuitConfig 熔断参数。零值由缺省补全。
 type CircuitConfig struct {
 	Enabled            bool
@@ -49,6 +77,12 @@ type CircuitConfig struct {
 	OpenLevels         []time.Duration  // OPEN 阶梯时长（默认 10/20/40/60m）
 	HalfOpenRetryAfter int              // HALF_OPEN 探测在途时并发请求的 Retry-After 秒（默认 15）
 	Now                func() time.Time // 测试时钟（nil = time.Now）
+	// ProbeHeaderTimeout HALF_OPEN 探测的首包（响应头）超时上限（M2，默认 10s）：
+	// 探测请求要尽快知道 T1 是否恢复，不能被 T1 假死卡住并锁死单飞槽。
+	ProbeHeaderTimeout time.Duration
+	// ProbeMaxBytes 可作 T1 探针的请求体上限（M2，默认 256 KiB）：T2 支持 1M 上下文而
+	// T1 上限更小，超长请求不作探针（避免 T1 因上下文超限拒收被误判为仍故障）。
+	ProbeMaxBytes int
 }
 
 // DefaultCircuitConfig 返回生产缺省：启用、4 个不同账号、60s 窗、10/20/40/60m。
@@ -59,6 +93,8 @@ func DefaultCircuitConfig() CircuitConfig {
 		Window:             60 * time.Second,
 		OpenLevels:         []time.Duration{10 * time.Minute, 20 * time.Minute, 40 * time.Minute, 60 * time.Minute},
 		HalfOpenRetryAfter: 15,
+		ProbeHeaderTimeout: 10 * time.Second,
+		ProbeMaxBytes:      256 << 10,
 	}
 }
 
@@ -125,6 +161,12 @@ func NewPoolCircuitBreaker(cfg *CircuitConfig) *PoolCircuitBreaker {
 		if c.HalfOpenRetryAfter <= 0 {
 			c.HalfOpenRetryAfter = 15
 		}
+		if c.ProbeHeaderTimeout <= 0 {
+			c.ProbeHeaderTimeout = 10 * time.Second
+		}
+		if c.ProbeMaxBytes <= 0 {
+			c.ProbeMaxBytes = 256 << 10
+		}
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -138,6 +180,7 @@ type CircuitDecision struct {
 	Probe      bool // 本次请求是 HALF_OPEN 唯一探测，调用方应把 MaxRotate 压到 1
 	RetryAfter int  // 拒绝时建议的 Retry-After 秒数
 	State      string
+	Transport  string // M2：本次路由到的传输（TransportT1 / TransportT2）
 }
 
 func (b *PoolCircuitBreaker) bucket(model string) *modelBreaker {
@@ -157,54 +200,173 @@ func (b *PoolCircuitBreaker) bucket(model string) *modelBreaker {
 //   - OPEN 到期：转 HALF_OPEN，第一个调用成为单飞探测；
 //   - HALF_OPEN 已有探测在途：其余并发拒绝（Retry-After=HalfOpenRetryAfter）。
 func (b *PoolCircuitBreaker) Begin(model string) CircuitDecision {
+	return b.BeginT(TransportT1, model)
+}
+
+// BeginT 同 Begin，但按 (transport, model) 桶判定（M2）。
+func (b *PoolCircuitBreaker) BeginT(transport, model string) CircuitDecision {
 	if b == nil {
-		return CircuitDecision{Allow: true, State: circuitClosed.String()}
+		tr := transport
+		if tr == "" {
+			tr = TransportT1
+		}
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: tr}
 	}
 	now := b.cfg.Now()
-	mb := b.bucket(model)
+	key := circuitBucketKey(transport, model)
+	mb := b.bucket(key)
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 
 	switch mb.state {
 	case circuitOpen:
 		if now.Before(mb.openUntil) {
-			sec := int(mb.openUntil.Sub(now).Seconds()) + 1
-			if sec < 1 {
-				sec = 1
-			}
-			if sec > 60 {
-				sec = 60
-			}
-			return CircuitDecision{Allow: false, RetryAfter: sec, State: circuitOpen.String()}
+			return CircuitDecision{Allow: false, RetryAfter: circuitRetrySec(mb.openUntil, now),
+				State: circuitOpen.String(), Transport: transportOf(transport)}
 		}
 		// 到期 → 被动半开：不主动探测，等下一个真实请求。
 		mb.state = circuitHalfOpen
 		mb.probeInFlight = true
-		log.Printf("[pool-circuit] model=%s OPEN 到期 → HALF_OPEN，放行单飞探测", model)
-		return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String()}
+		log.Printf("[pool-circuit] %s OPEN 到期 → HALF_OPEN，放行单飞探测", key)
+		return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: transportOf(transport)}
 	case circuitHalfOpen:
 		if mb.probeInFlight {
-			return CircuitDecision{Allow: false, RetryAfter: b.cfg.HalfOpenRetryAfter, State: circuitHalfOpen.String()}
+			return CircuitDecision{Allow: false, RetryAfter: b.cfg.HalfOpenRetryAfter, State: circuitHalfOpen.String(), Transport: transportOf(transport)}
 		}
 		mb.probeInFlight = true
-		return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String()}
+		return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: transportOf(transport)}
 	default:
-		return CircuitDecision{Allow: true, State: circuitClosed.String()}
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: transportOf(transport)}
 	}
+}
+
+// transportOf 把空串归一为 T1（旧调用方等价 T1）。
+func transportOf(t string) string {
+	if t == "" {
+		return TransportT1
+	}
+	return t
+}
+
+// Route 入口路由（M2）：按 (Transport, Model) 双桶状态决定本次请求走 T1 还是 T2。
+//   - T1 CLOSED → 走 T1；
+//   - T1 OPEN 未到期 / HALF_OPEN 探测在途 / 本次请求不是合格探针 → 若 t2Capable 则改走 T2，
+//     T2 亦不可用（OPEN 或探测在途）才 Allow=false（调用方 503 pool_circuit_open）；
+//   - T1 OPEN 到期 / HALF_OPEN 空闲 且 canProbe → 占 T1 单飞探测位（Probe=true）。
+//
+// 探针准入：canProbe=false（超长请求、带图等）不占 T1 探测位，直接按 T1 不可用处理。
+func (b *PoolCircuitBreaker) Route(model string, t2Capable, canProbe bool) CircuitDecision {
+	if b == nil {
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: TransportT1}
+	}
+	now := b.cfg.Now()
+	// 探针准入（复审 P1）：只有「有 T2 兜底」时才可以按 canProbe 跳过 T1 探针。
+	// t2Capable=false（t2_fallback 热关 / 白名单外 / 含图）时，若也跳过探针，
+	// T1 到期后将永远无法恢复（长请求/含图请求只能走 T1，等同永久 503 活锁，
+	// 也回归了 M1 的「到期首个请求探测恢复」语义）。
+	allowProbe := canProbe || !t2Capable
+	t1 := b.bucket(circuitBucketKey(TransportT1, model))
+	t1.mu.Lock()
+	switch t1.state {
+	case circuitOpen:
+		if now.Before(t1.openUntil) {
+			sec := circuitRetrySec(t1.openUntil, now)
+			t1.mu.Unlock()
+			return b.routeT2OrReject(model, t2Capable, sec, circuitOpen.String())
+		}
+		if allowProbe {
+			t1.state = circuitHalfOpen
+			t1.probeInFlight = true
+			t1.mu.Unlock()
+			log.Printf("[pool-circuit] %s OPEN 到期 → HALF_OPEN，放行单飞探测", circuitBucketKey(TransportT1, model))
+			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: TransportT1}
+		}
+		// 不合格探针（超长/带图）且有 T2 兜底：保持 OPEN 不占位，改走 T2。
+		t1.mu.Unlock()
+		return b.routeT2OrReject(model, t2Capable, b.cfg.HalfOpenRetryAfter, circuitOpen.String())
+	case circuitHalfOpen:
+		if allowProbe && !t1.probeInFlight {
+			t1.probeInFlight = true
+			t1.mu.Unlock()
+			return CircuitDecision{Allow: true, Probe: true, State: circuitHalfOpen.String(), Transport: TransportT1}
+		}
+		t1.mu.Unlock()
+		return b.routeT2OrReject(model, t2Capable, b.cfg.HalfOpenRetryAfter, circuitHalfOpen.String())
+	default:
+		t1.mu.Unlock()
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: TransportT1}
+	}
+}
+
+// routeT2OrReject T1 不可用时的落点：t2Capable 且 T2 桶放行 → 走 T2（可能带 T2 自己的
+// HALF_OPEN 探测位）；否则 Allow=false（双 OPEN 才 503；RetryAfter 取两者较小值）。
+func (b *PoolCircuitBreaker) routeT2OrReject(model string, t2Capable bool, t1RetryAfter int, t1State string) CircuitDecision {
+	if !t2Capable {
+		return CircuitDecision{Allow: false, RetryAfter: t1RetryAfter, State: t1State, Transport: TransportT1}
+	}
+	d := b.BeginT(TransportT2, model)
+	if !d.Allow {
+		if t1RetryAfter > 0 && (d.RetryAfter <= 0 || t1RetryAfter < d.RetryAfter) {
+			d.RetryAfter = t1RetryAfter
+		}
+		return d
+	}
+	return d
+}
+
+// Usable 该 (transport, model) 桶当前是否可以直接派发（CLOSED），不占探测位。
+// 跨区回退时用它决定目标模型这一跳该走哪个传输（复审 P1：不能盲走 T1）。
+func (b *PoolCircuitBreaker) Usable(transport, model string) bool {
+	if b == nil {
+		return true
+	}
+	mb := b.bucket(circuitBucketKey(transport, model))
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	return mb.state == circuitClosed
+}
+
+// ProbeHeaderTimeoutDur HALF_OPEN 探测的首包超时上限（M2）。
+func (b *PoolCircuitBreaker) ProbeHeaderTimeoutDur() time.Duration {
+	if b == nil || b.cfg.ProbeHeaderTimeout <= 0 {
+		return 0
+	}
+	return b.cfg.ProbeHeaderTimeout
+}
+
+// ProbeMaxBodyBytes 可作 T1 探针的请求体上限（M2）。
+func (b *PoolCircuitBreaker) ProbeMaxBodyBytes() int {
+	if b == nil || b.cfg.ProbeMaxBytes <= 0 {
+		return 256 << 10
+	}
+	return b.cfg.ProbeMaxBytes
 }
 
 // Record4011 在一次上游尝试收到 code=4011 时调用（HTTP 级与 SSE 流内都走这里）。
 // CLOSED 累计窗口内不同账号数，达标即 OPEN；HALF_OPEN 探测再撞 4011 则升档重开。
 func (b *PoolCircuitBreaker) Record4011(model, uid string) {
+	b.Record4011T(TransportT1, model, uid)
+}
+
+// Record4011T 同 Record4011，按 (transport, model) 桶计数（M2）。
+// T1 与 T2 各自独立累计：T1 的风暴不会把 T2 桶也打 OPEN（T1 OPEN 时请求靠 T2 兜底）。
+func (b *PoolCircuitBreaker) Record4011T(transport, model, uid string) {
 	if b == nil {
 		return
 	}
 	now := b.cfg.Now()
-	mb := b.bucket(model)
+	key := circuitBucketKey(transport, model)
+	mb := b.bucket(key)
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 
 	if mb.state == circuitHalfOpen {
+		if !mb.probeInFlight {
+			// 没有在途探针（占位已由 ReleaseProbeT/FailProbeT 收口）：这是遗留慢请求
+			// 迟到的 4011，不能把桶误升档打回 OPEN（复审 P1，与 RecordSuccessT/
+			// FailProbeT 的守卫保持一致）。
+			return
+		}
 		mb.level++
 		if mb.level >= len(b.cfg.OpenLevels) {
 			mb.level = len(b.cfg.OpenLevels) - 1
@@ -212,7 +374,7 @@ func (b *PoolCircuitBreaker) Record4011(model, uid string) {
 		mb.state = circuitOpen
 		mb.openUntil = now.Add(b.cfg.OpenLevels[mb.level])
 		mb.probeInFlight = false
-		log.Printf("[pool-circuit] model=%s 探测再撞 4011 → OPEN level=%d 持续 %v", model, mb.level, b.cfg.OpenLevels[mb.level])
+		log.Printf("[pool-circuit] %s 探测再撞 4011 → OPEN level=%d 持续 %v", key, mb.level, b.cfg.OpenLevels[mb.level])
 		return
 	}
 	if mb.state == circuitOpen {
@@ -235,8 +397,8 @@ func (b *PoolCircuitBreaker) Record4011(model, uid string) {
 	if len(distinct) >= b.cfg.Threshold {
 		mb.state = circuitOpen
 		mb.openUntil = now.Add(b.cfg.OpenLevels[mb.level])
-		log.Printf("[pool-circuit] model=%s %v 内 %d 个不同账号撞 4011（阈值 %d）→ OPEN level=%d 持续 %v；入口将快速 503",
-			model, b.cfg.Window, len(distinct), b.cfg.Threshold, mb.level, b.cfg.OpenLevels[mb.level])
+		log.Printf("[pool-circuit] %s %v 内 %d 个不同账号撞 4011（阈值 %d）→ OPEN level=%d 持续 %v",
+			key, b.cfg.Window, len(distinct), b.cfg.Threshold, mb.level, b.cfg.OpenLevels[mb.level])
 	}
 }
 
@@ -244,29 +406,67 @@ func (b *PoolCircuitBreaker) Record4011(model, uid string) {
 // HALF_OPEN 探测成功 → CLOSED 并清空阶梯/事件。CLOSED 下是 no-op（不清窗口，
 // 让窗口自然滑出，避免零星成功掩盖持续 4011 风暴的统计）。
 func (b *PoolCircuitBreaker) RecordSuccess(model string) {
+	b.RecordSuccessT(TransportT1, model)
+}
+
+// RecordSuccessT 同 RecordSuccess，按 (transport, model) 桶（M2）：T1 探测成功只关 T1 桶，
+// T2 桶保持自己的状态。
+func (b *PoolCircuitBreaker) RecordSuccessT(transport, model string) {
 	if b == nil {
 		return
 	}
-	mb := b.bucket(model)
+	key := circuitBucketKey(transport, model)
+	mb := b.bucket(key)
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
-	if mb.state == circuitHalfOpen {
+	if mb.state == circuitHalfOpen && mb.probeInFlight {
 		mb.state = circuitClosed
 		mb.level = 0
 		mb.openUntil = time.Time{}
 		mb.probeInFlight = false
 		mb.events = nil
-		log.Printf("[pool-circuit] model=%s 探测成功 → CLOSED，恢复正常轮转", model)
+		log.Printf("[pool-circuit] %s 探测成功 → CLOSED，恢复正常轮转", key)
 	}
+}
+
+// FailProbeT HALF_OPEN 探测失败（首包超时等「端点仍不可用」类失败）→ 立即重开 OPEN
+// 并阶梯升级（同 Record4011T 的半开分支）。M2：探测超时也算 T1 仍故障，不能停留在 HALF_OPEN。
+func (b *PoolCircuitBreaker) FailProbeT(transport, model string) {
+	if b == nil {
+		return
+	}
+	now := b.cfg.Now()
+	key := circuitBucketKey(transport, model)
+	mb := b.bucket(key)
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if mb.state != circuitHalfOpen || !mb.probeInFlight {
+		// 没有在途探针（已由 ReleaseProbe/Record4011 收口）就不该再升档重开：
+		// 否则 OPEN 之前遗留的慢请求会把刚恢复的桶再次打回 OPEN（复审 P1）。
+		return
+	}
+	mb.level++
+	if mb.level >= len(b.cfg.OpenLevels) {
+		mb.level = len(b.cfg.OpenLevels) - 1
+	}
+	mb.state = circuitOpen
+	mb.openUntil = now.Add(b.cfg.OpenLevels[mb.level])
+	mb.probeInFlight = false
+	log.Printf("[pool-circuit] %s 探测失败（端点仍不可用）→ OPEN level=%d 持续 %v", key, mb.level, b.cfg.OpenLevels[mb.level])
 }
 
 // ReleaseProbe 在 HALF_OPEN 探测以「非 4011 失败」结束（传输错/取消/参数错）时调用：
 // 保持 HALF_OPEN 不升档，但释放单飞占位，让下一个真实请求可以再探。
 func (b *PoolCircuitBreaker) ReleaseProbe(model string) {
+	b.ReleaseProbeT(TransportT1, model)
+}
+
+// ReleaseProbeT 同 ReleaseProbe，按 (transport, model) 桶（M2）。
+func (b *PoolCircuitBreaker) ReleaseProbeT(transport, model string) {
 	if b == nil {
 		return
 	}
-	mb := b.bucket(model)
+	mb := b.bucket(circuitBucketKey(transport, model))
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	if mb.state == circuitHalfOpen {

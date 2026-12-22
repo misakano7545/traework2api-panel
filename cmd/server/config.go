@@ -83,6 +83,14 @@ type Config struct {
 	// （POST /api/agent/v3/create_agent_task）；""/"t1" = 默认 T1（llm_utils_chat）。
 	// M2 由 t2_fallback_enabled + 熔断自动路由取代。热生效。
 	ForceTransport string `json:"force_transport"`
+	// T2FallbackEnabled 内置 agent-v3（T2）兜底总开关（M2）。缺省 true（同 pool_circuit_enabled
+	// 的发布门槛：键缺席=开，升级即启用；显式 false 才关，热生效秒退旧行为——T1 熔断仍对外
+	// 503）。关闭后 handler 完全按旧路径走 T1，不读 T2 名单。
+	T2FallbackEnabled *bool `json:"t2_fallback_enabled,omitempty"`
+	// T2FallbackModels 允许自动切 T2 的模型名单（上游 config_name，忽略大小写；
+	// 也接受带 cn:/intl: 前缀的写法）。空 = 用缺省名单 DefaultT2FallbackModels。
+	// 只放真在 agent-v3 通道可用的模型：名单外的模型保持旧行为（T1 熔断就 503）。
+	T2FallbackModels []string `json:"t2_fallback_models,omitempty"`
 
 	Cooldown struct {
 		// PlanCredit trae 扩展：1005 权益不足的硬冷却时长（wb 固定成"到次日 04:00"，没有键）。
@@ -463,8 +471,20 @@ func Default() *Config {
 	// 记录调用来源（IP/UA）缺省开：与同族的 workbuddy2api-panel 一致（那边也是显式 true）。
 	// 「显式 false 才关闭」靠这里赋值实现——JSON 里键缺席时字段保留本值，写 false 则覆盖。
 	c.Logging.RequestClientInfo = true
+	// T2 兜底（M2）缺省开，名单缺省放 agent-v3 已验证可用的模型。
+	// 与 pool_circuit_enabled 同一套「键缺席=开」写法：Default() 先赋 true，JSON 显式 false 才关。
+	enabled := true
+	c.T2FallbackEnabled = &enabled
+	c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
 	return c
 }
+
+// DefaultT2FallbackModels 内置 agent-v3 自动兜底的缺省模型名单。
+//
+// 只列在 create_agent_task 通道实测可用、且底座模型一致的条目（M1 冒烟：非流式/流式/
+// tool_calls/-max 全 200）。名单外的模型不会自动切 T2——宁可 503 也不把请求发到上游
+// 可能不支持的通道上。
+var DefaultT2FallbackModels = []string{"deepseek-v4.1-flash-1214"}
 
 // Load 从 path 读配置，再用 TW2A_* env 覆盖。path 为空或不存在时用默认 + env。
 func Load(path string) (*Config, error) {
@@ -765,6 +785,32 @@ func (c *Config) normalize() error {
 		}
 		c.PoolCircuitWindowDur = d
 	}
+	// 显式 JSON null 会把非 nil 指针置回 nil：兜底回缺省 true，与「显式 false 才关」语义一致。
+	if c.T2FallbackEnabled == nil {
+		v := true
+		c.T2FallbackEnabled = &v
+	}
+	// T2 兜底名单（M2）：去空白、转小写、去重；清空 = 用缺省名单（不是「一个都不许」）。
+	// 「一个都不许」用 t2_fallback_enabled=false 表达，两个开关的语义不混。
+	if len(c.T2FallbackModels) > 0 {
+		seen := make(map[string]bool, len(c.T2FallbackModels))
+		clean := make([]string, 0, len(c.T2FallbackModels))
+		for _, m := range c.T2FallbackModels {
+			m = strings.ToLower(strings.TrimSpace(m))
+			if m == "" || seen[m] {
+				continue
+			}
+			seen[m] = true
+			clean = append(clean, m)
+		}
+		if len(clean) == 0 {
+			c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+		} else {
+			c.T2FallbackModels = clean
+		}
+	} else {
+		c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+	}
 	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
 	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成
 	// 永不重置或立即过期」，宁可回到旧行为也不能让签到卡死在 pending。
@@ -1011,6 +1057,13 @@ func (c *Config) Clone() *Config {
 	cp.Schedule.CheckinHours = append([]int(nil), c.Schedule.CheckinHours...)
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
 	cp.Egress.Proxies = append([]string(nil), c.Egress.Proxies...)
+	cp.T2FallbackModels = append([]string(nil), c.T2FallbackModels...)
+	// *bool 必须深拷贝：ParseBody 的 json.Unmarshal 对非 nil 指针是原地覆盖，
+	// 共享底层 bool 会把旧配置一起改掉（复审 P1）。
+	if c.T2FallbackEnabled != nil {
+		v := *c.T2FallbackEnabled
+		cp.T2FallbackEnabled = &v
+	}
 	return &cp
 }
 

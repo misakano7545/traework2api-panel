@@ -15,7 +15,7 @@ import (
 func pipelineCands(p *Pool, model string) []*entry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	cands, _ := p.pickCandidatesLocked(nil, "", model, p.now(), true)
+	cands, _ := p.pickCandidatesLocked(nil, "", model, "", p.now(), true)
 	return cands
 }
 
@@ -23,7 +23,7 @@ func pipelineCands(p *Pool, model string) []*entry {
 func selectOnce(p *Pool, model, sticky string, advance bool) (*entry, SelectionLayer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	cands, _ := p.pickCandidatesLocked(nil, "", model, p.now(), true)
+	cands, _ := p.pickCandidatesLocked(nil, "", model, "", p.now(), true)
 	return p.selectLocked(cands, p.now(), model, sticky, advance)
 }
 

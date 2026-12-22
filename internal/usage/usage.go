@@ -44,18 +44,21 @@ const (
 // bucket 一个 (时间片, 账号, 模型) 的累计量。
 // JSON 字段名刻意取短，因为桶数量会随时间增长。
 type bucket struct {
-	Scope string  `json:"s"` // "h:2006-01-02T15" 或 "d:2006-01-02"
-	UID   string  `json:"u"`
-	Model string  `json:"m"`
-	Req   int64   `json:"q"`  // 请求数（含失败）
-	Err   int64   `json:"e"`  // 失败数
-	PT    int64   `json:"p"`  // prompt tokens
-	CT    int64   `json:"c"`  // completion tokens
-	TT    int64   `json:"t"`  // total tokens（上游给什么用什么的合计）
-	LatMs int64   `json:"l"`  // 延迟累计（ms）
-	LatN  int64   `json:"ln"` // 延迟样本数
-	TPS   float64 `json:"v"`  // 吐字速率累计
-	TPSN  int64   `json:"vn"` // 速率样本数
+	Scope string `json:"s"` // "h:2006-01-02T15" 或 "d:2006-01-02"
+	UID   string `json:"u"`
+	Model string `json:"m"`
+	// Transport 传输标签（M2）："" 或 "t1" = T1（llm_utils_chat 旧主通道，旧台账无此键）；
+	// "t2" = 内置 agent-v3（create_agent_task）。T2 桶键带 "|t2" 后缀与 T1 隔开。
+	Transport string  `json:"tx,omitempty"`
+	Req       int64   `json:"q"`  // 请求数（含失败）
+	Err       int64   `json:"e"`  // 失败数
+	PT        int64   `json:"p"`  // prompt tokens
+	CT        int64   `json:"c"`  // completion tokens
+	TT        int64   `json:"t"`  // total tokens（上游给什么用什么的合计）
+	LatMs     int64   `json:"l"`  // 延迟累计（ms）
+	LatN      int64   `json:"ln"` // 延迟样本数
+	TPS       float64 `json:"v"`  // 吐字速率累计
+	TPSN      int64   `json:"vn"` // 速率样本数
 	// CH/CHN：缓存命中 token 与「报了缓存字段的样本数」。样本数是命中率能否算的依据——
 	// 上游没给 cache 字段时不能拿 0 当 0% 命中（见 Agg.CacheSamples）。
 	CH  int64 `json:"ch,omitempty"`
@@ -158,21 +161,38 @@ type Delta struct {
 // ok=false 表示该次尝试失败（传输错误 / 上游 >=400 / 流内业务错误）。失败尝试
 // 通常没有 usage，但**仍要计入请求数与失败数**——重试放大正是靠这一列才看得出来。
 func (r *Recorder) Add(now time.Time, uid, model string, d Delta, ok bool) {
+	r.AddT(now, uid, model, "", d, ok)
+}
+
+// bucketKey 用量桶键：scope|uid|model；T2 追加 "|t2" 后缀（T1/空串保持旧键格式，
+// 旧 usage.json 与旧测试逐字节兼容）。
+func bucketKey(scope, uid, model, transport string) string {
+	if transport == "" || transport == "t1" {
+		return scope + "|" + uid + "|" + model
+	}
+	return scope + "|" + uid + "|" + model + "|" + transport
+}
+
+// AddT 同 Add，多一个 transport 标签（M2）：t2 桶独立计数并写 bucket.Transport。
+func (r *Recorder) AddT(now time.Time, uid, model, transport string, d Delta, ok bool) {
 	if r == nil {
 		return
 	}
 	if model == "" {
 		model = "(unknown)"
 	}
+	if transport == "t1" {
+		transport = ""
+	}
 	scope := "h:" + now.Format(hourLayout)
-	key := scope + "|" + uid + "|" + model
+	key := bucketKey(scope, uid, model, transport)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	b := r.buckets[key]
 	if b == nil {
-		b = &bucket{Scope: scope, UID: uid, Model: model}
+		b = &bucket{Scope: scope, UID: uid, Model: model, Transport: transport}
 		r.buckets[key] = b
 	}
 	b.Req++
@@ -230,7 +250,7 @@ func (r *Recorder) Rollup(now time.Time) {
 			continue
 		}
 		day := "d:" + ts.Format(dayLayout)
-		moves = append(moves, move{from: k, to: day + "|" + b.UID + "|" + b.Model})
+		moves = append(moves, move{from: k, to: bucketKey(day, b.UID, b.Model, b.Transport)})
 	}
 	for _, m := range moves {
 		src := r.buckets[m.from]
@@ -290,7 +310,11 @@ func (r *Recorder) load() error {
 	}
 	for i := range f.Buckets {
 		b := f.Buckets[i]
-		r.buckets[b.Scope+"|"+b.UID+"|"+b.Model] = &b
+		if b.Transport == "t1" {
+			// 与 AddT/AddCacheHitT 的归一化对齐：T1 的持久化形态是空串。
+			b.Transport = ""
+		}
+		r.buckets[bucketKey(b.Scope, b.UID, b.Model, b.Transport)] = &b
 	}
 	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
 	return nil
@@ -458,13 +482,21 @@ type Snapshot struct {
 // scopeKey 由调用方给出（发起请求那一刻的小时桶），避免回查延迟跨整点
 // 把命中算到下一个小时。
 func (r *Recorder) AddCacheHit(scopeKey, uid, model string, hitTokens int64) {
+	r.AddCacheHitT(scopeKey, uid, model, "", hitTokens)
+}
+
+// AddCacheHitT 同 AddCacheHit，带 transport（T2 桶带 "|t2" 后缀，必须同键回填）。
+func (r *Recorder) AddCacheHitT(scopeKey, uid, model, transport string, hitTokens int64) {
 	if r == nil || hitTokens <= 0 || scopeKey == "" {
 		return
 	}
 	if model == "" {
 		model = "(unknown)"
 	}
-	key := scopeKey + "|" + uid + "|" + model
+	if transport == "t1" {
+		transport = ""
+	}
+	key := bucketKey(scopeKey, uid, model, transport)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()

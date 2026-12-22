@@ -680,6 +680,15 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	return c.chatStream(a, body, c.HeaderTimeoutFor(modelFromChatBody(body)))
 }
 
+// ChatStreamWithHeaderTimeout 同 ChatStream，但首字节（响应头）超时用调用方给定值：
+// HALF_OPEN 单飞探测收紧首包超时（8~10s）用；header<=0 退回按模型默认。
+func (c *Client) ChatStreamWithHeaderTimeout(a *auth.Auth, body []byte, header time.Duration) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if header <= 0 {
+		return c.ChatStream(a, body)
+	}
+	return c.chatStream(a, body, header)
+}
+
 // modelFromChatBody 从出站 OpenAI 方言 body 取 model，用于查按模型的首字节上限。
 // 解不出来就返回空串，HeaderTimeoutFor 会回落默认值——不能因为 body 形状异常
 // 把请求本身拒掉（真正的报文校验在上游）。

@@ -373,6 +373,18 @@ func (e *entry) healthy(now time.Time) bool {
 	return true
 }
 
+// ModelCoolKey 模型软冷却的存储键（M2 按 (AccountID, Transport, Model) 隔离）：
+// T1（transport 空 / "t1"）沿用裸 model（兼容旧状态与旧调用）；T2 用 "t2|"+model 独立键。
+func ModelCoolKey(transport, model string) string {
+	if model == "" {
+		return ""
+	}
+	if transport == "" || transport == "t1" {
+		return model
+	}
+	return transport + "|" + model
+}
+
 // coolForModel 该账号在**这个模型**上是否仍在软限流冷却中（2026-12-04）。
 //
 // 上游 429 只限一个模型，同一账号上的别的模型照常可用；把 429 记成账号级
@@ -1006,7 +1018,7 @@ func (p *Pool) Pick() *auth.Auth {
 func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.pickLocked(tried, "", "")
+	e := p.pickLocked(tried, "", "", "")
 	if e == nil {
 		return nil
 	}
@@ -1061,7 +1073,7 @@ func (p *Pool) PickRealmExcluding(realm string, tried map[string]bool) *auth.Aut
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.pickLocked(tried, realm, "")
+	e := p.pickLocked(tried, realm, "", "")
 	if e == nil {
 		return nil
 	}
@@ -1075,7 +1087,7 @@ func (p *Pool) PeekExcluding(tried map[string]bool) *auth.Auth {
 	// Peek 不占名额，因此不看全池闸：只读探询被「池满」挡住会让 /v1/models
 	// 在高峰期跟着 503，而它根本不需要占用任何在途名额。
 	now := p.now()
-	if cands, _ := p.pickCandidatesLocked(tried, "", "", now, false); len(cands) > 0 {
+	if cands, _ := p.pickCandidatesLocked(tried, "", "", "", now, false); len(cands) > 0 {
 		// advance=false：只算不推进——不写三张表的平滑权重，也不记份额窗，
 		// 否则每次取模型列表都会污染选号分布（与「Peek 不占名额」同一个原则）。
 		if e := p.chooseLayerLocked(cands, now, "", "", false); e != nil {
@@ -1092,7 +1104,7 @@ func (p *Pool) PeekExcluding(tried map[string]bool) *auth.Auth {
 func (p *Pool) PickModelExcluding(realm, model string, tried map[string]bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.pickLocked(tried, realm, model)
+	e := p.pickLocked(tried, realm, model, "")
 	if e == nil {
 		return nil
 	}
@@ -1137,9 +1149,9 @@ func (p *Pool) AcquireIfHealthyModel(uid, model string) (*auth.Auth, bool) {
 // pickCandidatesLocked 选号策略本体（调用方持锁）：healthy + 未达在途上限 → 快过期优先 → 权重加权随机。
 // pickLocked 选号。realm 非空时只在该地区的账号里挑：国际版模型国内号做不了、
 // 国内版模型国际号做不了，混着挑等于随机把请求打到一个必然 4001 的号上。
-func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
+func (p *Pool) pickLocked(tried map[string]bool, realm, model, transport string) *entry {
 	now := p.now()
-	cands, _ := p.pickCandidatesLocked(tried, realm, model, now, true)
+	cands, _ := p.pickCandidatesLocked(tried, realm, model, transport, now, true)
 	if len(cands) == 0 {
 		return nil
 	}
@@ -1153,8 +1165,9 @@ func (p *Pool) pickLocked(tried map[string]bool, realm, model string) *entry {
 // blocked 表示「**存在**健康候选，但被容量闸挡下」——调用方据此区分「没有号可用」
 // （503）与「号都在忙」（新闸开启时 429），不会把两种语义混成一个 503。
 // 旧行为（三档新闸全关）下 blocked 只可能来自单号在途上限，此时按旧语义返回 503。
-func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, now time.Time, gateGlobal bool) (cands []*entry, blocked bool) {
+func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model, transport string, now time.Time, gateGlobal bool) (cands []*entry, blocked bool) {
 	globalBlocked := gateGlobal && p.globalFullLocked()
+	coolKey := ModelCoolKey(transport, model)
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
@@ -1167,7 +1180,7 @@ func (p *Pool) pickCandidatesLocked(tried map[string]bool, realm, model string, 
 		}
 		// 模型维度软限流：该号在这个模型上刚吃过 429，就跳过它——
 		// 但同一个号在别的模型上仍是候选（上游只限一个模型）。
-		if e.coolForModel(model, now) {
+		if e.coolForModel(coolKey, now) {
 			continue
 		}
 		// 单号日上限：到顶的号当天不再参与选号，跨日自动恢复。
@@ -1286,6 +1299,9 @@ type AcquireRequest struct {
 	Realm  string          // 空 = 不限地区
 	Model  string          // 上游模型名（账号×模型闸；空 = 不按模型计）
 	Sticky string          // 会话粘住的 uid（空 = 有粘性就先用粘住的号）
+	// Transport 本次尝试的传输（"t1"/"t2"/空=t1）：只影响模型软冷却的隔离键（ModelCoolKey）；
+	// 并发闸/健康检查仍按账号（+裸模型）共享——同一账号两通道共享并发风控边界。
+	Transport string
 }
 
 // AcquireResult 取号结果。StickyDropped 为 true 表示粘住的号不可用（冷却/
@@ -1606,7 +1622,7 @@ func (p *Pool) stickyDroppedLocked(req AcquireRequest, now time.Time) bool {
 	if !ok {
 		return true
 	}
-	return !p.canTakeLocked(e, req.Realm, req.Model, now)
+	return !p.canTakeLocked(e, req.Realm, req.Model, req.Transport, now)
 }
 
 // tryAcquireLocked 单次取号（持锁）：粘性命中优先，否则按权重挑。
@@ -1615,7 +1631,7 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 	dropped := false
 	sticky := ""
 	if req.Sticky != "" && !req.Tried[req.Sticky] {
-		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, now) {
+		if e, ok := p.byUID[req.Sticky]; ok && p.canTakeLocked(e, req.Realm, req.Model, req.Transport, now) {
 			if !p.lim.SelectionPipeline {
 				// 旧路径：粘性命中即用。
 				l := p.takeLocked(e, req.Model)
@@ -1629,7 +1645,7 @@ func (p *Pool) tryAcquireLocked(req AcquireRequest) (AcquireResult, error) {
 			dropped = true
 		}
 	}
-	cands, blocked := p.pickCandidatesLocked(req.Tried, req.Realm, req.Model, now, true)
+	cands, blocked := p.pickCandidatesLocked(req.Tried, req.Realm, req.Model, req.Transport, now, true)
 	if len(cands) == 0 {
 		res := AcquireResult{StickyDropped: dropped}
 		if blocked && p.newGatesOnLocked() {
@@ -1653,14 +1669,14 @@ func (p *Pool) newGatesOnLocked() bool {
 }
 
 // canTakeLocked 该账号此刻能否被占用（粘性路径的完整闸门）。
-func (p *Pool) canTakeLocked(e *entry, realm, model string, now time.Time) bool {
+func (p *Pool) canTakeLocked(e *entry, realm, model, transport string, now time.Time) bool {
 	if realm != "" && e.a.Realm() != realm {
 		return false
 	}
 	if !e.healthy(now) {
 		return false
 	}
-	if e.coolForModel(model, now) {
+	if e.coolForModel(ModelCoolKey(transport, model), now) {
 		return false
 	}
 	if e.dailyCapped(now, p.lim.DailyReqCap) {
@@ -2521,6 +2537,14 @@ func (p *Pool) CooldownSoft(uid, reason string) {
 //
 // model 为空 = 上游没回模型名，落回账号级 CooldownSoft（旧语义）。
 func (p *Pool) CooldownSoftModel(uid, model, reason string) {
+	p.CooldownSoftModelT(uid, "", model, reason)
+}
+
+// CooldownSoftModelT 模型维度软限流，按 (账号, 传输, 模型) 隔离（M2）：
+// T1（transport 空 / "t1"）沿用裸模型键（兼容旧状态）；T2 用 "t2|模型" 独立键——
+// 同一账号在 T1 上撞 4011/429 被冷却后，T2 仍然能被选号。
+func (p *Pool) CooldownSoftModelT(uid, transport, model, reason string) {
+	key := ModelCoolKey(transport, model)
 	if model == "" {
 		p.CooldownSoft(uid, reason)
 		return
@@ -2533,7 +2557,7 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 	}
 	if p.lim.FailLadder {
 		// 阶梯模式：每个「账号×模型」一份阶梯，模型 A 的档位不会抬高模型 B。
-		p.ladderApplyModelLocked(e, model, reason)
+		p.ladderApplyModelLocked(e, key, reason)
 		e.errCount = 0
 		if l := e.failLadders[ladderBreaker]; l != nil {
 			l.Count = 0
@@ -2547,13 +2571,13 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 	if e.modelSoftStreak == nil {
 		e.modelSoftStreak = make(map[string]int, 4)
 	}
-	e.modelSoftStreak[model]++
-	streak := e.modelSoftStreak[model]
+	e.modelSoftStreak[key]++
+	streak := e.modelSoftStreak[key]
 	d := p.lim.SoftCooldown << (streak - 1)
 	if d <= 0 || d > p.lim.SoftCooldownMax {
 		d = p.lim.SoftCooldownMax
 	}
-	e.modelCool[model] = p.now().Add(d)
+	e.modelCool[key] = p.now().Add(d)
 	// 账号级连败计数归零：这次失败已按模型维度记账，不该再叠加到「整号熔断」上。
 	e.errCount = 0
 	p.saveLocked()
@@ -2562,13 +2586,18 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 // ModelCooledUntil 该账号在这个模型上的冷却截止时刻（零值 = 没在冷却）。
 // 面板/诊断用。
 func (p *Pool) ModelCooledUntil(uid, model string) time.Time {
+	return p.ModelCooledUntilT(uid, "", model)
+}
+
+// ModelCooledUntilT 该账号在 (transport, model) 上的冷却截止时刻（零值 = 没在冷却）。
+func (p *Pool) ModelCooledUntilT(uid, transport, model string) time.Time {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	e, ok := p.byUID[uid]
 	if !ok || e.modelCool == nil {
 		return time.Time{}
 	}
-	return e.modelCool[model]
+	return e.modelCool[ModelCoolKey(transport, model)]
 }
 
 // CooldownPlan 1005 权益不足的硬冷却（plan_credit，固定时长不叠加）。
@@ -2617,6 +2646,13 @@ func (p *Pool) NoteSuccess(uid string) {
 // 账号级字段（errCount/degradeCount/breakerStreak/softStreak）仍照旧清零：
 // 成功确实证明该账号本身是好的。
 func (p *Pool) NoteSuccessModel(uid, model string) {
+	p.NoteSuccessModelT(uid, "", model)
+}
+
+// NoteSuccessModelT 同 NoteSuccessModel，但只清 (transport, model) 这一桶：
+// T1 的成功不证明 T2 的冷却也该清，反之亦然（M2 隔离）。
+func (p *Pool) NoteSuccessModelT(uid, transport, model string) {
+	key := ModelCoolKey(transport, model)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -2629,17 +2665,17 @@ func (p *Pool) NoteSuccessModel(uid, model string) {
 	if ladderClear(e, ladderBreaker, ladderDegrade, ladderSoft) {
 		persisted = true
 	}
-	if model != "" && ladderClear(e, ladderSoftModel(model)) {
+	if model != "" && ladderClear(e, ladderSoftModel(key)) {
 		persisted = true
 	}
 	// 只清这个模型的档位；其它模型的冷却必须留着。
 	if model != "" {
-		if _, ok := e.modelCool[model]; ok {
-			delete(e.modelCool, model)
+		if _, ok := e.modelCool[key]; ok {
+			delete(e.modelCool, key)
 			persisted = true
 		}
-		if _, ok := e.modelSoftStreak[model]; ok {
-			delete(e.modelSoftStreak, model)
+		if _, ok := e.modelSoftStreak[key]; ok {
+			delete(e.modelSoftStreak, key)
 			persisted = true
 		}
 	}

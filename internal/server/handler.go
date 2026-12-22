@@ -30,6 +30,46 @@ import (
 // t2StreamModeWarn 一次性日志：T2 跳过 stream_recovery 聚合/混合模式的提示。
 var t2StreamModeWarn sync.Once
 
+// t2ModelAllowed 该上游模型名（config_name）是否在 T2 兜底白名单里（忽略大小写/两侧空白）。
+func t2ModelAllowed(model string, list []string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	for _, x := range list {
+		if strings.ToLower(strings.TrimSpace(x)) == m {
+			return true
+		}
+	}
+	return false
+}
+
+// isHeaderTimeoutErr 首字节（响应头）超时错误：T1 文案 "header timeout after ..."、
+// T2 文案 "agent_v3 header timeout after ..."，都含 "header timeout"。
+// HALF_OPEN 探测失败（超时要升档重开并同请求切 T2）用这个判据把超时与其它传输错区分开。
+func isHeaderTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	// 上游 HTTP 失败体里也可能出现 "header timeout" 字样：那种错误已被包装成
+	// *upstream.Error（带状态码/分类），不是本地首包超时，不能当探针失败降级（复审 P2）。
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "header timeout")
+}
+
+// probeHeaderTimeout T1/T2 HALF_OPEN 探测用的首包超时：取模型默认与 ProbeHeaderTimeout 的较小者。
+// 探测请求不能被 T1 假死卡住并锁死单飞槽（agy 方案 §3.3：收紧到 8~10s）。
+func (h *Handler) probeHeaderTimeout(model string) time.Duration {
+	base := h.cfg.Upstream.HeaderTimeoutFor(model)
+	if pt := h.cfg.PoolCircuit.ProbeHeaderTimeoutDur(); pt > 0 && (base <= 0 || pt < base) {
+		return pt
+	}
+	return base
+}
+
 // Config handler 依赖。
 type Config struct {
 	Pool         *pool.Pool
@@ -90,6 +130,11 @@ type Config struct {
 	// （POST /api/agent/v3/create_agent_task）；"" = 默认 T1（llm_utils_chat）。
 	// M2 接入熔断自动路由后由 t2_fallback_enabled + 熔断路由取代。
 	ForceTransport string
+	// T2FallbackEnabled 内置 agent-v3（T2）兜底总开关（M2）：true 时 T1 熔断 OPEN / 单次
+	// 4011 由面板内部改走 T2；false = 旧行为（T1 OPEN 直接 503）。热生效（Runtime 同步）。
+	T2FallbackEnabled bool
+	// T2FallbackModels 允许自动切 T2 的模型名单（上游 config_name，忽略大小写）。
+	T2FallbackModels []string
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -210,6 +255,9 @@ type Runtime struct {
 	APIKey string
 	// ForceTransport M1 临时测试开关（""/"t1" = T1，"t2" = 强制 T2）；热生效。
 	ForceTransport string
+	// T2FallbackEnabled / T2FallbackModels M2 自动切 T2 兜底（热生效）。
+	T2FallbackEnabled bool
+	T2FallbackModels  []string
 	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
 	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
 	// 为空 = 退回单 APIKey 的老行为（含「都不配 = 不鉴权」）。
@@ -267,6 +315,8 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.MaxFunction = rt.MaxFunction
 	h.cfg.APIKey = rt.APIKey
 	h.cfg.ForceTransport = rt.ForceTransport
+	h.cfg.T2FallbackEnabled = rt.T2FallbackEnabled
+	h.cfg.T2FallbackModels = rt.T2FallbackModels
 	// 多密钥：面板保存配置时一并套用（与 api_key 同一条路，热生效）。
 	// 注意 Keys 用「传了就覆盖」而不是「非空才覆盖」：否则面板上清空 Keys、
 	// 退回单密钥这条路径永远走不通。
@@ -287,6 +337,9 @@ func (h *Handler) runtime() Runtime {
 		APIKey:       h.cfg.APIKey,
 		// ForceTransport 一起读回：ApplyRuntime 写了不读等于开关失效。
 		ForceTransport: h.cfg.ForceTransport,
+		// T2 自动兜底（M2）：同样一起读回，否则热开关失效。
+		T2FallbackEnabled: h.cfg.T2FallbackEnabled,
+		T2FallbackModels:  h.cfg.T2FallbackModels,
 		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
 		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
 		Keys:  h.cfg.Keys,
@@ -1042,22 +1095,53 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	setTraceModel()
 	peek.Model = configName
 
-	// 池级 4011 短熔断入口闸（2026-12-22）：在选号 / 并发闸 / 排队之前判定。
-	// 熔断打开时立刻 503 + Retry-After，上层（Magpie order 组）毫秒级切到备用通道。
-	cd := h.cfg.PoolCircuit.Begin(configName)
+	// 入口路由（M2，2026-12-22）：按 (Transport, Model) 双桶状态决定本次请求起始传输，
+	// 在选号 / 并发闸 / 排队之前判定，被拒时立刻 503 + Retry-After（T1、T2 双 OPEN 才拒）。
+	//   - force_transport=t2（M1 临时测试开关）→ 直接走 T2；
+	//   - 默认走 T1；T1 OPEN（或半开探测在途/本次不合格探针）时，若本模型可走 T2
+	//     （t2_fallback_enabled + 白名单 + 非图片）由面板内部改走 T2，不再对外 503；
+	//   - T1 HALF_OPEN 到期：合格探针（请求体 ≤ ProbeMaxBytes）占单飞探测位（Probe=true），
+	//     失败由同一请求同号切 T2 兜底（不向客户端报错）。
+	t2rt := h.runtime()
+	forceT2 := strings.EqualFold(strings.TrimSpace(t2rt.ForceTransport), "t2")
+	// 含图只检测一次：跨区换模型时白名单按目标模型重算，但图片是请求本身的属性。
+	hasImages := upstream.ChatBodyHasImages(body)
+	t2Capable := forceT2 || (t2rt.T2FallbackEnabled &&
+		t2ModelAllowed(configName, t2rt.T2FallbackModels) && !hasImages)
+	var cd CircuitDecision
+	if forceT2 {
+		cd = h.cfg.PoolCircuit.BeginT(TransportT2, configName)
+	} else {
+		probeOK := len(body) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
+		cd = h.cfg.PoolCircuit.Route(configName, t2Capable, probeOK)
+	}
 	if !cd.Allow {
 		h.writeCircuitOpen(w, cd, configName)
 		return
 	}
 	circuitProbe := cd.Probe
+	startTransport := cd.Transport
+	if startTransport == "" {
+		startTransport = TransportT1
+	}
+	probeActive := false
+	probeTransport, probeModel := startTransport, configName
+	// 兜底释放必须**无条件注册**：入口探针与跨区探针都会置 probeActive，
+	// 客户端取消/容量满/panic 等提前退出路径都要把占位放掉，否则目标模型的
+	// HALF_OPEN 单飞槽会永久悬空（复审 P0）。正常收口会先把 probeActive 置 false。
+	defer func() {
+		if probeActive {
+			h.cfg.PoolCircuit.ReleaseProbeT(probeTransport, probeModel)
+		}
+	}()
 	if circuitProbe {
-		// HALF_OPEN 单飞探测：本次请求最多试 1 个号，失败不连撞。
-		defer h.cfg.PoolCircuit.ReleaseProbe(configName)
+		// HALF_OPEN 单飞探测：本跳最多试 1 个号，失败不连撞。
+		// 探测失败重开（Record4011T/FailProbeT/Success）会清占位；其余失败在**首跳
+		// 探测尝试收口时立即释放**（probeActive=false）——不能把释放拖到同号切 T2 /
+		// 跨区回退之后，否则会误清下一轮探针的占位（复审 P1）。
+		probeActive = true
 	}
 	maxRotate := h.cfg.MaxRotate
-	if circuitProbe && maxRotate > 1 {
-		maxRotate = 1
-	}
 
 	// 出站报文一律从**入站原始 body** 构造：换区时会用同一份 origBody 重建，
 	// 不在上一轮出站结果上叠加（槽位/通道/function 都是地区相关的）。
@@ -1152,10 +1236,68 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		capacityErr = nil
 		noHealthy := false
 		var hopErr error
-		for i := 0; i < maxRotate; i++ {
+		// 本跳是否可走 T2：首跳用入口结论；跨区按**目标模型**重算白名单（复审 P1：
+		// 不能拿首跳 configName 的结论去决定 tgt.model 的传输）。
+		hopT2Capable := t2Capable
+		if hi > 0 {
+			hopT2Capable = forceT2 || (t2rt.T2FallbackEnabled &&
+				t2ModelAllowed(tgt.model, t2rt.T2FallbackModels) && !hasImages)
+		}
+		// M2 传输状态：首跳用入口路由结果；跨区回退的目标模型是另一个桶，
+		// 必须按目标模型再过一次熔断闸——否则 T1/T2 双 OPEN 时会被跨区路径击穿（复审 P1）。
+		hopTransport := startTransport
+		hopProbe := false
+		if hi > 0 {
+			var hopCD CircuitDecision
+			if forceT2 {
+				hopCD = h.cfg.PoolCircuit.BeginT(TransportT2, tgt.model)
+			} else {
+				probeOK := len(hopBody) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
+				hopCD = h.cfg.PoolCircuit.Route(tgt.model, hopT2Capable, probeOK)
+			}
+			if !hopCD.Allow {
+				log.Printf("[fallback] 跳过 %s:%s（目标传输熔断中 state=%s）", tgt.realm, tgt.model, hopCD.State)
+				lastErr = &upstream.Error{Kind: upstream.ErrSoftRate, Status: http.StatusServiceUnavailable,
+					Msg: "pool_circuit_open: target transport circuit open for " + tgt.model}
+				continue
+			}
+			hopTransport = hopCD.Transport
+			if hopTransport == "" {
+				hopTransport = TransportT1
+			}
+			if hopCD.Probe {
+				// 本跳单飞探针：与入口探针同语义（收紧首包超时、失败同请求切 T2 不报错）。
+				// 上一跳若因「无可用号」提前收口而留下未释放的探针占位，必须先放掉，
+				// 否则换成本跳探针后旧占位永远悬空（复审 P1 的同类生命周期问题）。
+				if probeActive {
+					h.cfg.PoolCircuit.ReleaseProbeT(probeTransport, probeModel)
+				}
+				probeActive = true
+				probeTransport = hopTransport
+				probeModel = tgt.model
+				hopProbe = true
+			}
+		}
+		// 总预算（agy 方案 §3.2）：T1→T2 同号切换与换号共享 maxRotate，不放大请求数。
+		attempts := 0
+		probePending := false
+		if hi == 0 {
+			probePending = circuitProbe
+		} else if hopProbe {
+			probePending = true
+		}
+		hopMaxRotate := maxRotate
+		if probePending && hopMaxRotate > 1 {
+			// 单飞探针（入口或跨区）：本跳只试 1 个号，失败不连撞。
+			// 注意判据是 probePending 而不是 hopProbe——首跳探针同样要收紧，
+			// 但不能反过来把 maxRotate 本身改写掉（那会连带锁死后续跨区跳的轮转上限，复审 P2）。
+			hopMaxRotate = 1
+		}
+		for attempts < hopMaxRotate {
+			attempts++
 			// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
 			// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
-			acct, release, acqErr := h.acquireAccount(r.Context(), tried, hopSess, tgt.realm, tgt.model)
+			acct, release, acqErr := h.acquireAccount(r.Context(), tried, hopSess, tgt.realm, tgt.model, hopTransport)
 			if acqErr != nil {
 				// 客户端已经走了：不写响应（写了也没人收），直接收口。
 				// 排队中取消是最常见的一条，绝不能把它记成「容量不足」去 429。
@@ -1182,26 +1324,100 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 调用，把这一号的在途名额永久漏掉；闭包让每个号各 defer 一次。
 			var done bool
 			var err error
+			attemptTransport := hopTransport
+			// 入口单飞探针只属于首跳首次尝试；T1/T2 探针都要收紧首包超时、
+			// 超时都要升档重开（复审 P0：原条件漏掉 T2 探针，导致 T2 假死锁死单飞槽）。
+			probeThis := probePending
+			probePending = false
+			switched := false
+			t2Probed := false
+			recordAttempt4011 := func(transport string, e error) {
+				if h.cfg.PoolCircuit == nil || e == nil || !circuitErrIs4011(e) {
+					return
+				}
+				var seCounted *upstream.SOLOStreamError
+				if errors.As(e, &seCounted) && seCounted.Code == 4011 {
+					return // 流内 4011 已由 handleStreamErrorT 记过，避免同一尝试双计数
+				}
+				h.cfg.PoolCircuit.Record4011T(transport, hopPeek.Model, acct.UID)
+			}
 			func() {
 				defer release()
-				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl)
+				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, attemptTransport, probeThis)
+				if !done {
+					// 先记账（HTTP 级 4011 / 探针超时升档）再释放探针占位：Record4011T
+					// 在 HALF_OPEN 下要靠 probeInFlight 判断「探针失败立刻升档」，顺序
+					// 反了会漏判并打开并发抢探针的竞态窗口（复审 P1）。
+					recordAttempt4011(attemptTransport, err)
+				}
+				if probeThis && probeActive {
+					// 首跳探测尝试收口：FailProbeT 必须在释放之前（它要看到 probeInFlight），
+					// 释放必须在切 T2 / 跨区之前（复审 P1：否则会误清下一轮探针）。
+					if !done && err != nil && isHeaderTimeoutErr(err) {
+						// 必须与占位/释放用同一桶键（probeTransport/probeModel）：
+						// buildOutboundBody 可能改写模型名，用 hopPeek.Model 会打错桶（复审 P2）。
+						h.cfg.PoolCircuit.FailProbeT(probeTransport, probeModel)
+					}
+					h.cfg.PoolCircuit.ReleaseProbeT(probeTransport, probeModel)
+					probeActive = false
+				}
+				if done || err == nil {
+					return
+				}
+				// 同号切 T2（agy 方案 §3.1/§3.3）：T1 首包前撞 4011（单次即切，不等凑 4 号）
+				// 或 HALF_OPEN 探针失败 → 复用当前账号租约立刻改走 T2，不换号。
+				if attemptTransport != TransportT1 || !hopT2Capable {
+					return
+				}
+				if !circuitErrIs4011(err) && !(probeThis && isHeaderTimeoutErr(err)) {
+					return
+				}
+				if errors.Is(err, upstream.ErrEgressLimited) || isRequestLevelError(err) {
+					return
+				}
+				// 总预算共享不放大：切 T2 也吃一次 MaxRotate；唯一例外是探针兜底
+				// （探测失败不能让客户端报错，maxRotate=1 时也要给它一次 T2）。
+				// 预算先查再 BeginT：否则超预算时会把 T2 的 HALF_OPEN 探针位带上又
+				// 立刻释放，白白制造一次状态跃迁（复审 P2）。
+				if !probeThis && attempts >= hopMaxRotate {
+					return
+				}
+				d2 := h.cfg.PoolCircuit.BeginT(TransportT2, hopPeek.Model)
+				if !d2.Allow {
+					return
+				}
+				if !probeThis {
+					attempts++
+				}
+				switched = true
+				attemptTransport = TransportT2
+				if d2.Probe {
+					// T2 也处于 HALF_OPEN：本次顺带当 T2 的单飞探针；成功/4011 由
+					// RecordSuccessT/Record4011T 关桶，其余失败由这里释放占位。
+					t2Probed = true
+					defer h.cfg.PoolCircuit.ReleaseProbeT(TransportT2, hopPeek.Model)
+				}
+				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, attemptTransport, d2.Probe)
+				if done {
+					return
+				}
+				recordAttempt4011(attemptTransport, err)
+				if d2.Probe && isHeaderTimeoutErr(err) {
+					h.cfg.PoolCircuit.FailProbeT(TransportT2, hopPeek.Model)
+				}
 			}()
+			if switched {
+				// 本请求剩余轮转直接走 T2（不再回试 T1）。
+				hopTransport = TransportT2
+			}
 			if done {
 				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
 				// 无论成败都不能再换区——客户端已经看到一部分回答了。
 				return
 			}
 			if err != nil {
-				// 池级 4011 短熔断：旁路记录 4011（不改变下面原有换号/记账逻辑）。
-				// 注意 *upstream.SOLOStreamError 已在 attempt 内的 onErr 回调
-				// （handleStreamError）记过一次；这里只补未经过回调的 HTTP 级错误，
-				// 避免同一尝试双计数导致 HALF_OPEN 探测失败连升两档。
-				if h.cfg.PoolCircuit != nil && circuitErrIs4011(err) {
-					var seCounted *upstream.SOLOStreamError
-					if !(errors.As(err, &seCounted) && seCounted.Code == 4011) {
-						h.cfg.PoolCircuit.Record4011(hopPeek.Model, acct.UID)
-					}
-				}
+				// 4011 与探针失败的熔断记账已在闭包内按「本次尝试的传输」完成
+				// （recordAttempt4011 / FailProbeT），这里不再重复记，避免双计数。
 				// 本机出口速率闸挡住：**立刻停，不换号、不换区**。
 				// 令牌是出口级的，换哪个号都要等同一个桶，继续轮转只会
 				// 把剩下的号各等 30s（复审 P1-1：原先会一路轮转到底，最后
@@ -1233,6 +1449,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				hopErr = err
 				lastErr = err
 			}
+			if t2Probed {
+				// T2 探针已失败（升档 OPEN 或已释放回 HALF_OPEN）：本跳不能再用
+				// 其他号直接打 T2 绕过熔断门禁，退出本跳轮转（复审 P2）。
+				break
+			}
+		}
+		// 本跳未消费的探针占位（拿到探针位却因 ErrNoHealthy/容量满提前 break，
+		// 或跨区换了目标模型）必须立刻释放，不能拖到整条请求结束——否则上一跳
+		// 模型的半开探测会被整条跨区请求阻塞（复审 P1）。
+		if probeActive {
+			h.cfg.PoolCircuit.ReleaseProbeT(probeTransport, probeModel)
+			probeActive = false
 		}
 		if hi+1 >= len(targets) {
 			break
@@ -1349,7 +1577,7 @@ func bodyShape(body []byte) string {
 //   - pool.ErrNoHealthy → 没有可用账号，调用方回 503（旧语义）；
 //   - pool.ErrCapacity   → 健康号都在忙（全池闸/账号×模型闸满），调用方回 429；
 //   - 其它（排队相关）同样按 429 处理。
-func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, sessKey, realm, model string) (*auth.Auth, func(), error) {
+func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, sessKey, realm, model, transport string) (*auth.Auth, func(), error) {
 	sticky := ""
 	if sessKey != "" && h.cfg.Session != nil {
 		if uid, ok := h.cfg.Session.Resolve(sessKey); ok && !tried[uid] {
@@ -1357,10 +1585,11 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 		}
 	}
 	res, err := h.cfg.Pool.AcquireLease(ctx, pool.AcquireRequest{
-		Tried:  tried,
-		Realm:  realm,
-		Model:  model,
-		Sticky: sticky,
+		Tried:     tried,
+		Realm:     realm,
+		Model:     model,
+		Sticky:    sticky,
+		Transport: transport,
 	})
 	if err != nil {
 		if res.StickyDropped && sessKey != "" && h.cfg.Session != nil {
@@ -1383,7 +1612,7 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 // 可以换下一个号（错误只用于最终 503 的说明文案）。
 // shown 是回给客户端的模型名（剥掉地域前缀的客户端名字，可能带 -max）；peek.Model
 // 到这一步已是内部 config_name，只能进台账，不能拿去回显。
-func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger) (bool, error) {
+func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger, transport string, probe bool) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
 		// 本机出口速率闸挡住（刷新请求同样要过出口令牌）：不是账号的问题。
@@ -1421,7 +1650,10 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		terr     error
 		t2req    *upstream.AgentV3Request
 	)
-	isT2 := strings.EqualFold(strings.TrimSpace(h.runtime().ForceTransport), "t2")
+	if tr != nil {
+		tr.Transport = transport
+	}
+	isT2 := transport == TransportT2
 	if isT2 {
 		// M1 临时测试开关 force_transport=t2：改走内置 agent-v3（create_agent_task）。
 		// body 是 buildOutboundBody 后的出站 OpenAI 方言报文体：messages/tools 原样可用；
@@ -1464,12 +1696,19 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway, Msg: berr.Error()}
 		}
 		t2req = av3
-		rc, status, respBody, terr = h.cfg.Upstream.AgentV3Stream(acct, av3.Body, peek.Model)
+		if probe {
+			rc, status, respBody, terr = h.cfg.Upstream.AgentV3StreamWithHeaderTimeout(acct, av3.Body, peek.Model, h.probeHeaderTimeout(peek.Model))
+		} else {
+			rc, status, respBody, terr = h.cfg.Upstream.AgentV3Stream(acct, av3.Body, peek.Model)
+		}
+	} else if probe {
+		// HALF_OPEN 探针：收紧首包超时（agy 方案 §3.3），T1 假死时尽快改走 T2。
+		rc, status, respBody, terr = h.cfg.Upstream.ChatStreamWithHeaderTimeout(acct, body, h.probeHeaderTimeout(peek.Model))
 	} else {
 		rc, status, respBody, terr = h.cfg.Upstream.ChatStream(acct, body)
 	}
 	if terr != nil {
-		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 		// 本机出口速率闸挡住：这是**我们自己的限速**，既不是账号的问题也不是上游故障。
 		// 走下面的 ErrServer 分支会把这个号记进 breaker（连败达阈就出池），
 		// 等于「自己限速把健康号罚下线」，必须单独放行。
@@ -1477,14 +1716,19 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		if errors.Is(terr, upstream.ErrEgressLimited) {
 			return false, terr
 		}
+		if probe && isHeaderTimeoutErr(terr) {
+			// HALF_OPEN 探针首包超时 = T1 假死（端点级），不是账号故障：不罚号。
+			// 调用方会 FailProbeT 升档重开并同请求切 T2 兜底。
+			return false, terr
+		}
 		// 传输层失败与 5xx 同族：同样先进 blame，等换号成功再定罪。
-		h.noteFailure(acct.UID, peek.Model, upstream.ErrServer, bl)
+		h.noteFailureT(acct.UID, peek.Model, transport, upstream.ErrServer, bl)
 		return false, terr
 	}
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
-		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-		h.noteFailure(acct.UID, peek.Model, kind, bl)
+		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
+		h.noteFailureT(acct.UID, peek.Model, transport, kind, bl)
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
 
@@ -1504,7 +1748,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			// （headKeepaliveInterval 当初就是为同一个原因加的）。
 			kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 			defer kw.Stop()
-			return h.attemptAggregated(ctx, kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl)
+			return h.attemptAggregated(ctx, kw, acct, body, peek, rc, attemptStart, tr, shown, sessKey, bl, transport)
 		}
 		// 混合：先预读到「首字出现」或「超时」为止。
 		//   首字来得快 → 退回真流式（TTFT 与 off 模式一致，rc 已被包成
@@ -1518,12 +1762,12 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 				// 预取阶段同样是静默窗口，补保活。
 				kw := newKeepaliveWriter(w, upstream.HeadKeepaliveInterval())
 				defer kw.Stop()
-				return h.attemptAggregated(ctx, kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl)
+				return h.attemptAggregated(ctx, kw, acct, body, peek, pf.Reader, attemptStart, tr, shown, sessKey, bl, transport)
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
 		if !isT2 {
-			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+			h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 		}
 		// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 		streamErr := false
@@ -1544,7 +1788,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		}
 		onErr := func(se *upstream.SOLOStreamError) {
 			streamErr = true
-			h.handleStreamError(acct.UID, peek.Model, se, bl)
+			h.handleStreamErrorT(acct.UID, peek.Model, transport, se, bl)
 		}
 		var usg map[string]any
 		var serr error
@@ -1570,14 +1814,14 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 换号重试比把空回复当成功更合适（照 Trae2api-cn 的「首事件前空响应可重试」）。
 		// 注意不能算 NoteError：空转不是账号故障，罚它会白白把好号熔断掉。
 		if errors.Is(serr, upstream.ErrEmptyStream) {
-			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 			return false, serr
 		}
 		// T2 流在 turn_completion 前中断但已有正文：streamOptsDec 已补 finish_reason=length
 		// 终态并写出了数据帧（响应已提交）→ 只能就地收尾，绝不能换号（换号会往同一条
 		// 已提交的 200 流里再拼一套帧）。usage 按失败记。
 		if errors.Is(serr, upstream.ErrAgentV3Truncated) {
-			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, usg, tr)
+			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, usg, tr)
 			if sessKey != "" && h.cfg.Session != nil {
 				h.cfg.Session.Unbind(sessKey)
 			}
@@ -1589,7 +1833,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		if serr != nil {
 			var se *upstream.SOLOStreamError
 			if errors.As(serr, &se) {
-				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 				return false, serr
 			}
 		}
@@ -1602,7 +1846,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 一个说得清的结果（finish_reason=length），不会停在半截。
 		if serr != nil {
 			if c, ok := w.(interface{ dataCommitted() bool }); ok && !c.dataCommitted() {
-				_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+				_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 				return false, serr
 			}
 		}
@@ -1610,15 +1854,15 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 与回调有没有触发过。不看回调会把 1005 记成成功；反过来拿「有没有 token_usage」
 		// 当判据又会把「正文完整但没给 usage」的回复记成失败并解绑会话粘性。
 		ok := serr == nil && !streamErr
-		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
+		scope := h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, ok, usg, tr)
 		if ok && isT2 {
 			// T2 首事件可能是裸 JSON 错误（4011/1005）或空流，成功必须等整条流确认没有流内错误。
-			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+			h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 		}
 		if ok {
 			// 池级 4011 短熔断：完整成功（流走完且无流内错误）→ 让 HALF_OPEN 探测收敛 CLOSED。
 			if h.cfg.PoolCircuit != nil {
-				h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+				h.cfg.PoolCircuit.RecordSuccessT(transport, peek.Model)
 			}
 			// 完整成功（流走完且没有流内错误）才结算延迟归因：半截流不算反例。
 			h.settleBlame(bl, acct.UID, peek.Model, tr)
@@ -1633,7 +1877,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 					h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, settledTC.TotalIn, settledTC.TotalCR)
 				}
 			} else {
-				h.backfillCacheHit(acct.UID, peek.Model, billSess, scope, usg)
+				h.backfillCacheHitT(acct.UID, peek.Model, transport, billSess, scope, usg)
 			}
 			h.bindSession(sessKey, acct.UID)
 		} else if sessKey != "" && h.cfg.Session != nil {
@@ -1667,42 +1911,42 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		if errors.As(err, &se) {
 			// 流内错误与 HTTP 级错误走同一张分类表（handleStreamError→noteFailure），
 			// 同时由 handleStreamError 统一记池级 4011 熔断，避免与旋转循环双计数。
-			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-			h.handleStreamError(acct.UID, peek.Model, se, bl)
+			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
+			h.handleStreamErrorT(acct.UID, peek.Model, transport, se, bl)
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) || errors.Is(err, upstream.ErrAgentV3Truncated) {
 			// 同上：空转/未收尾可换号重试，但不算账号故障（不 NoteError）。
-			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 			return false, err
 		}
-		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 		return true, err
 	}
 	h.settleBlame(bl, acct.UID, peek.Model, tr)
-	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 	if h.cfg.PoolCircuit != nil {
-		h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+		h.cfg.PoolCircuit.RecordSuccessT(transport, peek.Model)
 	}
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
 	usg2 := usageOf(resp)
-	scope2 := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg2, tr)
+	scope2 := h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, true, usg2, tr)
 	billSess2 := h.billingSessionID(body, stat.SessionID)
 	// 非流式：noteUsage 之后、writeJSON 之前同步结算（复审 P2：防止被覆写）。
 	// 拿到精确值就直接复用其缓存增量并跳过异步回填（复审 P1-5）。
 	_, cwb := h.creditWaits()
 	if tc, ok := h.settleTurnCredit(ctx, acct, body, stat, usg2, cwb); ok {
 		if tc.CacheRead > 0 && h.cfg.Usage != nil {
-			h.cfg.Usage.AddCacheHit(scope2, acct.UID, peek.Model, tc.CacheRead)
+			h.cfg.Usage.AddCacheHitT(scope2, acct.UID, peek.Model, transport, tc.CacheRead)
 		}
 		if h.cfg.Billing != nil {
 			h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess2, tc.TotalIn, tc.TotalCR)
 		}
 	} else {
-		h.backfillCacheHit(acct.UID, peek.Model, billSess2, scope2, usg2)
+		h.backfillCacheHitT(acct.UID, peek.Model, transport, billSess2, scope2, usg2)
 	}
 	h.bindSession(sessKey, acct.UID)
 	// 上游聚合响应里 model 恒为空串（SOLO 不透传）；OpenAI 规范要求回显客户端要的
@@ -1722,7 +1966,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 // 返回 (true, nil) 表示已写给客户端；返回 (false, err) 表示这次尝试失败，调用方可换号。
 func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte,
 	peek chatRequest, src io.ReadCloser, attemptStart time.Time, tr *reqTrace,
-	shown, sessKey string, bl *blameLedger) (bool, error) {
+	shown, sessKey string, bl *blameLedger, transport string) (bool, error) {
 
 	if src == nil {
 		return false, errors.New("aggregate: nil upstream body")
@@ -1740,10 +1984,10 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 		if !errors.Is(aerr, upstream.ErrEmptyStream) {
 			var se *upstream.SOLOStreamError
 			if errors.As(aerr, &se) {
-				h.handleStreamError(acct.UID, peek.Model, se, bl)
+				h.handleStreamErrorT(acct.UID, peek.Model, transport, se, bl)
 			}
 		}
-		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
+		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 		return false, aerr
 	}
 	if tr != nil {
@@ -1751,9 +1995,9 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 	}
 	usg := usageOf(resp)
 	h.settleBlame(bl, acct.UID, peek.Model, tr)
-	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 	if h.cfg.PoolCircuit != nil {
-		h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+		h.cfg.PoolCircuit.RecordSuccessT(transport, peek.Model)
 	}
 	// 聚合 SSE 的 credit 必须在收尾 chunk 写出前补进 usage：挂到 stat 钩子，
 	// 由 StreamAggregated 在收尾帧前回调（有界 400ms）。
@@ -1770,10 +2014,10 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 	}
 	// 合成并下发。走到这里已经确定成功，失败只能是写客户端断连。
 	if werr := upstream.StreamAggregated(w, resp, stat, shown); werr != nil {
-		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, true, usg, tr)
 		return true, nil // 已下发，不能再换号
 	}
-	scope := h.noteUsage(acct.UID, peek.Model, attemptStart, true, usg, tr)
+	scope := h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, true, usg, tr)
 	billSess := h.billingSessionID(body, stat.SessionID)
 	if aggOK {
 		// 同上：聚合路径的 noteUsage 在 StreamAggregated 之后，已计入写进 usage 的命中数。
@@ -1781,7 +2025,7 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 			h.cfg.Billing.AlignDelta(h.cfg.Upstream.AgentBaseFor(acct), acct.UID, billSess, aggTC.TotalIn, aggTC.TotalCR)
 		}
 	} else {
-		h.backfillCacheHit(acct.UID, peek.Model, billSess, scope, usg)
+		h.backfillCacheHitT(acct.UID, peek.Model, transport, billSess, scope, usg)
 	}
 	h.bindSession(sessKey, acct.UID)
 	return true, nil
@@ -1798,6 +2042,11 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 // 延迟归因（bl != nil）只覆盖「5xx / 其余 4xx」两族：先记进请求账本，等换号后
 // 完整成功再一次性结算。429/401/1005 语义独立，仍在各自分支即时生效。
 func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind, bl *blameLedger) {
+	h.noteFailureT(uid, model, TransportT1, kind, bl)
+}
+
+// noteFailureT 同 noteFailure，按 transport 隔离模型软冷却键（M2：T1 撞 429 不连坐 T2）。
+func (h *Handler) noteFailureT(uid, model, transport string, kind upstream.ErrKind, bl *blameLedger) {
 	switch kind {
 	case upstream.ErrNone:
 		// no-op
@@ -1824,7 +2073,7 @@ func (h *Handler) noteFailure(uid, model string, kind upstream.ErrKind, bl *blam
 		// 一个模型的限流放大成全池瘫痪（TraeWorkAssistant #206 同款）。
 		// 4054（模型请求失败请稍后重试）也归这里：它同样是模型侧瞬态，
 		// 同账号别的模型可能照常可用，按账号×模型冷却才不会连坐。
-		h.cfg.Pool.CooldownSoftModel(uid, model, "soft rate / 4054 transient")
+		h.cfg.Pool.CooldownSoftModelT(uid, transport, model, "soft rate / 4054 transient")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.NoteSessionDead(uid)
 	case upstream.ErrServer:
@@ -1871,11 +2120,16 @@ func (h *Handler) billingSessionID(body []byte, upstreamSessionID string) string
 // 与 HTTP 级错误同一张分类表：Kind() 现在能区分「模型/参数问题」（ErrNone，不记账）
 // 与「限流/会话失效/服务端」，所以不再需要"一律按罚号计数"的粗口径。
 func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError, bl *blameLedger) {
+	h.handleStreamErrorT(uid, model, TransportT1, se, bl)
+}
+
+// handleStreamErrorT 同 handleStreamError，按 transport 归桶（M2）。
+func (h *Handler) handleStreamErrorT(uid, model, transport string, se *upstream.SOLOStreamError, bl *blameLedger) {
 	// 池级 4011 短熔断：流内 error 帧（含已下发数据、外层循环不再换号的情况）也要计数。
 	if h.cfg.PoolCircuit != nil && se != nil && se.Code == 4011 {
-		h.cfg.PoolCircuit.Record4011(model, uid)
+		h.cfg.PoolCircuit.Record4011T(transport, model, uid)
 	}
-	h.noteFailure(uid, model, se.Kind(), bl)
+	h.noteFailureT(uid, model, transport, se.Kind(), bl)
 }
 
 // noteUsage 把一次出站尝试记进用量台账。
@@ -1885,6 +2139,11 @@ func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamEr
 // ok 以「上游是否给了 usage」为准：流内 error 事件（如 1005）响应体正常写完、
 // 函数返回 nil，只有 token_usage 才证明这次真的产出了回复。
 func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace) string {
+	return h.noteUsageT(uid, model, TransportT1, started, ok, upstreamUsage, tr)
+}
+
+// noteUsageT 同 noteUsage，按 transport 写独立用量桶（M2：T2 桶键带 |t2 后缀）。
+func (h *Handler) noteUsageT(uid, model, transport string, started time.Time, ok bool, upstreamUsage map[string]any, tr *reqTrace) string {
 	// 延迟下界 1ms：本地极快响应算 TPS 时不能除以 0。
 	latencyMs := time.Since(started).Milliseconds()
 	if latencyMs < 1 {
@@ -1928,7 +2187,7 @@ func (h *Handler) noteUsage(uid, model string, started time.Time, ok bool, upstr
 	// 用 started（请求**发起**时刻）而不是完成时刻（复审 P1#1）：一小时长的流式请求
 	// 若按完成时间写，PT/CT 与回填的 CH 都会落到下一个小时，与「发起那一刻」的
 	// 其他请求错开。started 由 attempt 在出站前取，同一次尝试的所有记账共用它。
-	h.cfg.Usage.Add(started, uid, model, d, ok)
+	h.cfg.Usage.AddT(started, uid, model, transport, d, ok)
 	return usage.HourScope(started)
 }
 
@@ -2056,6 +2315,11 @@ const BillConcurrencyDefault = billConcurrencyDefault
 // 两处不一致时短的那个先截断，配置写多大都等于没写）；
 // 任何失败都静默保留 SSE 原值，主链路完全不受影响。
 func (h *Handler) backfillCacheHit(uid, model, billSess, scope string, upstreamUsage map[string]any) {
+	h.backfillCacheHitT(uid, model, TransportT1, billSess, scope, upstreamUsage)
+}
+
+// backfillCacheHitT 同 backfillCacheHit，按 transport 回填同一个桶键（M2）。
+func (h *Handler) backfillCacheHitT(uid, model, transport, billSess, scope string, upstreamUsage map[string]any) {
 	if h.cfg.Billing == nil || h.cfg.Usage == nil || billSess == "" || upstreamUsage == nil {
 		return
 	}
@@ -2109,7 +2373,7 @@ func (h *Handler) backfillCacheHit(uid, model, billSess, scope string, upstreamU
 		if !ok || bill.CacheReadTok <= 0 {
 			return
 		}
-		h.cfg.Usage.AddCacheHit(scope, uid, model, bill.CacheReadTok)
+		h.cfg.Usage.AddCacheHitT(scope, uid, model, transport, bill.CacheReadTok)
 	}()
 }
 

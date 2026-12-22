@@ -326,6 +326,9 @@ func main() {
 		log.Printf("[pool-circuit] 池级 4011 短熔断已禁用（pool_circuit_enabled=false）")
 	}
 
+	t2FallbackEnabled := cfg.T2FallbackEnabled == nil || *cfg.T2FallbackEnabled
+	log.Printf("[t2-fallback] 内置 agent-v3 兜底=%v models=%v", t2FallbackEnabled, cfg.T2FallbackModels)
+
 	h := server.NewHandler(server.Config{
 		Pool:                    p,
 		PoolCircuit:             poolCircuit,
@@ -350,6 +353,8 @@ func main() {
 		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
 		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
 		ForceTransport:          cfg.ForceTransport,
+		T2FallbackEnabled:       t2FallbackEnabled,
+		T2FallbackModels:        cfg.T2FallbackModels,
 		QuotaTotal:              cfg.KeyQuotaTotalDaily,
 	})
 	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
@@ -436,12 +441,14 @@ func main() {
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
-				DefaultModel:   next.DefaultModel,
-				PromptMode:     next.Prompt.Mode,
-				PromptText:     next.PromptText,
-				MaxFunction:    next.Upstream.MaxFunction,
-				APIKey:         next.APIKey,
-				ForceTransport: next.ForceTransport,
+				DefaultModel:      next.DefaultModel,
+				PromptMode:        next.Prompt.Mode,
+				PromptText:        next.PromptText,
+				MaxFunction:       next.Upstream.MaxFunction,
+				APIKey:            next.APIKey,
+				ForceTransport:    next.ForceTransport,
+				T2FallbackEnabled: next.T2FallbackEnabled == nil || *next.T2FallbackEnabled,
+				T2FallbackModels:  next.T2FallbackModels,
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)

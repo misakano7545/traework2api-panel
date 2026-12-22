@@ -176,7 +176,7 @@ func TestPipelineNoCandidates(t *testing.T) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	cands, _ := p.pickCandidatesLocked(nil, "", "", p.now(), true)
+	cands, _ := p.pickCandidatesLocked(nil, "", "", "", p.now(), true)
 	if e, layer := p.selectLocked(cands, p.now(), "", "", true); e != nil {
 		t.Fatalf("空候选不该选中，got %v layer=%s", e, layer)
 	}

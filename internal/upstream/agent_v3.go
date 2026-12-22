@@ -889,6 +889,34 @@ func (c *Client) AgentV3Stream(a *auth.Auth, body []byte, modelKey string) (rc i
 	return c.agentV3Stream(a, body, c.HeaderTimeoutFor(modelKey))
 }
 
+// AgentV3StreamWithHeaderTimeout 同 AgentV3Stream，但首字节超时用调用方给定值
+// （HALF_OPEN 探测收紧用；<=0 退回按模型默认）。
+func (c *Client) AgentV3StreamWithHeaderTimeout(a *auth.Auth, body []byte, modelKey string, header time.Duration) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if header <= 0 {
+		return c.AgentV3Stream(a, body, modelKey)
+	}
+	return c.agentV3Stream(a, body, header)
+}
+
+// ChatBodyHasImages 判断 OpenAI chat 请求体是否含图片 part（T2 一期不支持图片 →
+// 含图请求只能走 T1，严禁静默丢图）。
+func ChatBodyHasImages(body []byte) bool {
+	var obj struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if json.Unmarshal(body, &obj) != nil {
+		return false
+	}
+	for _, m := range obj.Messages {
+		for _, part := range agentV3ContentParts(m["content"]) {
+			if _, isImg := agentV3PartImageURL(part); isImg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) agentV3Stream(a *auth.Auth, body []byte, header time.Duration) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	encBody, pin, requestedAt, encErr := EncryptChatBody(body)
 	if encErr != nil {
