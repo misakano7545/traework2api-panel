@@ -79,6 +79,10 @@ type Config struct {
 	StateFile          string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
 	DefaultModel string `json:"default_model"` // "glm-5.2"
+	// ForceTransport 临时测试开关（M1）："t2" = 强制所有对话走内置 agent-v3 传输
+	// （POST /api/agent/v3/create_agent_task）；""/"t1" = 默认 T1（llm_utils_chat）。
+	// M2 由 t2_fallback_enabled + 熔断自动路由取代。热生效。
+	ForceTransport string `json:"force_transport"`
 
 	Cooldown struct {
 		// PlanCredit trae 扩展：1005 权益不足的硬冷却时长（wb 固定成"到次日 04:00"，没有键）。
@@ -897,6 +901,12 @@ func (c *Config) normalize() error {
 	}
 	if err := validateEgressProxies(c.Egress.Proxies); err != nil {
 		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ForceTransport)) {
+	case "", "t1", "t2":
+		c.ForceTransport = strings.ToLower(strings.TrimSpace(c.ForceTransport))
+	default:
+		return fmt.Errorf("force_transport: 未知取值 %q（只认 \"\"/t1/t2）", c.ForceTransport)
 	}
 	return c.normalizePrompt()
 }

@@ -320,6 +320,9 @@ func hasUserIDKey(obj map[string]any) bool {
 	return strOrEmpty(obj["user_id"]) != ""
 }
 
+// IsDerived 判断会话键是否为内容派生键（d- 前缀）；显式客户端键返回 false。
+func IsDerived(key string) bool { return strings.HasPrefix(key, derivedKeyPrefix) }
+
 // deriveKey 从内容派生稳定会话键：SHA-256(system 文本 + 首条 user 文本) 前 16 字节。
 // 取不到任何用户文本（纯图片等）→ 空串，退回普通轮换。
 //

@@ -331,7 +331,15 @@ func appendUnique(xs []string, v string) []string {
 // AggregateStat 同 Aggregate，另外回传下发给客户端的统计（含上游 metadata
 // 里的 session_id，供计费账单回查使用）。
 func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
-	br := bufio.NewReaderSize(r, 64*1024)
+	return aggregateStatDec(NewSOLODecoder(r))
+}
+
+// AggregateDecoderStat 同 AggregateStat，事件源为统一 EventDecoder（T2 路径用）。
+func AggregateDecoderStat(dec EventDecoder) (map[string]any, *StreamStat, error) {
+	return aggregateStatDec(dec)
+}
+
+func aggregateStatDec(dec EventDecoder) (map[string]any, *StreamStat, error) {
 	var (
 		id           string
 		content      strings.Builder
@@ -344,13 +352,12 @@ func AggregateStat(r io.Reader) (map[string]any, *StreamStat, error) {
 		sessionID    string
 		sessionIDs   []string
 	)
-	st := &sseState{}
 	for {
-		line, err := sseLine(br)
+		ev, err := dec.Next()
 		if err != nil && err != io.EOF {
 			return nil, nil, err
 		}
-		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
+		if ev != nil {
 			switch ev.Event {
 			case "metadata":
 				if ev.SessionID != "" {
@@ -783,8 +790,18 @@ func StreamWithErrorModel(w http.ResponseWriter, r io.Reader, onErr func(*SOLOSt
 	return streamOpts(w, r, onErr, stat, model)
 }
 
-// streamOpts Stream 的可选参数版本。
+// StreamDecoderWithErrorModel 同 StreamWithErrorModel，但事件源为统一 EventDecoder（T2 路径用）。
+func StreamDecoderWithErrorModel(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
+	return streamOptsDec(w, dec, onErr, stat, model)
+}
+
+// streamOpts Stream 的可选参数版本（T1：包一层 SOLO 解码器）。
 func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
+	return streamOptsDec(w, NewSOLODecoder(r), onErr, stat, model)
+}
+
+// streamOptsDec 统一流消费引擎：从 EventDecoder 读 *SOLOEvent 并写成 OpenAI SSE。
+func streamOptsDec(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
 	// 写出与保活分属两个 goroutine，所以所有写入（含头）走这一把锁串行化；
 	// net/http 的 ResponseWriter 不是并发安全的。
 	var (
@@ -826,15 +843,13 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 		return writeLocked(s)
 	}
 
-	br := bufio.NewReaderSize(r, 64*1024)
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	var pendingUsage map[string]any
 	var lastUsage map[string]any // 已收到的最后一份 token_usage（pendingUsage 会被 writeChunk 消费掉）
 	sawDone := false
-	sawModel := false     // 见过 output 事件（正文/思考/工具任一）
-	sawToolCalls := false // output 里见过工具调用：done 帧据此修正被上游伪装的 finish_reason
-	errSent := false      // 已写过 error 帧：之后再来的 output/done 一律不再写
-	st := &sseState{}
+	sawModel := false          // 见过 output 事件（正文/思考/工具任一）
+	sawToolCalls := false      // output 里见过工具调用：done 帧据此修正被上游伪装的 finish_reason
+	errSent := false           // 已写过 error 帧：之后再来的 output/done 一律不再写
 	tcSent := map[int]tcSeen{} // 已下发的 id/name：上游会把首帧原样重发（见 dedupeToolCallDelta）
 	writeChunk := func(delta map[string]any, finish string) error {
 		chunk := map[string]any{
@@ -961,7 +976,7 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 	}
 
 	for {
-		line, err := sseLine(br)
+		ev, err := dec.Next()
 		if err != nil && err != io.EOF {
 			// 传输层断（上游连接被重置、空闲看门狗掐断、读超时）：直接把错误上抛等于让
 			// 客户端的 SSE 停在半截——既没有 finish_reason 也没有 [DONE]，客户端各自的
@@ -974,7 +989,7 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 			closeTruncated()
 			return lastUsage, err
 		}
-		if ev := scanLine(st, strings.TrimRight(line, "\r\n")); ev != nil {
+		if ev != nil {
 			switch ev.Event {
 			case "metadata":
 				// 上游为本次会话分配的 session_id：账单回查要按它查（见 billing 包）。

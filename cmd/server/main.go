@@ -349,6 +349,7 @@ func main() {
 		StreamMode:              cfg.StreamRecovery.Mode,
 		StreamFirstTokenTimeout: time.Duration(cfg.StreamRecovery.FirstTokenTimeoutMs) * time.Millisecond,
 		StreamMaxAggregateBytes: cfg.StreamRecovery.MaxAggregateBytes,
+		ForceTransport:          cfg.ForceTransport,
 		QuotaTotal:              cfg.KeyQuotaTotalDaily,
 	})
 	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
@@ -435,11 +436,12 @@ func main() {
 			sch.SetCheckinPendingWindow(next.CheckinPendingWindowDur)
 			h.SetFallback(fallbackPolicy(next), graph)
 			h.ApplyRuntime(server.Runtime{
-				DefaultModel: next.DefaultModel,
-				PromptMode:   next.Prompt.Mode,
-				PromptText:   next.PromptText,
-				MaxFunction:  next.Upstream.MaxFunction,
-				APIKey:       next.APIKey,
+				DefaultModel:   next.DefaultModel,
+				PromptMode:     next.Prompt.Mode,
+				PromptText:     next.PromptText,
+				MaxFunction:    next.Upstream.MaxFunction,
+				APIKey:         next.APIKey,
+				ForceTransport: next.ForceTransport,
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外
 			applyUpstream(up, next)

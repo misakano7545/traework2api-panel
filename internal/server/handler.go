@@ -27,6 +27,9 @@ import (
 	"traework2api/internal/usage"
 )
 
+// t2StreamModeWarn 一次性日志：T2 跳过 stream_recovery 聚合/混合模式的提示。
+var t2StreamModeWarn sync.Once
+
 // Config handler 依赖。
 type Config struct {
 	Pool         *pool.Pool
@@ -83,6 +86,10 @@ type Config struct {
 	StreamFirstTokenTimeout time.Duration
 	// StreamMaxAggregateBytes 聚合缓冲上限（0 = 用缺省 64 MiB）。
 	StreamMaxAggregateBytes int64
+	// ForceTransport 临时测试开关（M1）："t2" 强制对话/响应请求走内置 agent-v3 传输
+	// （POST /api/agent/v3/create_agent_task）；"" = 默认 T1（llm_utils_chat）。
+	// M2 接入熔断自动路由后由 t2_fallback_enabled + 熔断路由取代。
+	ForceTransport string
 	// 冷却/熔断/在途等池参数不在这里：它们在 pool.Limits（pool.ApplyLimits 热改），
 	// 由 pool 自己持有，避免"参数在 handler、执行在 pool"的两处漂移。
 }
@@ -143,6 +150,9 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = upstream.DefaultConfigName
 	}
+	if cfg.StreamMaxAggregateBytes <= 0 {
+		cfg.StreamMaxAggregateBytes = 64 << 20 // 兜底缺省 64 MiB（与 config.normalize 一致）
+	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}}
 	if cfg.Billing != nil {
 		// 回查名额：够用又不至于把上游打满。0/负值退回缺省。
@@ -198,6 +208,8 @@ type Runtime struct {
 	MaxFunction string
 	// APIKey 空 = 不鉴权。整份 Runtime 一起套用，所以"面板里把密钥清空"也能立即生效。
 	APIKey string
+	// ForceTransport M1 临时测试开关（""/"t1" = T1，"t2" = 强制 T2）；热生效。
+	ForceTransport string
 	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
 	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
 	// 为空 = 退回单 APIKey 的老行为（含「都不配 = 不鉴权」）。
@@ -254,6 +266,7 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.PromptMode, h.cfg.PromptText = rt.PromptMode, rt.PromptText
 	h.cfg.MaxFunction = rt.MaxFunction
 	h.cfg.APIKey = rt.APIKey
+	h.cfg.ForceTransport = rt.ForceTransport
 	// 多密钥：面板保存配置时一并套用（与 api_key 同一条路，热生效）。
 	// 注意 Keys 用「传了就覆盖」而不是「非空才覆盖」：否则面板上清空 Keys、
 	// 退回单密钥这条路径永远走不通。
@@ -272,6 +285,8 @@ func (h *Handler) runtime() Runtime {
 		PromptText:   h.cfg.PromptText,
 		MaxFunction:  h.cfg.MaxFunction,
 		APIKey:       h.cfg.APIKey,
+		// ForceTransport 一起读回：ApplyRuntime 写了不读等于开关失效。
+		ForceTransport: h.cfg.ForceTransport,
 		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
 		// authOK 拿到的永远是空表 → 配额静默失效（这是实现时真踩到的）。
 		Keys:  h.cfg.Keys,
@@ -1399,7 +1414,60 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 	}
 
 	attemptStart := time.Now()
-	rc, status, respBody, terr := h.cfg.Upstream.ChatStream(acct, body)
+	var (
+		rc       io.ReadCloser
+		status   int
+		respBody []byte
+		terr     error
+		t2req    *upstream.AgentV3Request
+	)
+	isT2 := strings.EqualFold(strings.TrimSpace(h.runtime().ForceTransport), "t2")
+	if isT2 {
+		// M1 临时测试开关 force_transport=t2：改走内置 agent-v3（create_agent_task）。
+		// body 是 buildOutboundBody 后的出站 OpenAI 方言报文体：messages/tools 原样可用；
+		// 模型键取 peek.Model（裸 config_name，与 sidecar 的 MODEL_KEY 同口径）；
+		// effort 沿用 sidecar 口径（显式 reasoning_effort 优先，否则 -max/__max → extra_high）。
+		payload := map[string]any{}
+		if jerr := json.Unmarshal(body, &payload); jerr != nil {
+			// 本地出站体解析失败与账号无关：ErrNone 让外层直接终止，不换号、不罚号、
+			// 也不把失败记到随机选中的 acct.UID 账上。
+			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway,
+				Msg: "agent-v3: outbound body is not a JSON object"}
+		}
+		eff := upstream.AgentV3Effort(shown, payload)
+		if eff != "extra_high" {
+			if m, ok := payload["model"].(string); ok && m != "" {
+				if e2 := upstream.AgentV3Effort(m, payload); e2 == "extra_high" {
+					eff = e2
+				}
+			}
+		}
+		// ExplicitSession 只收客户端显式会话标识：sessKey 可能是本地内容派生键（d- 前缀），
+		// 直接喂给 agent-v3 会让不同对话撞同一个 conversation_id；派生路径交给
+		// BuildAgentV3Request 按首条用户消息自行推导稳定 UUID。
+		explicitSess := ""
+		if sessKey != "" && !session.IsDerived(sessKey) {
+			explicitSess = sessKey
+		}
+		av3, berr := upstream.BuildAgentV3Request(acct, payload, upstream.AgentV3Options{
+			ModelKey:        peek.Model,
+			Effort:          eff,
+			ExplicitSession: explicitSess,
+		})
+		if berr != nil {
+			var ae *upstream.AgentV3Error
+			if errors.As(berr, &ae) {
+				// 本地不可表达（一期含图等）：请求级 400，不罚号、不换号、不记账号失败账。
+				return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadRequest, Msg: ae.Msg}
+			}
+			// 本地模板/序列化异常：同样与账号无关（ErrNone），避免被外层当 ErrServer 换号罚号。
+			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway, Msg: berr.Error()}
+		}
+		t2req = av3
+		rc, status, respBody, terr = h.cfg.Upstream.AgentV3Stream(acct, av3.Body, peek.Model)
+	} else {
+		rc, status, respBody, terr = h.cfg.Upstream.ChatStream(acct, body)
+	}
 	if terr != nil {
 		_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 		// 本机出口速率闸挡住：这是**我们自己的限速**，既不是账号的问题也不是上游故障。
@@ -1425,7 +1493,12 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 成功后才合成 SSE 下发。断流/流内错误都发生在下发之前 → 可以无损换号。
 		// 代价是 TTFT 变成完整回答耗时，默认关闭。
 		// 纯聚合：直接攒完再下发。
-		if h.cfg.StreamMode == "aggregate" {
+		if isT2 && (h.cfg.StreamMode == "aggregate" || h.cfg.StreamMode == "hybrid") {
+			t2StreamModeWarn.Do(func() {
+				log.Printf("[agent-v3] T2 暂未接入 stream_recovery.mode=%s，先按直通流式处理（M1 已知限制）", h.cfg.StreamMode)
+			})
+		}
+		if !isT2 && h.cfg.StreamMode == "aggregate" {
 			// 聚合期间整条回答还没生成完，客户端会静默十几秒。补注释帧保活，
 			// 否则 Codex/ZCode 这类客户端会以为连接僵死而主动断开
 			// （headKeepaliveInterval 当初就是为同一个原因加的）。
@@ -1438,7 +1511,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		//   「已缓冲 + 剩余」，下游 ContinueReader 照常工作）；
 		//   迟迟不来 → 此时客户端一个字节都还没收到，转聚合以保留换号能力。
 		// 关键：不重发请求，预读到的字节原样交给下游继续消费。
-		if h.cfg.StreamMode == "hybrid" {
+		if !isT2 && h.cfg.StreamMode == "hybrid" {
 			pf := upstream.PrefetchFirstToken(rc, h.cfg.StreamFirstTokenTimeout, h.cfg.StreamMaxAggregateBytes)
 			if pf.Err != nil || pf.TimedOut {
 				// 超时或预读失败：转聚合（失败时聚合侧会立刻报错 → 换号）。
@@ -1449,11 +1522,9 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
-		h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
-		// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
-		// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；
-		// 续写失败/显式限额/工具分片 → 自动降级为旧行为（截断终态）。
-		cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
+		if !isT2 {
+			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+		}
 		// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 		streamErr := false
 		stat := &upstream.StreamStat{}
@@ -1471,12 +1542,27 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 				}
 			}
 		}
-		usg, serr := upstream.StreamWithErrorModel(w, cont, func(se *upstream.SOLOStreamError) {
+		onErr := func(se *upstream.SOLOStreamError) {
 			streamErr = true
 			h.handleStreamError(acct.UID, peek.Model, se, bl)
-		}, stat, shown)
-		cont.Close()
-		rc.Close()
+		}
+		var usg map[string]any
+		var serr error
+		if isT2 {
+			// T2：agent-v3 SSE → 统一 EventDecoder → 同一套 OpenAI SSE / 记账引擎。
+			// 不包 ContinueReader：agent-v3 是 128k 输出，没有 SOLO 32000 硬截断。
+			dec := upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
+			usg, serr = upstream.StreamDecoderWithErrorModel(w, dec, onErr, stat, shown)
+			_ = dec.Close() // 关闭 rc
+		} else {
+			// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
+			// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；
+			// 续写失败/显式限额/工具分片 → 自动降级为旧行为（截断终态）。
+			cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
+			usg, serr = upstream.StreamWithErrorModel(w, cont, onErr, stat, shown)
+			cont.Close()
+			rc.Close()
+		}
 		if tr != nil {
 			tr.ToolCalls = stat.ToolCalls
 		}
@@ -1486,6 +1572,16 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		if errors.Is(serr, upstream.ErrEmptyStream) {
 			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 			return false, serr
+		}
+		// T2 流在 turn_completion 前中断但已有正文：streamOptsDec 已补 finish_reason=length
+		// 终态并写出了数据帧（响应已提交）→ 只能就地收尾，绝不能换号（换号会往同一条
+		// 已提交的 200 流里再拼一套帧）。usage 按失败记。
+		if errors.Is(serr, upstream.ErrAgentV3Truncated) {
+			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, usg, tr)
+			if sessKey != "" && h.cfg.Session != nil {
+				h.cfg.Session.Unbind(sessKey)
+			}
+			return true, nil
 		}
 		// 首包门（照 agent2api forward.rs 的 prefetch_head）：流内错误落在第一帧、
 		// 一个字节都还没写出时，solosse 只把它交回来、不写下发 —— 这次尝试对客户端
@@ -1515,6 +1611,10 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 当判据又会把「正文完整但没给 usage」的回复记成失败并解绑会话粘性。
 		ok := serr == nil && !streamErr
 		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
+		if ok && isT2 {
+			// T2 首事件可能是裸 JSON 错误（4011/1005）或空流，成功必须等整条流确认没有流内错误。
+			h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+		}
 		if ok {
 			// 池级 4011 短熔断：完整成功（流走完且无流内错误）→ 让 HALF_OPEN 探测收敛 CLOSED。
 			if h.cfg.PoolCircuit != nil {
@@ -1542,15 +1642,26 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		return true, nil
 	}
 
-	// 非流式也走续写器：`Aggregate` 的 finish_reason 初值就是 "stop"，且它没有
-	// 「见过 done 吗」的概念 —— 上游干净 EOF 不给 done、或撞 cap 假报 stop 时，
-	// 非流式会把半个回答当完整答复写回（流式那侧的三种救援一个都不生效）。
-	// ContinueReader 产出的是 SOLO SSE，Aggregate 正好吃这个格式；它补的
-	// done{"finish_reason":"length"} 会被聚合成 length，客户端据此知道输出被截断。
-	cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
-	resp, stat, err := upstream.AggregateStat(cont)
-	cont.Close()
-	rc.Close() // 已完全消费，立即释放上游连接（防轮转 continue 泄漏 body）
+	var (
+		resp map[string]any
+		stat *upstream.StreamStat
+	)
+	if isT2 {
+		// T2 非流式：agent-v3 事件解码器聚合（同一个字节上限 StreamMaxAggregateBytes）。
+		dec := upstream.NewAgentV3Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes), t2req.AllowedNames)
+		resp, stat, err = upstream.AggregateDecoderStat(dec)
+		_ = dec.Close()
+	} else {
+		// 非流式也走续写器：`Aggregate` 的 finish_reason 初值就是 "stop"，且它没有
+		// 「见过 done 吗」的概念 —— 上游干净 EOF 不给 done、或撞 cap 假报 stop 时，
+		// 非流式会把半个回答当完整答复写回（流式那侧的三种救援一个都不生效）。
+		// ContinueReader 产出的是 SOLO SSE，Aggregate 正好吃这个格式；它补的
+		// done{"finish_reason":"length"} 会被聚合成 length，客户端据此知道输出被截断。
+		cont := upstream.NewContinueReader(h.cfg.Upstream, acct, body, rc)
+		resp, stat, err = upstream.AggregateStat(cont)
+		cont.Close()
+		rc.Close() // 已完全消费，立即释放上游连接（防轮转 continue 泄漏 body）
+	}
 	if err != nil {
 		var se *upstream.SOLOStreamError
 		if errors.As(err, &se) {
@@ -1560,8 +1671,8 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			h.handleStreamError(acct.UID, peek.Model, se, bl)
 			return false, err
 		}
-		if errors.Is(err, upstream.ErrEmptyStream) {
-			// 同上：空转可换号重试，但不算账号故障（不 NoteError）。
+		if errors.Is(err, upstream.ErrEmptyStream) || errors.Is(err, upstream.ErrAgentV3Truncated) {
+			// 同上：空转/未收尾可换号重试，但不算账号故障（不 NoteError）。
 			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
 			return false, err
 		}
