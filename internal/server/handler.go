@@ -30,6 +30,7 @@ import (
 // Config handler 依赖。
 type Config struct {
 	Pool         *pool.Pool
+	PoolCircuit  *PoolCircuitBreaker // 池级 4011 短熔断；nil = 不启用（测试零影响）
 	Upstream     *upstream.Client
 	APIKey       string        // 空 = 不鉴权
 	MaxRotate    int           // 单请求最多换号次数，默认 3
@@ -1026,6 +1027,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	setTraceModel()
 	peek.Model = configName
 
+	// 池级 4011 短熔断入口闸（2026-12-22）：在选号 / 并发闸 / 排队之前判定。
+	// 熔断打开时立刻 503 + Retry-After，上层（Magpie order 组）毫秒级切到备用通道。
+	cd := h.cfg.PoolCircuit.Begin(configName)
+	if !cd.Allow {
+		h.writeCircuitOpen(w, cd, configName)
+		return
+	}
+	circuitProbe := cd.Probe
+	if circuitProbe {
+		// HALF_OPEN 单飞探测：本次请求最多试 1 个号，失败不连撞。
+		defer h.cfg.PoolCircuit.ReleaseProbe(configName)
+	}
+	maxRotate := h.cfg.MaxRotate
+	if circuitProbe && maxRotate > 1 {
+		maxRotate = 1
+	}
+
 	// 出站报文一律从**入站原始 body** 构造：换区时会用同一份 origBody 重建，
 	// 不在上一轮出站结果上叠加（槽位/通道/function 都是地区相关的）。
 	// 显式拷贝一份：即使某个改写函数复用了底层数组，也不会污染重建源。
@@ -1119,7 +1137,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		capacityErr = nil
 		noHealthy := false
 		var hopErr error
-		for i := 0; i < h.cfg.MaxRotate; i++ {
+		for i := 0; i < maxRotate; i++ {
 			// 按地区 + 按模型选号：国际版模型只有国际号能做，反之亦然；
 			// 该号刚在这个模型上吃过 429 的也跳过（上游 429 只限一个模型）。
 			acct, release, acqErr := h.acquireAccount(r.Context(), tried, hopSess, tgt.realm, tgt.model)
@@ -1159,6 +1177,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err != nil {
+				// 池级 4011 短熔断：旁路记录 4011（不改变下面原有换号/记账逻辑）。
+				// 注意 *upstream.SOLOStreamError 已在 attempt 内的 onErr 回调
+				// （handleStreamError）记过一次；这里只补未经过回调的 HTTP 级错误，
+				// 避免同一尝试双计数导致 HALF_OPEN 探测失败连升两档。
+				if h.cfg.PoolCircuit != nil && circuitErrIs4011(err) {
+					var seCounted *upstream.SOLOStreamError
+					if !(errors.As(err, &seCounted) && seCounted.Code == 4011) {
+						h.cfg.PoolCircuit.Record4011(hopPeek.Model, acct.UID)
+					}
+				}
 				// 本机出口速率闸挡住：**立刻停，不换号、不换区**。
 				// 令牌是出口级的，换哪个号都要等同一个桶，继续轮转只会
 				// 把剩下的号各等 30s（复审 P1-1：原先会一路轮转到底，最后
@@ -1488,6 +1516,10 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		ok := serr == nil && !streamErr
 		scope := h.noteUsage(acct.UID, peek.Model, attemptStart, ok, usg, tr)
 		if ok {
+			// 池级 4011 短熔断：完整成功（流走完且无流内错误）→ 让 HALF_OPEN 探测收敛 CLOSED。
+			if h.cfg.PoolCircuit != nil {
+				h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+			}
 			// 完整成功（流走完且没有流内错误）才结算延迟归因：半截流不算反例。
 			h.settleBlame(bl, acct.UID, peek.Model, tr)
 			// 缓存命中回填：只有成功且有 usage 才查（失败轮没有账单）。
@@ -1522,9 +1554,10 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 	if err != nil {
 		var se *upstream.SOLOStreamError
 		if errors.As(err, &se) {
-			// 流内错误与 HTTP 级错误走同一张分类表（noteFailure），避免两处口径漂移。
+			// 流内错误与 HTTP 级错误走同一张分类表（handleStreamError→noteFailure），
+			// 同时由 handleStreamError 统一记池级 4011 熔断，避免与旋转循环双计数。
 			_ = h.noteUsage(acct.UID, peek.Model, attemptStart, false, nil, tr)
-			h.noteFailure(acct.UID, peek.Model, se.Kind(), bl)
+			h.handleStreamError(acct.UID, peek.Model, se, bl)
 			return false, err
 		}
 		if errors.Is(err, upstream.ErrEmptyStream) {
@@ -1538,6 +1571,9 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 	}
 	h.settleBlame(bl, acct.UID, peek.Model, tr)
 	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	if h.cfg.PoolCircuit != nil {
+		h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+	}
 	if tr != nil {
 		tr.ToolCalls = toolCallCount(resp)
 	}
@@ -1605,6 +1641,9 @@ func (h *Handler) attemptAggregated(ctx context.Context, w http.ResponseWriter, 
 	usg := usageOf(resp)
 	h.settleBlame(bl, acct.UID, peek.Model, tr)
 	h.cfg.Pool.NoteSuccessModel(acct.UID, peek.Model)
+	if h.cfg.PoolCircuit != nil {
+		h.cfg.PoolCircuit.RecordSuccess(peek.Model)
+	}
 	// 聚合 SSE 的 credit 必须在收尾 chunk 写出前补进 usage：挂到 stat 钩子，
 	// 由 StreamAggregated 在收尾帧前回调（有界 400ms）。
 	var aggTC billing.TurnCredit
@@ -1721,6 +1760,10 @@ func (h *Handler) billingSessionID(body []byte, upstreamSessionID string) string
 // 与 HTTP 级错误同一张分类表：Kind() 现在能区分「模型/参数问题」（ErrNone，不记账）
 // 与「限流/会话失效/服务端」，所以不再需要"一律按罚号计数"的粗口径。
 func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamError, bl *blameLedger) {
+	// 池级 4011 短熔断：流内 error 帧（含已下发数据、外层循环不再换号的情况）也要计数。
+	if h.cfg.PoolCircuit != nil && se != nil && se.Code == 4011 {
+		h.cfg.PoolCircuit.Record4011(model, uid)
+	}
 	h.noteFailure(uid, model, se.Kind(), bl)
 }
 

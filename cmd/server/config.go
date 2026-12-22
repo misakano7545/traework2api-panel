@@ -279,6 +279,18 @@ type Config struct {
 		// 显式 true 才启用；热项，走 SetAsyncStateSave 两态设置（不进 ApplyLimits）。
 		// 关键状态（人工权重/删号/禁用/暂停/清冷却）在开启后仍同步落盘。
 		AsyncStateSave bool `json:"async_state_save"`
+		// ── 池级 4011 短熔断（2026-12-22）──────────────────────────────
+		// 4011 端点级群体限流（llm_utils_chat 被拒、agent-v3 仍通）爆发时，
+		// 60s 窗内 >= PoolCircuitThreshold 个不同账号撞 4011 → 该模型入口直接
+		// 503 + Retry-After（让 Magpie 毫秒级切 agent-v3 备腿），保住幸存号不被
+		// 连续 MaxRotate=3 打穿进 2h 冷却。到期被动单飞探测，阶梯 10m→20m→40m→60m。
+		// 缺省 true（键缺席=开，旧配置文件升级即启用；显式 false 才关）。热生效。
+		PoolCircuitEnabled *bool `json:"pool_circuit_enabled,omitempty"`
+		// PoolCircuitThreshold 触发 OPEN 的不同账号数。<=0 取缺省 4
+		// （单请求 MaxRotate=3 最多撞 3 个号，4 可避免单次异常误触发）。
+		PoolCircuitThreshold int `json:"pool_circuit_threshold,omitempty"`
+		// PoolCircuitWindow 4011 观察窗（如 "60s"）。空/<=0 取缺省 60s。
+		PoolCircuitWindow string `json:"pool_circuit_window,omitempty"`
 	} `json:"pool"`
 
 	// Egress 出口回退有向图（方案 E，2026-12-07）。
@@ -369,16 +381,17 @@ type Config struct {
 	PromptText string `json:"-"`
 
 	// 解析后
-	PlanCreditDur       time.Duration `json:"-"`
-	SoftRateDur         time.Duration `json:"-"`
-	SoftRateMaxDur      time.Duration `json:"-"`
-	BreakerCooldownDur  time.Duration `json:"-"`
-	QueueWaitDur        time.Duration `json:"-"` // pool.queue_wait 解析结果
-	BreakerCooldownMaxD time.Duration `json:"-"`
-	DegradeCooldownDur  time.Duration `json:"-"`
-	DegradeCooldownMaxD time.Duration `json:"-"`
-	SessionTTL          time.Duration `json:"-"`
-	SessionGCInterval   time.Duration `json:"-"`
+	PlanCreditDur        time.Duration `json:"-"`
+	SoftRateDur          time.Duration `json:"-"`
+	SoftRateMaxDur       time.Duration `json:"-"`
+	BreakerCooldownDur   time.Duration `json:"-"`
+	QueueWaitDur         time.Duration `json:"-"` // pool.queue_wait 解析结果
+	PoolCircuitWindowDur time.Duration `json:"-"` // pool.pool_circuit_window 解析结果
+	BreakerCooldownMaxD  time.Duration `json:"-"`
+	DegradeCooldownDur   time.Duration `json:"-"`
+	DegradeCooldownMaxD  time.Duration `json:"-"`
+	SessionTTL           time.Duration `json:"-"`
+	SessionGCInterval    time.Duration `json:"-"`
 	// SessionIdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
 	SessionIdleTTL    time.Duration `json:"-"`
 	BalanceRefreshInt time.Duration `json:"-"` // 0 = 不启动（enabled=false）
@@ -737,6 +750,16 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("pool.queue_wait must be >= 0")
 		}
 		c.QueueWaitDur = d
+	}
+	if w := strings.TrimSpace(c.Pool.PoolCircuitWindow); w != "" {
+		d, err := time.ParseDuration(w)
+		if err != nil {
+			return fmt.Errorf("pool.pool_circuit_window: %w", err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("pool.pool_circuit_window must be > 0")
+		}
+		c.PoolCircuitWindowDur = d
 	}
 	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
 	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成

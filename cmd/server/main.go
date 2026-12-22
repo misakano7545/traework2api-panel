@@ -306,8 +306,29 @@ func main() {
 		CheckinPendingWindow:   cfg.CheckinPendingWindowDur,
 	})
 
+	poolCircuitEnabled := cfg.Pool.PoolCircuitEnabled == nil || *cfg.Pool.PoolCircuitEnabled
+	var poolCircuit *server.PoolCircuitBreaker
+	if poolCircuitEnabled {
+		cc := server.CircuitConfig{
+			Enabled:   true,
+			Threshold: cfg.Pool.PoolCircuitThreshold,
+			Window:    cfg.PoolCircuitWindowDur,
+		}
+		if cc.Threshold <= 0 {
+			cc.Threshold = 4
+		}
+		if cc.Window <= 0 {
+			cc.Window = 60 * time.Second
+		}
+		poolCircuit = server.NewPoolCircuitBreaker(&cc)
+		log.Printf("[pool-circuit] 池级 4011 短熔断启用：threshold=%d window=%v levels=10m/20m/40m/60m", cc.Threshold, cc.Window)
+	} else {
+		log.Printf("[pool-circuit] 池级 4011 短熔断已禁用（pool_circuit_enabled=false）")
+	}
+
 	h := server.NewHandler(server.Config{
 		Pool:                    p,
+		PoolCircuit:             poolCircuit,
 		Upstream:                up,
 		APIKey:                  cfg.APIKey,
 		DefaultModel:            cfg.DefaultModel,
