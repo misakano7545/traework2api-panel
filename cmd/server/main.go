@@ -109,6 +109,7 @@ func applyUpstream(up *upstream.Client, c *Config) {
 	// 所以这里只 SetRate，不涉及指针替换，也没有并发创建问题。
 	// egress_rpm=0 时 SetRate 关闸（Enabled()==false，Transport 直接放行）。
 	up.SetEgressRate(c.Pool.EgressRPM, c.Pool.EgressBurst)
+	up.PlainChatBody = c.Upstream.PlainChatBody
 	upstream.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	upstream.SetDevice(c.Upstream.DeviceBrand, c.Upstream.OsVersion)
 	// TLS 指纹：空 = 内置默认（chrome_133）。值非法只记日志不拦启动 ——
