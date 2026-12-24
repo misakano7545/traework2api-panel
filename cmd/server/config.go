@@ -129,6 +129,8 @@ type Config struct {
 		// HostDiscovery 是否按 TNC 域名下发自动跟进 agent 基址（默认开，见
 		// internal/upstream/domains.go）。关掉 = 只用 agent_host / 内置常量。
 		HostDiscovery bool `json:"host_discovery"`
+		// PlainChatBody 使用上游文档化的明文 JSON 兼容路径；默认 false = 客户端同款加密。
+		PlainChatBody bool `json:"plain_chat_body"`
 		// HostDiscoveryHours 自动跟进的刷新周期（小时，默认 6）。改了需重启（ticker 启动时定）。
 		HostDiscoveryHours int `json:"host_discovery_hours"`
 		// AgentHost / AgentHostIntl 显式钉死 agent 基址。**优先级以实现为准**：自动发现出来的

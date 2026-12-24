@@ -229,6 +229,25 @@ func TestChatStreamSendsHeadersAndRewritesBody(t *testing.T) {
 	}
 }
 
+func TestChatStreamPlainCompatibilityMode(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(body, []byte(`"stream":true`)) {
+			t.Errorf("body not rewritten: %s", body)
+		}
+		if r.Header.Get("X-Request-Pin") != "" || r.Header.Get("X-Requested-At") != "" {
+			t.Error("明文请求不能附带密文 pin/at 请求头")
+		}
+		return jsonResp(200, `{"ok":true}`), nil
+	})
+	c.PlainChatBody = true
+	rc, status, _, err := c.ChatStream(&auth.Auth{AccessToken: "at"}, []byte(`{"model":"glm-5.2","messages":[]}`))
+	if err != nil || status != 200 {
+		t.Fatalf("chat: status=%d err=%v", status, err)
+	}
+	rc.Close()
+}
+
 func TestChatStreamUsesDedicatedStreamClient(t *testing.T) {
 	// StreamHTTP 优先于 HTTP 被 ChatStream 使用（无总超时的长 SSE 流客户端）。
 	c := testClient(func(r *http.Request) (*http.Response, error) {
