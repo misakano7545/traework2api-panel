@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/base64"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -118,7 +119,7 @@ func TestM4T2FirstRoutesToT2(t *testing.T) {
 	}
 }
 
-// M4：t2_first 下 T2 首包前 4011 → 同号切 T1 兜底，客户端零感知。
+// M4：t2_first 下 T2 首包前 4011 → 同号换盐重试一次 T2，仍 4011 再切 T1 兜底。
 func TestM4T2FailoverToT1SameRequest(t *testing.T) {
 	now := time.Unix(1797900000, 0)
 	h, n1, n2 := t2TestHandler(t, &now,
@@ -133,8 +134,9 @@ func TestM4T2FailoverToT1SameRequest(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "你好") {
 		t.Fatalf("应由 T1 兜底: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 1 || b != 1 {
-		t.Fatalf("calls t1=%d t2=%d want 1/1", a, b)
+	// T2 撞两次 4011（首试 + 同号换盐重试一次，trae2api-hub #41/#42），再切 T1。
+	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 1 || b != 2 {
+		t.Fatalf("calls t1=%d t2=%d want 1/2", a, b)
 	}
 }
 
@@ -159,8 +161,8 @@ func TestM4ExcludeModelGoesT1(t *testing.T) {
 	}
 }
 
-// M4：含图请求在 t2_first 下也硬走 T1（不静默丢图）。
-func TestM4ImagesForceT1(t *testing.T) {
+// M4：含图请求（自图片上传链路接入后）在 t2_first 下走 T2，不再被强制 T1。
+func TestM4ImagesGoT2WithUpload(t *testing.T) {
 	now := time.Unix(1797900000, 0)
 	h, n1, n2 := t2TestHandler(t, &now,
 		func() t2Reply { return t2Reply{status: 200, body: m4T1SSE, stream: true} },
@@ -169,14 +171,15 @@ func TestM4ImagesForceT1(t *testing.T) {
 			c.TransportPriority = TransportPriorityT2First
 			c.T2Models = []string{"*"}
 		})
-	body := `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}`
+	imgB64 := base64.StdEncoding.EncodeToString([]byte("fakepng"))
+	body := `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + imgB64 + `"}}]}]}`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, t2ChatRequest(body))
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 1 || b != 0 {
-		t.Fatalf("含图必须走 T1：t1=%d t2=%d", a, b)
+	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 0 || b != 1 {
+		t.Fatalf("含图应走 T2：t1=%d t2=%d", a, b)
 	}
 }
 

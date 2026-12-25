@@ -41,6 +41,11 @@ import (
 // EpAgentV3Task agent-v3 create_agent_task 端点（POST，SSE）。
 const EpAgentV3Task = "/api/agent/v3/create_agent_task"
 
+// EpAgentV3Interrupt 取消未完成 agent-v3 任务的端点（POST，明文 JSON {"task_id": ...}）。
+// 官方客户端点「停止」时发它；流在 task_created 之后被打断时调一次，上游任务才不会
+// 继续占着该账号的并发、继续烧积分（trae2api-hub v1.15.0 同款）。
+const EpAgentV3Interrupt = "/api/agent/v3/interrupt"
+
 // agentV3Profile.json（go:embed）：
 //
 //	headers   —— 客户端版本/tag（Python CLIENT_VERSION=3.4.38 / CODE=20261124）
@@ -236,13 +241,48 @@ func agentV3PartImageURL(part any) (string, bool) {
 
 var errAgentV3ImagesUnsupported = &AgentV3Error{Msg: "agent-v3 transport 一期不支持图片（仅纯文本）；请改走 T1（llm_utils_chat）或去除图片"}
 
-// FlattenAgentV3Messages 把 OpenAI messages 压成单一 user_input prompt
-// （移植 Python flatten_messages）。system/developer 合并为 systemPrompt。
-// 一期：任何消息里出现图片 part 都显式报 *AgentV3Error（绝不静默丢图）。
+// AgentV3ImageUploader 把当前轮图片原始字节上传成上游 image_id（trae2api-hub 同款链路，
+// 实现见 agent_v3_images.go:Client.UploadImage）。nil = 不支持图片（含图请求显式报错）。
+type AgentV3ImageUploader func(data []byte, mime string) (imageID string, err error)
+
+// FlattenAgentV3Messages 把 OpenAI messages 压成单一 user_input prompt（移植 Python
+// flatten_messages）。system/developer 合并为 systemPrompt；不支持图片：任何消息里出现
+// 图片 part 都显式报 *AgentV3Error（绝不静默丢图）。
 func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err error) {
+	p, sys, _, err := flattenAgentV3(messages, nil, AgentV3MaxImageBytes, AgentV3MaxTotalImageBytes)
+	return p, sys, err
+}
+
+// flattenAgentV3 是 flatten 的完整版：upload != nil 时支持图片（当前轮上传 + [Image #N]
+// 标记，历史轮次留占位符、不重传）；返回本次需要附带的 image_id 列表。
+func flattenAgentV3(messages []any, upload AgentV3ImageUploader, imageLimit, totalLimit int) (prompt, systemPrompt string, imageIDs []string, err error) {
 	if messages == nil {
-		return "", "", agentV3Err("messages must be an array")
+		return "", "", nil, agentV3Err("messages must be an array")
 	}
+	if imageLimit <= 0 {
+		imageLimit = AgentV3MaxImageBytes
+	}
+	if totalLimit <= 0 {
+		totalLimit = AgentV3MaxTotalImageBytes
+	}
+	// 只有「末尾连续的一串 user 消息」算当前轮（trae2api-hub flatten_messages 同判据）：
+	// 只有当前轮的图才上传；更早轮次/assistant/tool 里的图换成占位符，避免模型把旧截图
+	// 当新附件（也避免每轮重复上传同一张图）。
+	turnStart := len(messages)
+	if n := len(messages); n > 0 {
+		if m, ok := messages[n-1].(map[string]any); ok && strings.EqualFold(strings.TrimSpace(agentV3Str(m["role"])), "user") {
+			turnStart = n - 1
+			for turnStart > 0 {
+				pm, _ := messages[turnStart-1].(map[string]any)
+				if pm != nil && strings.EqualFold(strings.TrimSpace(agentV3Str(pm["role"])), "user") {
+					turnStart--
+					continue
+				}
+				break
+			}
+		}
+	}
+
 	// tool_call id → name（工具结果可读化）
 	callNames := map[string]string{}
 	for _, mi := range messages {
@@ -265,11 +305,40 @@ func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err er
 		}
 	}
 
-	renderParts := func(content any) (string, error) {
+	remaining := totalLimit
+	// renderParts 渲染一条消息的内容；current=true 时其中的图片按当前轮处理（解析 + 上传 + 标记）。
+	renderParts := func(content any, current bool) (string, error) {
 		pieces := make([]string, 0, 4)
 		for _, part := range agentV3ContentParts(content) {
-			if _, isImg := agentV3PartImageURL(part); isImg {
-				return "", errAgentV3ImagesUnsupported
+			if urlv, isImg := agentV3PartImageURL(part); isImg {
+				if upload == nil {
+					return "", errAgentV3ImagesUnsupported
+				}
+				if !current {
+					pieces = append(pieces, HistoricalImagePlaceholder)
+					continue
+				}
+				lim := imageLimit
+				if remaining < lim {
+					lim = remaining
+				}
+				data, mime, _, perr := ParseInlineImage(urlv, lim)
+				if perr != nil {
+					if remaining < imageLimit && strings.Contains(perr.Error(), "size limit") {
+						return "", agentV3Err("agent-v3 image size limit exceeded (request total %d bytes)", totalLimit)
+					}
+					return "", perr
+				}
+				id, uerr := upload(data, mime)
+				if uerr != nil {
+					// 上传失败是运行时错误（不是请求长得不对）：不加 AgentV3Error，
+					// 让调用方按 502 类处理而不是 400。
+					return "", fmt.Errorf("agent-v3 image upload: %w", uerr)
+				}
+				remaining -= len(data)
+				imageIDs = append(imageIDs, id)
+				pieces = append(pieces, fmt.Sprintf("[Image #%d]", len(imageIDs)))
+				continue
 			}
 			if text := agentV3PartText(part); text != "" {
 				pieces = append(pieces, text)
@@ -290,7 +359,7 @@ func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err er
 	blocks := make([]string, 0, len(messages))
 	systemTexts := make([]string, 0, 2)
 	seenNonSystem := false
-	for _, mi := range messages {
+	for idx, mi := range messages {
 		msg, ok := mi.(map[string]any)
 		if !ok {
 			continue
@@ -301,9 +370,9 @@ func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err er
 		}
 		content := msg["content"]
 		if role == "system" || role == "developer" {
-			text, rerr := renderParts(content)
+			text, rerr := renderParts(content, false)
 			if rerr != nil {
-				return "", "", rerr
+				return "", "", nil, rerr
 			}
 			if text != "" {
 				systemTexts = append(systemTexts, text)
@@ -311,9 +380,9 @@ func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err er
 			continue
 		}
 		seenNonSystem = true
-		text, rerr := renderParts(content)
+		text, rerr := renderParts(content, role == "user" && idx >= turnStart)
 		if rerr != nil {
-			return "", "", rerr
+			return "", "", nil, rerr
 		}
 		switch role {
 		case "user":
@@ -368,9 +437,9 @@ func FlattenAgentV3Messages(messages []any) (prompt, systemPrompt string, err er
 		}
 	}
 	if !seenNonSystem || len(blocks) == 0 {
-		return "", "", agentV3Err("messages must contain a non-system message")
+		return "", "", nil, agentV3Err("messages must contain a non-system message")
 	}
-	return strings.Join(blocks, "\n\n"), strings.Join(systemTexts, "\n\n"), nil
+	return strings.Join(blocks, "\n\n"), strings.Join(systemTexts, "\n\n"), imageIDs, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +667,8 @@ type AgentV3Options struct {
 	SessionScope    string    // conversation_id 分域（可空）
 	ExplicitSession string    // 显式 session（空 = 按首条 user 文本派生）
 	ConversationID  string    // 显式指定 conversation_id（空 = 派生）
+	// UploadImage 当前轮图片上传器（nil = 不支持图片：含图请求报 *AgentV3Error）。
+	UploadImage AgentV3ImageUploader
 }
 
 // AgentV3Request 构造好的 create_agent_task 请求。
@@ -667,7 +738,7 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 	if !ok {
 		return nil, agentV3Err("messages must be an array")
 	}
-	prompt, sysPrompt, err := FlattenAgentV3Messages(msgs)
+	prompt, sysPrompt, imageIDs, err := flattenAgentV3(msgs, opts.UploadImage, AgentV3MaxImageBytes, AgentV3MaxTotalImageBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -697,6 +768,11 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 	}
 	userMessages := []any{map[string]any{"type": "text", "text_content": prompt}}
 	queryItems := []any{map[string]any{"type": "text", "data": map[string]any{"content": prompt}}}
+	// 当前轮图片：user_input.messages 用 {"type":"image","image_id":...}，query 同步一份。
+	for _, id := range imageIDs {
+		userMessages = append(userMessages, map[string]any{"type": "image", "image_id": id})
+		queryItems = append(queryItems, map[string]any{"type": "image", "data": map[string]any{"image_id": id}})
+	}
 	queryBytes, err := marshalNoEscape(queryItems)
 	if err != nil {
 		return nil, err
@@ -940,6 +1016,65 @@ func (c *Client) AgentV3StreamWithHeaderTimeout(a *auth.Auth, body []byte, model
 		return c.AgentV3Stream(a, body, modelKey)
 	}
 	return c.agentV3Stream(a, body, header)
+}
+
+// AgentV3Interrupt 尽力取消一个仍在跑的 create_agent_task 任务。
+//
+// 协议（trae2api-hub v1.15.0 trae_agent_v3.py:interrupt_task 实测）：POST
+// {agentBase}/api/agent/v3/interrupt，body 是**明文** JSON {"task_id": ...}，头集与
+// create_agent_task 相同但不带 X-Request-Pin / X-Requested-At（那两个是加密体的配对头）。
+// 超时 3s（官方客户端点停止后不等）；任何失败只回错误，调用方只记日志。
+// 注意：不经过 egress 速率闸（其余请求都在等桶，取消旧任务不该被自己的限速挡住）。
+func (c *Client) AgentV3Interrupt(a *auth.Auth, taskID string) error {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" || a == nil {
+		return nil
+	}
+	body, merr := json.Marshal(map[string]string{"task_id": tid})
+	if merr != nil {
+		return merr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	endpoint := strings.TrimRight(c.agentBaseFor(a), "/") + EpAgentV3Interrupt
+	req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if rerr != nil {
+		return rerr
+	}
+	req.Header = BuildAgentV3Headers(a, "", "")
+	req.Header.Set("Accept", "application/json")
+	if c.t2NormalizeDeviceHeaders.Load() {
+		if dev := req.Header.Get("X-Device-Id"); dev != "" {
+			req.Header.Set("X-Device-Id", NormalizeDeviceID(dev))
+		}
+		if mid := req.Header.Get("X-Machine-Id"); mid != "" {
+			req.Header.Set("X-Machine-Id", NormalizeMachineID(mid))
+		}
+	}
+	c.timeoutMu.RLock()
+	hc := c.HTTP
+	c.timeoutMu.RUnlock()
+	resp, derr := hc.Do(req)
+	if derr != nil {
+		return derr
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("agent-v3 interrupt: upstream %d body=%s", resp.StatusCode, truncate(string(raw), 160))
+	}
+	// 200 也可能带业务码（code 非 0/200）：只记不改行为，返回错误让调用方打一行日志。
+	if len(raw) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil {
+			if code, has := obj["code"]; has && code != nil {
+				if cs := agentV3ToString(code); cs != "" && cs != "0" && cs != "200" {
+					return fmt.Errorf("agent-v3 interrupt: code=%s msg=%s", cs, truncate(agentV3Str(obj["message"]), 120))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ChatBodyHasImages 判断 OpenAI chat 请求体是否含图片 part（T2 一期不支持图片 →

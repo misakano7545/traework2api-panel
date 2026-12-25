@@ -47,10 +47,9 @@ func t2ModelAllowed(model string, list []string) bool {
 // t2CapableFor M4：综合 Runtime 判断某模型是否允许走 T2。
 // 用 t2_models（支持 "*"）+ t2_exclude_models（最高优先）；t2_models 为空时回退旧键
 // t2_fallback_models；两者都空 = 全模型允许（配合 normalize 已把 t2_models 填成 ["*"]）。
+// 含图请求自 M4 图片上传链路接入后照常可走 T2（见 agent_v3_images.go），不再按图挡。
 func t2CapableFor(rt Runtime, model string, hasImages bool) bool {
-	if hasImages {
-		return false
-	}
+	_ = hasImages
 	models := rt.T2Models
 	if len(models) == 0 {
 		models = rt.T2FallbackModels
@@ -1156,11 +1155,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	priority := effectiveTransportPriority(t2rt.TransportPriority, t2rt.T2FallbackEnabled)
 	// 含图只检测一次：跨区换模型时白名单按目标模型重算，但图片是请求本身的属性。
 	hasImages := upstream.ChatBodyHasImages(body)
-	// 含图硬禁 T2（缺口④）：即便 forceT2/t2_only 也不得把图静默丢掉，强制 T1。
-	if hasImages {
-		forceT2 = false
-		priority = TransportPriorityT1Only
-	}
+	// 含图不再强制 T1：T2 已接图片上传链路（get_resource_upload_url → PUT → commit，
+	// 见 agent_v3_images.go）；此前「含图硬禁 T2」是在 T2 不支持图片时的防丢图措施，
+	// 现在 CN 号 T1 全被拒（4011）时带图请求只能靠 T2 活。
 	t2Capable := forceT2 || t2CapableFor(t2rt, configName, hasImages)
 	var cd CircuitDecision
 	if forceT2 {
@@ -1302,7 +1299,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		hopProbe := false
 		if hi > 0 {
 			var hopCD CircuitDecision
-			if forceT2 && !hasImages {
+			if forceT2 {
 				hopCD = h.cfg.PoolCircuit.BeginT(TransportT2, tgt.model)
 			} else {
 				probeOK := len(hopBody) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
@@ -1384,6 +1381,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			probePending = false
 			switched := false
 			t2Probed := false
+			t2SaltRetried := false
 			recordAttempt4011 := func(transport string, e error) {
 				if e == nil || !circuitErrIs4011(e) {
 					return
@@ -1428,6 +1426,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				if done || err == nil {
 					return
+				}
+				// T2 首包前 4011：先同号换盐重试一次（trae2api-hub #41/#42：4011 可能
+				// 绑定 conversation_id，换新盐 = 换新 conversation_id；只一次，防放大）。
+				// 盐已在上面的 recordAttempt4011 里轮换，重进 attempt 就会用新 ID。
+				// 探针不参与（单飞探针只试这一次）；同样吃 attempts 预算。
+				if !t2SaltRetried && attemptTransport == TransportT2 && circuitErrIs4011(err) &&
+					!errors.Is(err, upstream.ErrEgressLimited) && !isRequestLevelError(err) &&
+					!probeThis && attempts < hopMaxRotate {
+					t2SaltRetried = true
+					attempts++
+					done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, TransportT2, false)
+					if done {
+						return
+					}
+					recordAttempt4011(TransportT2, err)
+					if err == nil {
+						return
+					}
 				}
 				// M4 同号切传输（方案 §3.1/§3.3）：首包前撞 4011（单次即切，不等凑 4 号）
 				// 或 HALF_OPEN 探针失败 → 复用当前账号租约立刻改走兜底传输，不换号。
@@ -1792,6 +1808,9 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			Effort:          eff,
 			ExplicitSession: explicitSess,
 			SessionScope:    convScope,
+			UploadImage: func(data []byte, mime string) (string, error) {
+				return h.cfg.Upstream.UploadImage(acct, data, mime)
+			},
 		})
 		if berr != nil {
 			var ae *upstream.AgentV3Error
@@ -1835,7 +1854,14 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 	if status >= 400 {
 		kind := upstream.Classify(status, string(respBody))
 		_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
-		h.noteFailureT(acct.UID, peek.Model, transport, kind, bl)
+		// T2 的 4011（含 HTTP 403 access_rejected）走封顶 15 分钟的阶梯软冷却：
+		// soft_rate_max（缺省 2h）会把健康号按端点级拒绝锁死两小时。
+		if kind == upstream.ErrSoftRate && transport == TransportT2 &&
+			upstream.BusinessCodeOf(string(respBody)) == 4011 {
+			h.cfg.Pool.CooldownSoft4011ModelT(acct.UID, transport, peek.Model, "4011 rate limit")
+		} else {
+			h.noteFailureT(acct.UID, peek.Model, transport, kind, bl)
+		}
 		return false, &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 	}
 
@@ -1899,12 +1925,16 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		}
 		var usg map[string]any
 		var serr error
+		var t2dec *upstream.AgentV3Decoder
 		if isT2 {
 			// T2：agent-v3 SSE → 统一 EventDecoder → 同一套 OpenAI SSE / 记账引擎。
 			// 不包 ContinueReader：agent-v3 是 128k 输出，没有 SOLO 32000 硬截断。
-			dec := upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
-			usg, serr = upstream.StreamDecoderWithErrorModel(w, dec, onErr, stat, shown)
-			_ = dec.Close() // 关闭 rc
+			t2dec = upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
+			usg, serr = upstream.StreamDecoderWithErrorModel(w, t2dec, onErr, stat, shown)
+			_ = t2dec.Close() // 关闭 rc
+			// 流没走到 turn_completion / done 就结束（客户端断开、4011/1005 错误帧、
+			// 截断、空流）→ 上游任务还在跑：尽力 interrupt，别让它继续占这个号的并发。
+			h.interruptT2IfUnfinished(acct, t2dec)
 		} else {
 			// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
 			// 时同账号同模型补发「已输出内容+续写指令」，多段拼成一条客户端可见流；
@@ -2002,6 +2032,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		dec := upstream.NewAgentV3Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes), t2req.AllowedNames)
 		resp, stat, err = upstream.AggregateDecoderStat(dec)
 		_ = dec.Close()
+		h.interruptT2IfUnfinished(acct, dec)
 	} else {
 		// 非流式也走续写器：`Aggregate` 的 finish_reason 初值就是 "stop"，且它没有
 		// 「见过 done 吗」的概念 —— 上游干净 EOF 不给 done、或撞 cap 假报 stop 时，
@@ -2230,11 +2261,35 @@ func (h *Handler) handleStreamError(uid, model string, se *upstream.SOLOStreamEr
 	h.handleStreamErrorT(uid, model, TransportT1, se, bl)
 }
 
+// interruptT2IfUnfinished 尽力取消还在上游跑着的 agent-v3 任务。
+//
+// 上游 create_agent_task 是服务端任务：SSE 流被我们关掉（客户端断开、4011/1005 错误帧、
+// 截断、空流、换号重试）后任务不会自己停，会继续占该账号并发、还继续烧积分。官方客户端
+// 点「停止」就是 POST /api/agent/v3/interrupt；这里只在流没走到 turn_completion / done
+// 时补发一次，成功收尾的请求永不触发（TaskFinished 为真）。
+func (h *Handler) interruptT2IfUnfinished(acct *auth.Auth, dec *upstream.AgentV3Decoder) {
+	if dec == nil || acct == nil {
+		return
+	}
+	tid := dec.TaskID()
+	if tid == "" || dec.TaskFinished() {
+		return
+	}
+	if ierr := h.cfg.Upstream.AgentV3Interrupt(acct, tid); ierr != nil {
+		log.Printf("[agent-v3] interrupt task=%s uid=%s 失败: %v", tid, acct.UID, ierr)
+	}
+}
+
 // handleStreamErrorT 同 handleStreamError，按 transport 归桶（M2）。
 func (h *Handler) handleStreamErrorT(uid, model, transport string, se *upstream.SOLOStreamError, bl *blameLedger) {
 	// 池级 4011 短熔断：流内 error 帧（含已下发数据、外层循环不再换号的情况）也要计数。
 	if h.cfg.PoolCircuit != nil && se != nil && se.Code == 4011 {
 		h.cfg.PoolCircuit.Record4011T(transport, model, uid)
+	}
+	// T2 流内 4011：封顶 15 分钟的阶梯软冷却（同 HTTP 级 4011 的口径）。
+	if se != nil && se.Code == 4011 && transport == TransportT2 && se.Kind() == upstream.ErrSoftRate {
+		h.cfg.Pool.CooldownSoft4011ModelT(uid, transport, model, "4011 rate limit")
+		return
 	}
 	h.noteFailureT(uid, model, transport, se.Kind(), bl)
 }

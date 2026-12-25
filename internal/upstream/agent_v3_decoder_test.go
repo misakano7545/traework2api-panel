@@ -302,3 +302,48 @@ func TestM4DecoderCreditMultiFrame(t *testing.T) {
 		t.Fatalf("credit=%v ok=%v want 1.75", v, ok)
 	}
 }
+
+// 解码器记 task_created 的 task_id；只有见过 turn_completion / done（或 finalize
+// 补出 done）才算 finished —— 没 finished 就被关掉的流要让调用方 interrupt 上游任务。
+func TestAgentV3DecoderTaskIDAndFinished(t *testing.T) {
+	trunc := "event: task_created\ndata: {\"task_id\":\"tk-1\"}\n\n" +
+		"event: output\ndata: {\"response\":\"半截\"}\n\n"
+	dec := NewAgentV3Decoder(strings.NewReader(trunc), nil)
+	for {
+		if _, err := dec.Next(); err != nil {
+			break
+		}
+	}
+	if dec.TaskID() != "tk-1" {
+		t.Errorf("TaskID=%q want tk-1", dec.TaskID())
+	}
+	if dec.TaskFinished() {
+		t.Error("截断流不应算 finished（要 interrupt）")
+	}
+
+	done := "event: task_created\ndata: {\"task_id\":\"tk-2\"}\n\n" +
+		"event: output\ndata: {\"response\":\"好\"}\n\n" +
+		"event: turn_completion\ndata: {\"finish_reason\":\"end_turn\"}\n\n"
+	dec2 := NewAgentV3Decoder(strings.NewReader(done), nil)
+	for {
+		if _, err := dec2.Next(); err != nil {
+			break
+		}
+	}
+	if dec2.TaskID() != "tk-2" || !dec2.TaskFinished() {
+		t.Errorf("TaskID=%q finished=%v want tk-2/true", dec2.TaskID(), dec2.TaskFinished())
+	}
+
+	// 错误流（task_created 后 error）：没 finished → 要 interrupt。
+	errSSE := "event: task_created\ndata: {\"task_id\":\"tk-3\"}\n\n" +
+		"event: error\ndata: {\"code\":4011,\"message\":\"rate\"}\n\n"
+	dec3 := NewAgentV3Decoder(strings.NewReader(errSSE), nil)
+	for {
+		if _, err := dec3.Next(); err != nil {
+			break
+		}
+	}
+	if dec3.TaskID() != "tk-3" || dec3.TaskFinished() {
+		t.Errorf("错误流: TaskID=%q finished=%v want tk-3/false", dec3.TaskID(), dec3.TaskFinished())
+	}
+}

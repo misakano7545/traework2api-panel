@@ -226,6 +226,10 @@ func bodyBusinessCode(body string) int {
 	return 0
 }
 
+// BusinessCodeOf 从上游错误信封里取业务码（code / Code，数字或数字字符串）；0 = 没有或认不出。
+// 给调用方按业务码分派池策略用（如 T2 的 4011 走封顶 15 分钟的软冷却）。
+func BusinessCodeOf(body string) int64 { return int64(bodyBusinessCode(body)) }
+
 // inputTooLargeMarkers 调用方侧「输入过大」的文案（上游几种写法都认）。
 // 故意不含宽泛的 "exceeded"/"rate"：那两块也出现在 4008 的额度文案里（"your requests
 // have exceeded the quota"），归错就变成给一个限流号免罚。
@@ -308,6 +312,11 @@ type Client struct {
 	// 为什么放在 Client 而不是 pool：pool 只管选号（AcquireLease），不知道
 	// 这一条请求最终走哪条出口、发几次；只有真正发 HTTP 的地方才数得准。
 	EgressLimiter *egresslimit.Limiter
+
+	// imgMu 保护 imgCache：agent-v3 图片上传的 image_id 缓存（键 uid:sha256(data)），
+	// 同一张图在重试/后续轮次不重传（trae2api-hub 同款）。
+	imgMu    sync.Mutex
+	imgCache map[string]string
 }
 
 // SetEgressRate 热改聚合出站速率。rpm <= 0 = 关闭（默认）。

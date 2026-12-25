@@ -41,6 +41,12 @@ func t2FakeUpstream(t1, t2 func() t2Reply) (*upstream.Client, *int32, *int32) {
 			case strings.Contains(r.URL.Path, "llm_utils_chat"):
 				atomic.AddInt32(&n1, 1)
 				rep = t1()
+			case strings.Contains(r.URL.Path, "get_resource_upload_url"):
+				rep = t2Reply{status: 200, body: `{"Result":{"session_key":"sk-1","store_infos":[{"auth":"Bearer up","store_uri":"obj/a.png","override_resource_id":"res-1"}],"upload_hosts":["https://upload.example"]}}`}
+			case strings.Contains(r.URL.Path, "commit_resource_upload_result"):
+				rep = t2Reply{status: 200, body: `{"Result":{"override_resource_id":"res-1"}}`}
+			case r.Method == http.MethodPut:
+				rep = t2Reply{status: 200, body: ``}
 			default:
 				// 模型表/健康探测等旁路请求：不计入对话调用计数。
 				rep = t2Reply{status: 200, body: `{"models":[]}`}
@@ -140,8 +146,8 @@ func TestM2BothOpenReturns503(t *testing.T) {
 	}
 }
 
-// T1 OPEN 但请求含图：不切 T2（一期 agent-v3 不支持图片，静默丢图是 P1 级事故）。
-func TestM2ImagesBlockedFromT2Fallback(t *testing.T) {
+// T1 OPEN 且请求含图：图片上传链路接入后 T2 也能处理图，照常切 T2 兜底（不再因图被挡）。
+func TestM2ImagesCanFallbackToT2(t *testing.T) {
 	now := time.Unix(1797900000, 0)
 	h, n1, n2 := t2TestHandler(t, &now,
 		func() t2Reply { return t2Reply{status: 200, body: t2TestSSE, stream: true} },
@@ -149,14 +155,14 @@ func TestM2ImagesBlockedFromT2Fallback(t *testing.T) {
 	for _, uid := range []string{"a", "b", "c", "d"} {
 		h.cfg.PoolCircuit.Record4011T(TransportT1, "glm-5.2", uid)
 	}
-	img := `"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}]`
+	img := `"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, t2ChatRequest(`{"model":"glm-5.2","stream":true,`+img+`}`))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("含图请求不应切 T2: code=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != 200 {
+		t.Fatalf("含图应切 T2: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 0 || b != 0 {
-		t.Fatalf("不应发上游: t1=%d t2=%d", a, b)
+	if a, b := atomic.LoadInt32(n1), atomic.LoadInt32(n2); a != 0 || b != 1 {
+		t.Fatalf("应只打 T2: t1=%d t2=%d", a, b)
 	}
 }
 

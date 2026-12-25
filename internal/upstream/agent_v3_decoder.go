@@ -50,6 +50,10 @@ type AgentV3Decoder struct {
 	finishReason      string
 	sawTurnCompletion bool
 	taskCompletion    *bool
+	// taskID 上游 task_created 事件里的 task_id。流在 turn_completion / done 之前结束
+	// （客户端断开、换号、截断）时，调用方拿它打 /api/agent/v3/interrupt 释放上游任务。
+	taskID      string
+	emittedDone bool // finalize 已补出 done 帧（含只有 tool_calls 没有 turn_completion 的流）
 }
 
 type av3ToolSlot struct {
@@ -76,6 +80,15 @@ func NewAgentV3Decoder(r io.Reader, allowedNames []string) *AgentV3Decoder {
 	}
 	return d
 }
+
+// TaskID 上游 task_created 事件给的 task_id（空 = 还没收到 / 上游没发）。
+func (d *AgentV3Decoder) TaskID() string { return d.taskID }
+
+// TaskFinished 流里是否出现过终止事件（turn_completion / done / chat_done），
+// 或 finalize 已经补出了 done 帧。未终止就被关掉时上游任务可能还在跑，
+// 调用方应 AgentV3Interrupt 释放它（trae2api-hub v1.15.0：断流/换号后任务不会
+// 自己停，继续占该账号并发、还可能继续烧积分）。
+func (d *AgentV3Decoder) TaskFinished() bool { return d.sawTurnCompletion || d.emittedDone }
 
 func (d *AgentV3Decoder) Close() error {
 	if d.closer != nil {
@@ -237,6 +250,11 @@ func (d *AgentV3Decoder) handleEvent(event string, data any) {
 		return
 	}
 	switch event {
+	case "task_created":
+		// 只记 id：释放残留任务要靠它（interrupt 的 task_id 就是这里来的）。
+		if tid := strings.TrimSpace(agentV3Str(m["task_id"])); tid != "" {
+			d.taskID = tid
+		}
 	case "error":
 		code := m["code"]
 		msg := agentV3FirstNonEmpty(agentV3Str(m["message"]), agentV3Str(m["msg"]))
@@ -553,6 +571,7 @@ func (d *AgentV3Decoder) finalize() {
 		}
 		d.pending = append(d.pending, &SOLOEvent{Event: "output", ToolCalls: raw})
 		d.pending = append(d.pending, &SOLOEvent{Event: "done", FinishReason: fr})
+		d.emittedDone = true
 		return
 	}
 	if !d.sawTurnCompletion {
@@ -572,4 +591,5 @@ func (d *AgentV3Decoder) finalize() {
 		fr = "stop"
 	}
 	d.pending = append(d.pending, &SOLOEvent{Event: "done", FinishReason: fr})
+	d.emittedDone = true
 }

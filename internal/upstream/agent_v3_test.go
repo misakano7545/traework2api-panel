@@ -3,6 +3,8 @@ package upstream
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -321,5 +323,72 @@ func TestBuildAgentV3Headers(t *testing.T) {
 	}
 	if tp := h.Get("Traceparent"); !strings.HasPrefix(tp, "00-") || !strings.HasSuffix(tp, "-01") {
 		t.Errorf("Traceparent=%q", tp)
+	}
+}
+
+// AgentV3Interrupt：明文 {"task_id": ...} POST 到 /api/agent/v3/interrupt，
+// 头集同 create_agent_task 但不带 X-Request-Pin / X-Requested-At（那是加密体的配对头）。
+func TestAgentV3Interrupt(t *testing.T) {
+	var gotPath, gotBody, gotPin, gotAt, gotAccept, gotCT string
+	calls := 0
+	c := &Client{
+		HTTP: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			gotPath = r.URL.Path
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+			gotPin = r.Header.Get("X-Request-Pin")
+			gotAt = r.Header.Get("X-Requested-At")
+			gotAccept = r.Header.Get("Accept")
+			gotCT = r.Header.Get("Content-Type")
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"code":0}`))}, nil
+		})},
+		AgentHost: "https://fake.example",
+	}
+	a := &auth.Auth{UID: "u1", AccessToken: "at1", DeviceID: "2510890148702852", MachineID: "c53d"}
+	if err := c.AgentV3Interrupt(a, "task-123"); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if calls != 1 || gotPath != EpAgentV3Interrupt {
+		t.Errorf("calls=%d path=%q", calls, gotPath)
+	}
+	if gotBody != `{"task_id":"task-123"}` {
+		t.Errorf("body=%q", gotBody)
+	}
+	if gotPin != "" || gotAt != "" {
+		t.Errorf("interrupt 不应带加密配对头: pin=%q at=%q", gotPin, gotAt)
+	}
+	if gotAccept != "application/json" || gotCT != "application/json" {
+		t.Errorf("accept=%q ct=%q", gotAccept, gotCT)
+	}
+	// 空 task_id 不发请求（nil account 也不发）。
+	if err := c.AgentV3Interrupt(a, "  "); err != nil || calls != 1 {
+		t.Errorf("空 task_id 不应发请求: err=%v calls=%d", err, calls)
+	}
+	if err := c.AgentV3Interrupt(nil, "t"); err != nil || calls != 1 {
+		t.Errorf("nil account 不应发请求: err=%v calls=%d", err, calls)
+	}
+	// 200 + 非 0 业务码 → 报错（调用方只记日志，不改变请求结局）。
+	c2 := &Client{
+		HTTP: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{},
+				Body: io.NopCloser(strings.NewReader(`{"code":4001,"message":"bad task"}`))}, nil
+		})},
+		AgentHost: "https://fake.example",
+	}
+	if err := c2.AgentV3Interrupt(a, "t2"); err == nil || !strings.Contains(err.Error(), "4001") {
+		t.Errorf("业务码非 0 应报错: %v", err)
+	}
+	// HTTP 500 → 报错。
+	c3 := &Client{
+		HTTP: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 500, Header: http.Header{},
+				Body: io.NopCloser(strings.NewReader(`oops`))}, nil
+		})},
+		AgentHost: "https://fake.example",
+	}
+	if err := c3.AgentV3Interrupt(a, "t3"); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Errorf("HTTP 500 应报错: %v", err)
 	}
 }

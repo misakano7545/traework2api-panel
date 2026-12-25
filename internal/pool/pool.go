@@ -2544,6 +2544,24 @@ func (p *Pool) CooldownSoftModel(uid, model, reason string) {
 // T1（transport 空 / "t1"）沿用裸模型键（兼容旧状态）；T2 用 "t2|模型" 独立键——
 // 同一账号在 T1 上撞 4011/429 被冷却后，T2 仍然能被选号。
 func (p *Pool) CooldownSoftModelT(uid, transport, model, reason string) {
+	p.cooldownSoftModel(uid, transport, model, reason, 0)
+}
+
+// soft4011Cap 4011 在 T2 上的冷却封顶 15 分钟。
+//
+// 4011 是上游「账号级限流」的业务码：对这群健康账号，llm_utils_chat 上它是持续的
+// 端点级拒绝，而 agent-v3 同账号正常。旧阶梯沿用 soft_rate_max（缺省 2h）封顶——
+// 多撞一次就多锁两小时，上游恢复了池子还被自己摁着（trae2api-hub #42 的教训）。
+// 阶梯本身仍是 soft_rate 起步逐次翻倍，只把上限压到 15 分钟。
+const soft4011Cap = 15 * time.Minute
+
+// CooldownSoft4011ModelT 同 CooldownSoftModelT，但阶梯封顶 15 分钟（T2 的 4011 专用）。
+func (p *Pool) CooldownSoft4011ModelT(uid, transport, model, reason string) {
+	p.cooldownSoftModel(uid, transport, model, reason, soft4011Cap)
+}
+
+// cooldownSoftModel 软冷却的共用实现；capDur<=0 = 用 limits 的 SoftCooldownMax 封顶。
+func (p *Pool) cooldownSoftModel(uid, transport, model, reason string, capDur time.Duration) {
 	key := ModelCoolKey(transport, model)
 	if model == "" {
 		p.CooldownSoft(uid, reason)
@@ -2576,6 +2594,9 @@ func (p *Pool) CooldownSoftModelT(uid, transport, model, reason string) {
 	d := p.lim.SoftCooldown << (streak - 1)
 	if d <= 0 || d > p.lim.SoftCooldownMax {
 		d = p.lim.SoftCooldownMax
+	}
+	if capDur > 0 && d > capDur {
+		d = capDur
 	}
 	e.modelCool[key] = p.now().Add(d)
 	// 账号级连败计数归零：这次失败已按模型维度记账，不该再叠加到「整号熔断」上。
