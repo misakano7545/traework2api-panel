@@ -158,8 +158,9 @@ go build -o tw2api ./cmd/server
 | `pool` | 在途限额、熔断、降权、闲置补偿、快过期窗口、**有界排队**（见下） |
 | `session_sticky` | 会话粘性开关 / TTL / GC 周期 |
 | `prompt` | 系统提示词改写模式与文件 |
+| `billing` | 计费回查与精确积分回传（`enabled` / `credits_*`，见下） |
 
-全部项可用 env 覆盖：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
+可用 env 覆盖的项（未列出的只认 config.json，如 `billing.*`）：`TW2A_LISTEN` / `TW2A_AUTH_DIR` /
 `TW2A_STATE_FILE` / `TW2A_DEFAULT_MODEL` / `TW2A_PLAN_CREDIT` / `TW2A_SOFT_RATE` /
 `TW2A_SOFT_RATE_MAX` / `TW2A_CHECKIN_HOURS` / `TW2A_KEEPALIVE_HOURS` /
 `TW2A_TIMEOUT_SECONDS` / `TW2A_HEADER_TIMEOUT_SECONDS` / `TW2A_IDLE_TIMEOUT_SECONDS` /
@@ -175,6 +176,39 @@ go build -o tw2api ./cmd/server
 （共享状态）、`features.sanitize_blacklist_fingerprints`、`pool.max_in_flight_global`、
 `pool.cost_explore_interval`（成本分层探索）、`upstream.device_token*/cli_version` 未提供——
 写成空壳字段只会让人以为改了有效果。
+
+## 精确积分回传（`billing.credits_*`）
+
+默认关闭。`billing.enabled=true` 且 `billing.credits_enabled=true` 后，每轮响应收尾前会
+**有界同步**回查一次账单（`POST /api/v1/commercial/get_session_usage`），把本轮真实结算
+积分写进 `/v1/chat/completions` 响应的 `usage.credit`（同时写 `usage.credits` 兼容按
+OpenAI 惯例读复数的客户端；流式终态帧、聚合 SSE 收尾帧、非流式 JSON 都带），供 magpie
+等下游展示。拿不到已落账的精确值时**省略**该字段（绝不写估算值）。`/v1/responses` 与
+`/v1/messages` 的 usage 走白名单转换（`convertUsage` / `anthropicUsage`），目前不透传 `credit`。
+
+```json
+"billing": {
+  "enabled": true,
+  "timeout_seconds": 5,
+  "max_concurrency": 16,
+  "credits_enabled": true,
+  "credits_wait_stream_ms": 400,
+  "credits_wait_body_ms": 2500
+}
+```
+
+| 键 | 缺省 | 说明 |
+|---|---|---|
+| `billing.enabled` | `false` | 计费回查总开关（`credits_*` 依赖它） |
+| `billing.timeout_seconds` | `5` | `billing.Client` 的 HTTP / 异步回查超时（秒）；同步积分查询另受 `credits_wait_*_ms` 与单次读取 2s 硬上限约束 |
+| `billing.max_concurrency` | `16` | 同时在跑的回查上限（满额跳过本次） |
+| `billing.credits_enabled` | `false` | 响应回传本轮精确积分（opt-in） |
+| `billing.credits_wait_stream_ms` | `400` | 流式收尾等待账单落账的上限（毫秒） |
+| `billing.credits_wait_body_ms` | `2500` | 非流式响应前等待上限（毫秒） |
+
+注意：`billing.*` 是**启动期读取**（不在热更新范围），改完需重启进程才生效；同账号同会话
+有并发结算时归属无法证明，本轮省略 `credit`（宁缺勿错归）。`credits_wait_stream_ms` /
+`credits_wait_body_ms` 写 0 或缺省表示用默认 400 / 2500。
 
 ## 有界排队（`pool.queue_cap` / `pool.queue_wait`）
 

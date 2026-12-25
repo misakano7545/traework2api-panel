@@ -84,6 +84,9 @@
   "billing": {
     "enabled": false,
     "timeout_seconds": 5,
-    "max_concurrency": 16
+    "max_concurrency": 16,
+    "credits_enabled": false,
+    "credits_wait_stream_ms": 400,
+    "credits_wait_body_ms": 2500
   }
 }

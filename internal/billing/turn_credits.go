@@ -100,53 +100,30 @@ type turnState struct {
 	mu       sync.Mutex
 	readings map[string]*turnReading
 	gates    map[string]*turnGate
-	// active 统计每个 key 当前在结算中的请求数（含正在等门闩的）。
-	// codex 复审 M3：同账号同 session 两个请求并发时，账单累计值已混进两轮，
-	// 基线差分无法证明某一笔归谁；active>1 即判归属不明，本轮省略 credit。
-	active map[string]int
 }
 
 // turnGate 某会话的串行门闩（容量 1 的 chan）+ 引用计数（持有者 + 排队者）。
 // codex 复审 m1：gates 以前永不删除，历史 session 越多内存越涨；引用计数归零
 // 时才回收条目（不能在有持有者/排队者时删，否则同一 key 会拿到两个不同门闩）。
+// M3/F1：refs 同时是在途结算数；entered 是门闩生命周期内的进场序号——用来识别
+// 「进场后窗口内又有人 enter、但它在返回前已超时/取消离场」的重叠（只看瞬时
+// refs 会漏掉这种，见 TestFetchTurnCreditsLateJoinerTimeoutStillContends）。
 type turnGate struct {
-	ch   chan struct{}
-	refs int
+	ch      chan struct{}
+	refs    int
+	entered uint64
 }
 
 func newTurnState() *turnState {
 	return &turnState{
 		readings: make(map[string]*turnReading, 64),
 		gates:    make(map[string]*turnGate, 64),
-		active:   make(map[string]int, 64),
 	}
 }
 
-// enter/leave 维护每 key 的活跃结算计数（M3）。
-func (ts *turnState) enter(key string) {
-	ts.mu.Lock()
-	ts.active[key]++
-	ts.mu.Unlock()
-}
-
-func (ts *turnState) leave(key string) {
-	ts.mu.Lock()
-	if n := ts.active[key] - 1; n > 0 {
-		ts.active[key] = n
-	} else {
-		delete(ts.active, key)
-	}
-	ts.mu.Unlock()
-}
-
-func (ts *turnState) activeCount(key string) int {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	return ts.active[key]
-}
-
-// acquireGate 取/建某会话的门闩并占一个引用。调用方拿到后必须调用 release。
-func (ts *turnState) acquireGate(key string) *turnGate {
+// enterGate 单次加锁完成「进场计数 + 领门闩」。返回门闩、本次进场序号，以及
+// 进场时是否已有别人在结算（refs>0，含持有者与排队者）。
+func (ts *turnState) enterGate(key string) (g *turnGate, entrySeq uint64, contended bool) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	g, ok := ts.gates[key]
@@ -154,8 +131,29 @@ func (ts *turnState) acquireGate(key string) *turnGate {
 		g = &turnGate{ch: make(chan struct{}, 1)}
 		ts.gates[key] = g
 	}
+	contended = g.refs > 0
 	g.refs++
-	return g
+	g.entered++
+	return g, g.entered, contended
+}
+
+// stillContended 返回本次结算窗口内是否又有别人进过场（返回前调用）。
+// 用单调的 entered 而不是瞬时 refs：后到者可能已因 wait 超时或客户端断开
+// 提前离场（refs 落回 1），但它的轮次可能已汇入同一条账单累计记录。
+func (ts *turnState) stillContended(g *turnGate, entrySeq uint64) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return g.entered != entrySeq
+}
+
+// activeCount 当前 key 的在途结算数（持有 + 排队；0 = 无）。测试断言用。
+func (ts *turnState) activeCount(key string) int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if g, ok := ts.gates[key]; ok {
+		return g.refs
+	}
+	return 0
 }
 
 // releaseGate 释放一个引用；引用归零时从表中删除条目（不泄漏）。
@@ -438,14 +436,10 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 	}
 	// 同一 (base,uid,session) 的同步结算串行化：门闩获取响应 ctx 取消
 	// （客户端断开立刻放弃），不使用不响应 ctx 的 sync.Mutex 跨 HTTP。
-	// M3: 进进出出都登记活跃数。>1 说明同 key 有并发结算在跑，账单累计值
-	// 已混进多轮，归属无法证明——本轮省略 credit（基线照常推进）。
-	c.turn.enter(key)
-	defer c.turn.leave(key)
-	// 进入瞬间捕获竞争：排队等门闩的第二个请求在第一个返回后 active 会降回 1，
-	// 但它确实与另一轮重叠过，必须用进入时的快照判定，不能在结尾重读。
-	contended := c.turn.activeCount(key) > 1
-	g := c.turn.acquireGate(key)
+	// M3: 同 key 有并发结算时，账单累计值已混进多轮，归属无法证明——本轮省略
+	// credit（基线照常推进）。enterGate 单次加锁完成「进场计数 + 领门闩」，
+	// 并给出进场时是否已有人在结算；窗口内是否又有人 enter 由 stillContended 判。
+	g, entrySeq, contended := c.turn.enterGate(key)
 	defer c.turn.releaseGate(key, g)
 	select {
 	case g.ch <- struct{}{}:
@@ -520,6 +514,12 @@ func (c *Client) FetchTurnCredits(ctx context.Context, base, accessToken, uid, s
 
 	reading := &turnReading{
 		credits: record.credits, input: record.input, output: record.output, cacheRead: record.cacheRead,
+	}
+	// M3 补（F1）：进场快照只覆盖「进场时已经有人在跑」。窗口内才 enter 的后到者
+	// （哪怕它随后就超时/取消离场、refs 回落）也要算：用进场序号 entered 判断
+	// 「我进场之后还有没有别人进来过」，有就一并省略（宁缺勿错归）。
+	if !contended && c.turn.stillContended(g, entrySeq) {
+		contended = true
 	}
 	// M3: 同 key 有并发结算（含排队重叠）时，这条累计记录混了不止一轮，归属
 	// 无法证明：基线照常推进，但本轮不报 credit（宁缺勿错归）。

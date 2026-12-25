@@ -2762,6 +2762,11 @@ const CFG_MAP = {
   max_function: ['upstream', 'max_function'],
   // 出口代理池：一行一个代理 URL，按账号粘性分片（见 internal/upstream/egress.go）
   egress_proxies: ['egress', 'proxies'],
+  // 计费回查与精确积分回传（billing.* 启动期读取，改完需重启）
+  billing_enabled: ['billing', 'enabled'],
+  credits_enabled: ['billing', 'credits_enabled'],
+  credits_wait_stream_ms: ['billing', 'credits_wait_stream_ms'],
+  credits_wait_body_ms: ['billing', 'credits_wait_body_ms'],
 };
 // ARRAY_FIELDS 逗号分隔提交成 JSON 数组（后端是 []int）；BOOL_FIELDS 用 select 的
 // "true"/"false" 提交成 JSON 布尔——直接把字符串塞进 json 会让后端 Unmarshal 失败。
@@ -2769,7 +2774,7 @@ const ARRAY_FIELDS = ['checkin_hours', 'keepalive_hours'];
 /* EGRESS_FIELDS 是 []string：按行/逗号切分，不能走 ARRAY_FIELDS 的 Number() 转换。 */
 const EGRESS_FIELDS = ['egress_proxies'];
 const BOOL_FIELDS = ['checkin_enabled', 'keepalive_enabled', 'balance_refresh_enabled', 'session_sticky_enabled',
-  'host_discovery', 'queue_per_model'];
+  'host_discovery', 'queue_per_model', 'billing_enabled', 'credits_enabled'];
 
 // CFG_RESTART 字段 → 重启后端的键名（与 cmd/server 的 RestartFields 一一对应）。
 // 这里只用来「提前告知」：改这些字段一定要重启，保存后就能在表单上看见标记，
@@ -2792,6 +2797,7 @@ const CFG_RESTART = {
   session_sticky_gc_interval: 'session_sticky.gc_interval',
   daily_req_cap: 'pool.daily_req_cap',
   host_discovery: 'upstream.host_discovery', host_discovery_hours: 'upstream.host_discovery_hours',
+  billing_enabled: 'billing', credits_enabled: 'billing', credits_wait_stream_ms: 'billing', credits_wait_body_ms: 'billing',
 };
 // RESTART_LABEL 键名 → 人话，用于保存回执与待重启横幅（只列可能出现的，未知键原样显示）。
 const RESTART_LABEL = {
@@ -2802,7 +2808,7 @@ const RESTART_LABEL = {
   'session_sticky.gc_interval': '会话粘性 GC 周期',
   'upstream.host_discovery': '域名自动跟进', 'upstream.host_discovery_hours': '域名跟进周期',
   'pool.daily_req_cap': '每日请求上限', 'key_quota_file': '密钥配额文件',
-  'logging.request_archive': '请求归档',
+  'logging.request_archive': '请求归档', 'billing': '计费回查与精确积分（billing）',
 };
 function restartLabel(k) { return RESTART_LABEL[k] || k; }
 // 未重启前一直记着「哪些改动还悬着」：刷新页面也不该忘（存在 localStorage）。
