@@ -2277,6 +2277,9 @@ func (h *Handler) interruptT2IfUnfinished(acct *auth.Auth, dec *upstream.AgentV3
 	}
 	if ierr := h.cfg.Upstream.AgentV3Interrupt(acct, tid); ierr != nil {
 		log.Printf("[agent-v3] interrupt task=%s uid=%s 失败: %v", tid, acct.UID, ierr)
+	} else {
+		// 留一行成功日志：断流/换号时到底有没有把上游任务取消掉，运维要看得到。
+		log.Printf("[agent-v3] 未收尾流已 interrupt task=%s uid=%s", tid, acct.UID)
 	}
 }
 
