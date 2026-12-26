@@ -124,6 +124,10 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 被上游拒绝的号会在每次请求里被重新选中——2026-12-13 实测一池 18 号中 14 号持续
 	// 4011，当日 39 次请求 29 次先撞这些号再换号。4011 既可能是短时限流，也可能是
 	// 设备号被上游拒（UUID/高位号），冷却阶梯至少能把两类都挡在选号之外。
+	// 2026-12-26 新增协议的端点准入拒绝（access_rejected [U002]）单列：它是请求/
+	// 协议形态不合法，不是账号限流，按软冷却处理会把一次协议问题放大成全池 503。
+	case (code == 4011 || code == 0) && strings.Contains(lower, "access_rejected [u002]"):
+		return ErrNone, true
 	case code == 4011:
 		return ErrSoftRate, true
 	// 4026 = 上下文超长（实测：dev 窗口 232768 的模型发 ~250K token 回

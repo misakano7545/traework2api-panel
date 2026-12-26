@@ -2286,7 +2286,7 @@ func (h *Handler) interruptT2IfUnfinished(acct *auth.Auth, dec *upstream.AgentV3
 // handleStreamErrorT 同 handleStreamError，按 transport 归桶（M2）。
 func (h *Handler) handleStreamErrorT(uid, model, transport string, se *upstream.SOLOStreamError, bl *blameLedger) {
 	// 池级 4011 短熔断：流内 error 帧（含已下发数据、外层循环不再换号的情况）也要计数。
-	if h.cfg.PoolCircuit != nil && se != nil && se.Code == 4011 {
+	if h.cfg.PoolCircuit != nil && circuitErrIs4011(se) {
 		h.cfg.PoolCircuit.Record4011T(transport, model, uid)
 	}
 	// T2 流内 4011：封顶 15 分钟的阶梯软冷却（同 HTTP 级 4011 的口径）。
