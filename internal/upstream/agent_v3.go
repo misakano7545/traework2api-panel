@@ -714,6 +714,28 @@ func AgentV3Effort(model string, payload map[string]any) string {
 	return "high"
 }
 
+// agentV3AvailableToolSlots 是 create_agent_task 的 available_tool_list 补足下限。
+// Trae CN 自 2026-12-26 起要求该项至少 10 项；空数组或不足会直接返回
+// 403 {"code":4011,"message":"access_rejected [U002]"}（issue #44）。
+// 真实工具声明仍走 mcp_tool_list / mcp_tool_name，这里只补唯一占位槽留出余量。
+const agentV3AvailableToolSlots = 16
+
+func availableToolListForUpstream(available []string) []any {
+	n := agentV3AvailableToolSlots
+	if len(available) > n {
+		n = len(available)
+	}
+	out := make([]any, n)
+	for i := 0; i < n; i++ {
+		if i < len(available) {
+			out[i] = available[i]
+		} else {
+			out[i] = fmt.Sprintf("__trae_client_tool_slot_%d", i)
+		}
+	}
+	return out
+}
+
 // BuildAgentV3Request 以 OpenAI chat payload（map，来自出站 body）构造 create_agent_task 明文 body。
 // 失败返回 *AgentV3Error（客户端问题，调用方按请求级 400 处理，不罚号）。
 func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Options) (*AgentV3Request, error) {
@@ -813,7 +835,7 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 		},
 		"history_id_list":     []any{},
 		"missing_history":     nil,
-		"available_tool_list": []any{},
+		"available_tool_list": availableToolListForUpstream(nil),
 		"mcp_tool_list":       servers,
 		"mcp_tool_name":       toolNames,
 		"render_context": map[string]any{
