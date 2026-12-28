@@ -39,6 +39,7 @@ func TestClassify(t *testing.T) {
 		// 是同一套上游语义的两种到达方式，同一个码不许落进不同的池状态。
 		{400, `{"code":4001,"msg":"We're sorry, the param is invalid"}`, ErrNone},
 		{403, `{"code":4008}`, ErrSoftRate},
+		{403, `{"code":4011,"message":"access_rejected [U002]"}`, ErrNone},
 		{413, `too large`, ErrNone},
 		{400, `{"msg":"prompt is too long for this model"}`, ErrNone},
 		// 上面两条「输入过大」是调用方问题，罚号没有意义（同 4026 那条的教训）。

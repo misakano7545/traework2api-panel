@@ -21,8 +21,12 @@ func circuitErrIs4011(err error) bool {
 		return false
 	}
 	var se *upstream.SOLOStreamError
-	if errors.As(err, &se) && se.Code == 4011 {
-		return true
+	if errors.As(err, &se) {
+		return se.Code == 4011 && se.Kind() == upstream.ErrSoftRate
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) && ue.Kind != upstream.ErrSoftRate {
+		return false
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "code=4011") ||

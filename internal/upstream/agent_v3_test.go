@@ -3,6 +3,7 @@ package upstream
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -273,6 +274,46 @@ func TestBuildAgentV3RequestBody(t *testing.T) {
 	}
 	if mcp, _ := body["mcp_tool_list"].([]any); len(mcp) != 1 {
 		t.Errorf("mcp_tool_list=%v", body["mcp_tool_list"])
+	}
+	available, _ := body["available_tool_list"].([]any)
+	if len(available) != agentV3AvailableToolSlots {
+		t.Fatalf("available_tool_list len=%d want %d", len(available), agentV3AvailableToolSlots)
+	}
+	seen := make(map[string]bool, len(available))
+	for _, raw := range available {
+		name, ok := raw.(string)
+		if !ok || name == "" {
+			t.Fatalf("available_tool_list 包含非字符串/空项: %#v", raw)
+		}
+		if seen[name] {
+			t.Fatalf("available_tool_list 重复项: %q", name)
+		}
+		seen[name] = true
+	}
+}
+
+func TestAvailableToolListForUpstream(t *testing.T) {
+	got := availableToolListForUpstream([]string{"get_weather", "search"})
+	if len(got) != agentV3AvailableToolSlots {
+		t.Fatalf("len=%d want %d", len(got), agentV3AvailableToolSlots)
+	}
+	if got[0] != "get_weather" || got[1] != "search" {
+		t.Fatalf("已有工具名未保留: %v", got[:2])
+	}
+	joined := ""
+	for _, v := range got {
+		joined += v.(string) + "\n"
+	}
+	if !strings.Contains(joined, "__trae_client_tool_slot_2\n") {
+		t.Fatalf("占位槽未从缺口起补: %q", joined)
+	}
+
+	many := make([]string, agentV3AvailableToolSlots+2)
+	for i := range many {
+		many[i] = fmt.Sprintf("tool-%d", i)
+	}
+	if got := availableToolListForUpstream(many); len(got) != len(many) {
+		t.Fatalf("超过下限时被截断: len=%d want %d", len(got), len(many))
 	}
 }
 

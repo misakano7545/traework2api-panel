@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"traework2api/internal/upstream"
 )
 
 func newTestCircuit(now *time.Time) *PoolCircuitBreaker {
@@ -182,6 +184,16 @@ func TestCircuitErrIs4011(t *testing.T) {
 	}
 	if circuitErrIs4011(errors.New(`{"code":429}`)) {
 		t.Fatal("429 should not match")
+	}
+	if !circuitErrIs4011(&upstream.SOLOStreamError{Code: 4011, Msg: "rate limit"}) {
+		t.Fatal("SSE 4011 rate limit should match")
+	}
+	if circuitErrIs4011(&upstream.SOLOStreamError{Code: 4011, Msg: "access_rejected [U002]"}) {
+		t.Fatal("U002 准入拒绝不应计入池级 4011 熔断")
+	}
+	if circuitErrIs4011(&upstream.Error{Kind: upstream.ErrNone, Status: http.StatusForbidden,
+		Msg: `{"code":4011,"message":"access_rejected [U002]"}`}) {
+		t.Fatal("HTTP U002 准入拒绝不应计入池级 4011 熔断")
 	}
 }
 
