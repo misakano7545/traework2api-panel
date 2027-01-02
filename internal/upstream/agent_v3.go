@@ -656,6 +656,7 @@ func agentV3RenderVariables(uid, deviceID, modelKey, prompt, systemPrompt string
 	}
 	vars["raw_input"] = prompt
 	vars["input"] = prompt
+	vars["user_input"] = prompt
 	return vars
 }
 
@@ -719,6 +720,23 @@ func AgentV3Effort(model string, payload map[string]any) string {
 // 403 {"code":4011,"message":"access_rejected [U002]"}（issue #44）。
 // 真实工具声明仍走 mcp_tool_list / mcp_tool_name，这里只补唯一占位槽留出余量。
 const agentV3AvailableToolSlots = 16
+
+// Trae CN agent-v3 create_agent_task 对 user_input 的 JSON 有 256 KiB
+// （262144 UTF-8 字节）上限，超过返回 403 4011 access_rejected [U002]
+// （dsh-connect-trae#177 / 面板 issue #46）。user_input 里提示词存了两份
+// （messages[0].text_content 与 query），平铺对话约 120 KiB 就会触线。
+const agentV3UserInputMaxBytes = 256 * 1024
+
+// agentV3ShortTailRunes 是超限时重复传输副本保留的末尾字符数。
+const agentV3ShortTailRunes = 1000
+
+func shortOfAgentV3Prompt(prompt string) string {
+	runes := []rune(prompt)
+	if len(runes) <= agentV3ShortTailRunes {
+		return prompt
+	}
+	return string(runes[len(runes)-agentV3ShortTailRunes:])
+}
 
 func availableToolListForUpstream(available []string) []any {
 	n := agentV3AvailableToolSlots
@@ -866,6 +884,38 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 		"enable_decouple_model_extra_config": true,
 		"history_message_limit":              600,
 		"raw_rules":                          rawRules,
+	}
+	// 只有 user_input 计入 256 KiB 上限；常规请求保持原样，超限时只截断被
+	// 计数的重复传输副本（user_input.messages[].text_content、user_input.query
+	// 与顶层 query），render_context.variables（input / raw_input / user_input）
+	// 与 raw_rules 保留全文，网关从 variables 渲染完整上下文。
+	if userInputBytes, err := marshalNoEscape(body["user_input"]); err == nil && len(userInputBytes) > agentV3UserInputMaxBytes {
+		tail := shortOfAgentV3Prompt(prompt)
+		tailMessages := []any{map[string]any{"type": "text", "text_content": tail}}
+		tailQueryItems := []any{map[string]any{"type": "text", "data": map[string]any{"content": tail}}}
+		for _, id := range imageIDs {
+			tailMessages = append(tailMessages, map[string]any{"type": "image", "image_id": id})
+			tailQueryItems = append(tailQueryItems, map[string]any{"type": "image", "data": map[string]any{"image_id": id}})
+		}
+		tailQueryBytes, err := marshalNoEscape(tailQueryItems)
+		if err != nil {
+			return nil, err
+		}
+		tailQuery := string(tailQueryBytes)
+		shortened := map[string]any{
+			"id":       userInputID,
+			"messages": tailMessages,
+			"query":    tailQuery,
+		}
+		shortenedBytes, err := marshalNoEscape(shortened)
+		if err != nil {
+			return nil, err
+		}
+		if len(shortenedBytes) > agentV3UserInputMaxBytes {
+			return nil, agentV3Err("agent-v3 user_input exceeds 256 KiB even with the short tail")
+		}
+		body["query"] = tailQuery
+		body["user_input"] = shortened
 	}
 	if opts.Effort != "" {
 		body["reasoning_effort_level"] = opts.Effort
