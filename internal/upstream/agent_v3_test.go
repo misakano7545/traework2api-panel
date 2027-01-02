@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -289,6 +290,79 @@ func TestBuildAgentV3RequestBody(t *testing.T) {
 			t.Fatalf("available_tool_list 重复项: %q", name)
 		}
 		seen[name] = true
+	}
+}
+
+func TestBuildAgentV3RequestCompressesOversizeUserInput(t *testing.T) {
+	acct := &auth.Auth{UID: "u1", AccessToken: "tok", DeviceID: "dev", MachineID: "mid"}
+	head := "HEAD-MARK-7Q3Z "
+	tailMark := " TAIL-MARK-5X8W"
+	long := head + strings.Repeat("中", 50000) + tailMark
+	png := base64.StdEncoding.EncodeToString([]byte("img"))
+	payload := map[string]any{
+		"messages": []any{
+			map[string]any{"role": "system", "content": "系统提示-完整"},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": long},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + png}},
+			}},
+		},
+	}
+	req, err := BuildAgentV3Request(acct, payload, AgentV3Options{
+		ModelKey: "m",
+		UploadImage: func([]byte, string) (string, error) {
+			return "img-9", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildAgentV3Request: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatalf("body not json: %v", err)
+	}
+	ui, _ := body["user_input"].(map[string]any)
+	uiBytes, _ := json.Marshal(ui)
+	if len(uiBytes) > agentV3UserInputMaxBytes {
+		t.Errorf("user_input bytes=%d > %d", len(uiBytes), agentV3UserInputMaxBytes)
+	}
+	msgs, _ := ui["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("user_input.messages 应有 text + image 两项，实际 %d：%v", len(msgs), msgs)
+	}
+	textItem, _ := msgs[0].(map[string]any)
+	shortText, _ := textItem["text_content"].(string)
+	if len([]rune(shortText)) > agentV3ShortTailRunes || !strings.Contains(shortText, "TAIL-MARK-5X8W") || strings.Contains(shortText, "HEAD-MARK-7Q3Z") {
+		t.Errorf("text_content 应为尾部短副本: len=%d", len([]rune(shortText)))
+	}
+	imgItem, _ := msgs[1].(map[string]any)
+	if imgItem["type"] != "image" || imgItem["image_id"] != "img-9" {
+		t.Errorf("image item = %v", imgItem)
+	}
+	if q, _ := body["query"].(string); !strings.Contains(q, "TAIL-MARK-5X8W") || strings.Contains(q, "HEAD-MARK-7Q3Z") || !strings.Contains(q, "img-9") {
+		t.Errorf("顶层 query 应为尾部短副本并保留 image_id")
+	}
+	if uq, _ := ui["query"].(string); !strings.Contains(uq, "TAIL-MARK-5X8W") || !strings.Contains(uq, "img-9") {
+		t.Errorf("user_input.query 应为尾部短副本并保留 image_id")
+	}
+	rc, _ := body["render_context"].(map[string]any)
+	varsStr, _ := rc["variables"].(string)
+	var vars map[string]any
+	if err := json.Unmarshal([]byte(varsStr), &vars); err != nil {
+		t.Fatalf("variables not json: %v", err)
+	}
+	for _, key := range []string{"input", "raw_input", "user_input"} {
+		v, _ := vars[key].(string)
+		if !strings.Contains(v, "HEAD-MARK-7Q3Z") || !strings.Contains(v, "TAIL-MARK-5X8W") || len(v) < 100000 {
+			t.Errorf("variables[%s] 应保留完整 prompt: len=%d", key, len(v))
+		}
+	}
+	rules, _ := body["raw_rules"].([]any)
+	if len(rules) != 1 {
+		t.Fatalf("raw_rules=%v", rules)
+	}
+	if rule, _ := rules[0].(map[string]any); rule["content"] != "系统提示-完整" {
+		t.Errorf("raw_rules 应保留完整 system prompt: %v", rule["content"])
 	}
 }
 
